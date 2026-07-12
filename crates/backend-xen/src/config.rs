@@ -46,8 +46,16 @@ pub struct DomainConfigPlan {
     pub max_vcpus: u32,
     pub target_memkb: u64,
     pub max_memkb: u64,
-    /// `Some("pygrub")` for PV / PVH (Linux); `None` for HVM (firmware boot).
+    /// `Some("pygrub")` for PV / PVH (Linux); `None` for HVM (firmware boot)
+    /// and for direct kernel boot (`kernel` set below).
     pub bootloader: Option<String>,
+    /// Direct-boot payload (PV/PVH only): dom0-side paths libxl reads at
+    /// domain build time, plus the guest kernel cmdline. Mutually
+    /// exclusive with `bootloader` — ThinDom0 uses this because its
+    /// busybox rootfs cannot run pygrub (no python).
+    pub kernel: Option<String>,
+    pub ramdisk: Option<String>,
+    pub cmdline: Option<String>,
     pub disks: Vec<DiskPlan>,
     pub nics: Vec<NicPlan>,
     /// Optional display device model. Explicitly populated because ThinDom0
@@ -184,10 +192,29 @@ impl DomainConfigPlan {
             pci_devices.push(addr);
         }
 
-        // ---- bootloader ----
-        let bootloader = match mode {
-            XenDomainMode::Hvm => None,
-            XenDomainMode::Pv | XenDomainMode::Pvh => Some("pygrub".into()),
+        // ---- boot: direct kernel vs bootloader ----
+        // `[boot] mode = "direct"` hands libxl an explicit kernel/initrd
+        // from dom0's filesystem instead of running pygrub. This is the
+        // ThinDom0 path: the slim busybox rootfs has no python, so a
+        // bootloader-only PVH config dies inside libxl_domain_create_new
+        // with ERROR_INVAL (observed on the laptop, 2026-07-11).
+        let (bootloader, kernel, ramdisk, cmdline) = if profile.boot.mode == "direct" {
+            if matches!(mode, XenDomainMode::Hvm) {
+                return Err(BackendError::insufficient_resources(
+                    "[boot] mode = \"direct\" is a PV/PVH path; HVM guests \
+                     boot via firmware — remove the [boot] section"));
+            }
+            let k = profile.boot.kernel.as_deref().ok_or_else(||
+                BackendError::insufficient_resources(
+                    "[boot] mode = \"direct\" requires `kernel = \"<dom0 path>\"`"))?;
+            (None, Some(k.to_string()),
+             profile.boot.initrd.clone(), profile.boot.cmdline.clone())
+        } else {
+            let bl = match mode {
+                XenDomainMode::Hvm => None,
+                XenDomainMode::Pv | XenDomainMode::Pvh => Some("pygrub".into()),
+            };
+            (bl, None, None, None)
         };
 
         let target_memkb = profile.resources.memory_active_bytes / 1024;
@@ -201,6 +228,9 @@ impl DomainConfigPlan {
             // requesting growth beyond its declared active size.
             max_memkb: target_memkb,
             bootloader,
+            kernel,
+            ramdisk,
+            cmdline,
             disks,
             nics,
             display,
@@ -211,6 +241,94 @@ impl DomainConfigPlan {
 
 fn strip_phy_prefix(s: &str) -> &str {
     s.strip_prefix("phy:").unwrap_or(s)
+}
+
+/// Resolve a manifest disk source into a device node that exists in THIS
+/// dom0's /dev.
+///
+/// The manifest names disks by stable identity (`/dev/disk/by-id/nvme-
+/// <model>_<serial>`), but those symlinks are udev's work and the busybox
+/// ThinDom0 has no udev — libxl stats the path, finds nothing, and kills
+/// the whole domain create with a bare ERROR_INVAL (the 2026-07-12 boot).
+/// The kernel itself publishes the same identity in /sys/class/nvme/*/
+/// serial, so resolve by-id names there instead: serial match → namespace
+/// block device (/dev/nvmeXn1), plus `-partN` → `pN`. This also guards
+/// against nvme0/nvme1 enumeration flips between boots — with two NVMes
+/// where the OTHER disk is the user's Windows install, resolving by
+/// serial is a correctness matter, not a convenience.
+pub fn resolve_disk_source(source: &str) -> Result<String> {
+    use std::path::Path;
+    resolve_disk_source_at(source, Path::new("/dev"), Path::new("/sys/class/nvme"))
+}
+
+fn resolve_disk_source_at(
+    source: &str,
+    dev_root: &std::path::Path,
+    sys_nvme: &std::path::Path,
+) -> Result<String> {
+    use std::path::Path;
+    if Path::new(source).exists() {
+        return Ok(source.to_string());
+    }
+    let name = Path::new(source)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(rest) = name.strip_prefix("nvme-") else {
+        return Err(BackendError::insufficient_resources(format!(
+            "disk source {source} does not exist in this dom0 (no udev, so \
+             /dev/disk/* symlinks are never created) and is not an \
+             nvme by-id name this backend can resolve via sysfs")));
+    };
+    // `nvme-<Model_With_Underscores>_<SERIAL>[-part<N>]`
+    let (base, part) = match rest.rsplit_once("-part") {
+        Some((b, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() =>
+            (b, Some(n.to_string())),
+        _ => (rest, None),
+    };
+    let Some((_, serial)) = base.rsplit_once('_') else {
+        return Err(BackendError::insufficient_resources(format!(
+            "disk source {source}: cannot extract an NVMe serial from {base:?}")));
+    };
+
+    let mut controllers: Vec<_> = std::fs::read_dir(sys_nvme)
+        .map_err(|e| BackendError::insufficient_resources(format!(
+            "disk source {source}: cannot scan {}: {e}", sys_nvme.display())))?
+        .filter_map(|e| e.ok())
+        .collect();
+    controllers.sort_by_key(|e| e.file_name());
+    for ctrl in controllers {
+        let ctrl_serial = std::fs::read_to_string(ctrl.path().join("serial"))
+            .unwrap_or_default();
+        if ctrl_serial.trim() != serial {
+            continue;
+        }
+        // Namespace block device lives as a child dir named e.g. nvme0n1.
+        let ctrl_name = ctrl.file_name().to_string_lossy().into_owned();
+        let mut namespaces: Vec<String> = std::fs::read_dir(ctrl.path())
+            .ok()
+            .into_iter()
+            .flat_map(|it| it.filter_map(|e| e.ok()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{ctrl_name}n"))
+                && n[ctrl_name.len() + 1..].chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        namespaces.sort();
+        let Some(ns) = namespaces.into_iter().next() else {
+            return Err(BackendError::insufficient_resources(format!(
+                "disk source {source}: controller {ctrl_name} matches serial \
+                 {serial} but exposes no namespace block device")));
+        };
+        let node = match &part {
+            Some(p) => dev_root.join(format!("{ns}p{p}")),
+            None => dev_root.join(&ns),
+        };
+        return Ok(node.to_string_lossy().into_owned());
+    }
+    Err(BackendError::insufficient_resources(format!(
+        "disk source {source}: no NVMe controller in {} carries serial \
+         {serial} — wrong machine, or the drive did not enumerate",
+        sys_nvme.display())))
 }
 
 /// Map manifest's `storage.kind` string to the libxl format + backend
@@ -357,6 +475,22 @@ impl OwnedDomainConfig {
                     Ok(p) => p,
                     Err(e) => { sys::libxl_domain_config_dispose(&mut dc); return Err(e); }
                 };
+            }
+
+            // direct kernel boot (PV / PVH): libxl reads these dom0-side
+            // files during domain build — they only need to exist until
+            // create returns, so tmpfs staging is fine.
+            for (src, field) in [
+                (&plan.kernel,  &mut dc.b_info.kernel  as *mut *mut libc::c_char),
+                (&plan.ramdisk, &mut dc.b_info.ramdisk as *mut *mut libc::c_char),
+                (&plan.cmdline, &mut dc.b_info.cmdline as *mut *mut libc::c_char),
+            ] {
+                if let Some(v) = src {
+                    match strdup(v) {
+                        Ok(p) => *field = p,
+                        Err(e) => { sys::libxl_domain_config_dispose(&mut dc); return Err(e); }
+                    }
+                }
             }
 
             // ---- disks ----
@@ -662,9 +796,130 @@ mod tests {
         let p = ubuntu_profile();
         let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
         assert_eq!(plan.bootloader.as_deref(), Some("pygrub"));
+        assert!(plan.kernel.is_none() && plan.ramdisk.is_none() && plan.cmdline.is_none(),
+                "bootloader mode must not carry a direct-boot payload");
         assert_eq!(plan.nics.len(), 1);
         assert!(!plan.nics[0].nictype_is_ioemu);
         assert_eq!(plan.display, DisplayPlan::None);
+    }
+
+    fn direct_boot_profile() -> Profile {
+        load(r#"
+            [profile]
+            name = "user-desktop"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "16G"
+            memory_idle = "8G"
+            memory_minimum = "4G"
+            vcpus_active = 4
+            vcpus_idle = 4
+            vcpus_minimum = 1
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1", mode = "rw-exclusive" }
+            [boot]
+            mode = "direct"
+            kernel = "/run/rotten-apple/guest/vmlinuz"
+            initrd = "/run/rotten-apple/guest/initrd.img"
+            cmdline = "root=/dev/mapper/ubuntu--vg-ubuntu--lv ro console=hvc0"
+            [[network.interfaces]]
+            name = "primary"
+            [gpu]
+            mode = "none"
+            [tpm]
+            mode = "none"
+        "#)
+    }
+
+    #[test]
+    fn plan_direct_boot_replaces_pygrub() {
+        // ThinDom0's python-less dom0 cannot run pygrub — a PVH config
+        // with bootloader-and-no-kernel dies in libxl_domain_create_new
+        // with ERROR_INVAL (laptop, 2026-07-11). [boot] mode = "direct"
+        // must yield kernel/ramdisk/cmdline and NO bootloader.
+        let p = direct_boot_profile();
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert!(plan.bootloader.is_none(),
+                "direct boot must not also set a bootloader");
+        assert_eq!(plan.kernel.as_deref(), Some("/run/rotten-apple/guest/vmlinuz"));
+        assert_eq!(plan.ramdisk.as_deref(), Some("/run/rotten-apple/guest/initrd.img"));
+        assert_eq!(plan.cmdline.as_deref(),
+                   Some("root=/dev/mapper/ubuntu--vg-ubuntu--lv ro console=hvc0"));
+    }
+
+    #[test]
+    fn plan_direct_boot_requires_kernel() {
+        let mut p = direct_boot_profile();
+        p.boot.kernel = None;
+        let err = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap_err();
+        assert!(format!("{err:?}").contains("requires `kernel"),
+                "missing kernel must be a named, actionable error: {err:?}");
+    }
+
+    #[test]
+    fn plan_direct_boot_rejects_hvm() {
+        let p = direct_boot_profile();
+        let err = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap_err();
+        assert!(format!("{err:?}").contains("PV/PVH"),
+                "HVM + direct boot must be an explicit conflict: {err:?}");
+    }
+
+    /// Fake /dev + /sys/class/nvme with one controller (serial padded the
+    /// way real sysfs pads it) and one namespace.
+    fn fake_nvme_tree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dev = t.path().join("dev");
+        let sys = t.path().join("sys/class/nvme");
+        std::fs::create_dir_all(dev.join("disk/by-id")).unwrap();
+        std::fs::create_dir_all(sys.join("nvme0/nvme0n1")).unwrap();
+        // Fictional serial: the fixture must NOT collide with a by-id
+        // path that really exists on the dev machine, or the exists()
+        // pass-through branch fires and the test asserts nothing.
+        std::fs::write(sys.join("nvme0/serial"), "FAKESERIAL0042      \n").unwrap();
+        std::fs::write(dev.join("nvme0n1"), "").unwrap();
+        std::fs::write(dev.join("nvme0n1p2"), "").unwrap();
+        (t, dev, sys)
+    }
+
+    #[test]
+    fn resolve_by_id_nvme_via_sysfs_serial() {
+        // The udev-less dom0 has no /dev/disk/by-id — the by-id name in
+        // the manifest must resolve through the kernel's own sysfs serial,
+        // or libxl INVALs the whole domain create (2026-07-12 boot).
+        let (_t, dev, sys) = fake_nvme_tree();
+        let src = "/dev/disk/by-id/nvme-Fake_Disk_2TB_FAKESERIAL0042";
+        let got = resolve_disk_source_at(src, &dev, &sys).unwrap();
+        assert_eq!(got, dev.join("nvme0n1").to_string_lossy());
+    }
+
+    #[test]
+    fn resolve_by_id_nvme_partition_suffix() {
+        let (_t, dev, sys) = fake_nvme_tree();
+        let src = "/dev/disk/by-id/nvme-Fake_Disk_2TB_FAKESERIAL0042-part2";
+        let got = resolve_disk_source_at(src, &dev, &sys).unwrap();
+        assert_eq!(got, dev.join("nvme0n1p2").to_string_lossy());
+    }
+
+    #[test]
+    fn resolve_existing_path_passes_through() {
+        let (_t, dev, sys) = fake_nvme_tree();
+        let existing = dev.join("nvme0n1");
+        let got = resolve_disk_source_at(&existing.to_string_lossy(), &dev, &sys).unwrap();
+        assert_eq!(got, existing.to_string_lossy());
+    }
+
+    #[test]
+    fn resolve_wrong_serial_is_a_named_error() {
+        // Serial mismatch = wrong machine or missing drive. With two NVMes
+        // where the other one is the user's Windows disk, silently picking
+        // a device would be a data-loss bug — it must be a loud error.
+        let (_t, dev, sys) = fake_nvme_tree();
+        let src = "/dev/disk/by-id/nvme-Other_Disk_1TB_DIFFERENTSERIAL";
+        let err = resolve_disk_source_at(src, &dev, &sys).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("DIFFERENTSERIAL") && msg.contains("no NVMe controller"),
+                "error must name the unmatched serial: {msg}");
     }
 
     #[test]

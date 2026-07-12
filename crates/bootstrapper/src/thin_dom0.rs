@@ -135,11 +135,32 @@ pub struct ThinDom0Plan {
     /// right partition by-uuid (so it survives device renumbering).
     pub user_root_uuid: String,
     /// Parent block device (whole disk) backing `user_root_device`.
-    /// e.g. /dev/nvme1n1 for an LV→LUKS→partition→disk chain. The
-    /// user-desktop guest receives THIS through xen-blkback so pygrub
-    /// can find /boot on a sibling partition. dom0 also reads this at
-    /// install time to discover the boot/EFI partitions.
+    /// e.g. /dev/nvme1n1 for an LV→LUKS→partition→disk chain. dom0 reads
+    /// this at install time to discover the boot/EFI partitions.
+    ///
+    /// NOTE: this is NO LONGER what the guest receives. Whole-disk
+    /// passthrough handed the guest the ESP too — and the ESP is the
+    /// firmware's COMMONS (\EFI\ubuntu\, \EFI\Dell\, \EFI\xen\ all live
+    /// there side by side), not the guest's property. Giving it away left
+    /// dom0 with nowhere on the machine to keep persistent state, and let
+    /// a routine `grub-install` inside the guest overwrite the bootloader
+    /// that starts RA. The guest now gets PARTITIONS (see
+    /// `user_root_partition` / `boot_partition`); dom0 keeps the ESP.
+    /// Ruling f37f1318, 2026-07-12.
     pub user_root_disk: PathBuf,
+    /// The partition that actually carries the user's root — the LUKS
+    /// container in an LV→LUKS→partition→disk chain (e.g.
+    /// /dev/disk/by-id/nvme-<model>_<serial>-part3). This is what the
+    /// guest receives as its root disk. The guest's initrd finds LUKS on
+    /// it, unlocks it, activates LVM, and mounts `root=` exactly as on
+    /// bare metal — it never needed the whole disk, only this.
+    pub user_root_partition: PathBuf,
+    /// The separate /boot partition (e.g. …-part2), when one exists.
+    /// Handed to the guest so its fstab `/boot` mount (by-UUID) resolves
+    /// and kernel upgrades inside the guest land somewhere real. `None`
+    /// when /boot is on the root filesystem — then there is nothing extra
+    /// to pass.
+    pub boot_partition: Option<PathBuf>,
     /// Filesystem type of the user's root (`ext4`, `btrfs`, `xfs`, …).
     /// Surfaced in the plan summary so the user sees what the guest
     /// will be booting against; not used for anything else yet.
@@ -230,8 +251,8 @@ impl ThinDom0Plan {
         // /, paths keep the "/boot" prefix and search uses the rootfs
         // UUID.
         let boot_dev = boot_mount_device_from_mountinfo(&mountinfo);
-        let (has_separate_boot, boot_fs_uuid) = match boot_dev {
-            Some(dev) => (true, uuid_for_device(&dev)?),
+        let (has_separate_boot, boot_fs_uuid) = match &boot_dev {
+            Some(dev) => (true, uuid_for_device(dev)?),
             None      => (false, uuid.clone()),
         };
 
@@ -242,6 +263,17 @@ impl ThinDom0Plan {
         // is the canonical case here). Falls back to canonical path if
         // by-id isn't populated for some reason.
         let user_root_disk = stable_disk_path_for(&parent_disk_for(&root.device)?);
+
+        // The partitions the guest actually receives. Whole-disk
+        // passthrough is retired (ruling f37f1318): it handed the guest
+        // the ESP, which is the firmware's commons and dom0's only
+        // possible home on a machine whose disks are otherwise entirely
+        // spoken for. Same by-id stable naming as the disk — backend-xen's
+        // resolve_disk_source() understands the `-partN` suffix and maps
+        // it through /sys/class/nvme serial matching in the udev-less dom0.
+        let user_root_partition =
+            stable_partition_path_for(&parent_partition_for(&root.device)?);
+        let boot_partition = boot_dev.as_deref().map(stable_partition_path_for);
 
         let xen_image_basename = discover_xen_image_under(Path::new("/boot"))
             .ok_or_else(|| ThinDom0Error::PreFlight(
@@ -294,6 +326,8 @@ impl ThinDom0Plan {
             user_root_uuid: uuid,
             user_root_fstype: fstype,
             user_root_disk,
+            user_root_partition,
+            boot_partition,
             persistent_state_dir: PathBuf::from("/var/lib/rotten-apple"),
             grub_entry_name: "rotten-apple ThinDom0".to_string(),
             has_separate_boot,
@@ -566,6 +600,28 @@ impl ThinDom0Plan {
         } else {
             eprintln!("    [esp] no ESP + xen-*.efi pair detected — BIOS-style \
                        multiboot2 GRUB entries only");
+        }
+
+        // Step 2b: dom0's HOME. ThinDom0 runs from RAM and owns no
+        // partition, so without this it forgets everything at every
+        // reboot — including, once the mesh lands, its own identity.
+        // state.img (ext4-in-a-file, loop-mounted at /var/lib/rotten-apple)
+        // and guest-esp.img (the guest's synthetic ESP) both live in
+        // \rotten-apple\ on the ESP, which is the firmware's commons and
+        // the one writable surface on this machine that no guest owns.
+        // Create-if-missing: state.img will hold the node key, so a re-lift
+        // must never wipe it. See thin_dom0_esp_state (ruling f37f1318).
+        if let (Some(esp_dev), Some(esp_uuid)) = (&self.esp_device, &self.esp_fs_uuid) {
+            let _ = esp_dev;
+            let state_inputs = crate::thin_dom0_esp_state::EspStateInputs {
+                esp_mount: PathBuf::from("/boot/efi"),
+                esp_fs_uuid: esp_uuid.clone(),
+            };
+            crate::thin_dom0_esp_state::stage_esp_state(&state_inputs, self.dry_run)
+                .map_err(|e| ThinDom0Error::PreFlight(format!("esp state: {e}")))?;
+        } else {
+            eprintln!("    [esp-state] no ESP — dom0 has no persistent home; \
+                       logs fall back to /boot-host and a debug stick");
         }
 
         // Step 3: persist the user-desktop manifest on host (in addition to
@@ -911,6 +967,54 @@ fn parent_disk_for(dev: &Path) -> Result<PathBuf> {
             dev.display())))
 }
 
+/// Walk the same dependency chain as [`parent_disk_for`], but stop one
+/// level earlier: return the PARTITION that carries `dev`, not the disk.
+/// For /dev/mapper/ubuntu--vg-ubuntu--lv (LV→LUKS→partition→disk) this
+/// returns /dev/nvme0n1p3 — the LUKS container.
+///
+/// That partition, not the whole disk, is what the user-desktop guest
+/// receives. Its initrd finds LUKS on it, unlocks, activates LVM and
+/// mounts `root=` exactly as on bare metal; it never needed the disk.
+/// Keeping the disk lets dom0 keep the ESP, which is the only place on
+/// this machine dom0 can persist anything (ruling f37f1318).
+fn parent_partition_for(dev: &Path) -> Result<PathBuf> {
+    let dev_s = dev.to_str().ok_or_else(|| ThinDom0Error::PreFlight(
+        format!("non-utf8 device path: {}", dev.display())))?;
+    let out = std::process::Command::new("lsblk")
+        .args(["--inverse", "-no", "PATH,TYPE", dev_s])
+        .output()
+        .map_err(|e| ThinDom0Error::PreFlight(
+            format!("spawn lsblk: {e} (is util-linux installed?)")))?;
+    if !out.status.success() {
+        return Err(ThinDom0Error::PreFlight(format!(
+            "lsblk exit={} for {}: {}",
+            out.status, dev.display(),
+            String::from_utf8_lossy(&out.stderr))));
+    }
+    parse_lsblk_for_partition(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| ThinDom0Error::PreFlight(format!(
+            "no row of TYPE=part in lsblk output for {} — the root device \
+             sits directly on a disk with no partition table? Partition \
+             passthrough needs a partition to hand the guest.",
+            dev.display())))
+}
+
+/// Pure parser for `lsblk --inverse -no PATH,TYPE <dev>`: first TYPE=part
+/// row. Sibling of [`parse_lsblk_for_disk`]; the two rows live in the same
+/// output (…crypt, lvm, disk, part on this laptop), so we parse whichever
+/// level the caller wants.
+fn parse_lsblk_for_partition(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        let path = cols.next()?;
+        let kind = cols.next()?;
+        if kind == "part" {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
 /// Partition number of a partition device node, for `efibootmgr -p`.
 /// Trailing decimal digits: /dev/nvme0n1p1 → 1, /dev/sda3 → 3. Whole
 /// disks (/dev/nvme0n1) would mis-parse — but callers only pass ESP
@@ -973,13 +1077,39 @@ fn parse_lsblk_for_disk(stdout: &str) -> Option<PathBuf> {
 fn pick_stable_disk_path(canonical: &Path, by_id_entries: &[(PathBuf, PathBuf)])
     -> Option<PathBuf>
 {
+    pick_stable_path(canonical, by_id_entries, ByIdKind::Disk)
+}
+
+/// Whole-disk by-id names (`nvme-<model>_<serial>`) vs partition ones
+/// (`nvme-<model>_<serial>-part3`). Same picking rules, opposite filter —
+/// and getting the filter backwards is not a cosmetic bug: the partition
+/// path is what the guest's ROOT DISK is named, and falling back to the
+/// canonical `/dev/nvme0n1p3` re-opens exactly the hazard by-id exists to
+/// close (NVMe enumeration flips nvme0 ↔ nvme1 between boots, and the
+/// other disk on this machine is the user's Windows install — handing it
+/// out `rw-exclusive` would eat it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByIdKind { Disk, Partition }
+
+fn pick_stable_partition_path(canonical: &Path, by_id_entries: &[(PathBuf, PathBuf)])
+    -> Option<PathBuf>
+{
+    pick_stable_path(canonical, by_id_entries, ByIdKind::Partition)
+}
+
+fn pick_stable_path(
+    canonical: &Path,
+    by_id_entries: &[(PathBuf, PathBuf)],
+    kind: ByIdKind,
+) -> Option<PathBuf> {
     let mut candidates: Vec<&Path> = by_id_entries.iter()
         .filter(|(_, target)| target == canonical)
         .map(|(link, _)| link.as_path())
         .filter(|link| {
-            // Skip partition rows and exotic identifier styles.
             let name = link.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.contains("-part") { return false; }
+            // A `-partN` suffix is exactly what distinguishes the two.
+            let is_part = name.contains("-part");
+            if is_part != (kind == ByIdKind::Partition) { return false; }
             if name.starts_with("nvme-eui.") { return false; }
             name.starts_with("nvme-")
                 || name.starts_with("wwn-")
@@ -988,12 +1118,18 @@ fn pick_stable_disk_path(canonical: &Path, by_id_entries: &[(PathBuf, PathBuf)])
         .collect();
     if candidates.is_empty() { return None; }
     // Prefer un-suffixed names (e.g. `nvme-Samsung_..._S7U6` over
-    // `nvme-Samsung_..._S7U6_1` which is a duplicate namespace alias).
+    // `nvme-Samsung_..._S7U6_1`, a duplicate namespace alias). For
+    // partitions the `_1` sits BEFORE the `-partN`, so strip that first —
+    // otherwise every partition name ends in a digit and the check is
+    // meaningless.
     let unsuffixed: Vec<&&Path> = candidates.iter()
         .filter(|p| {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            // "ends with _<digit>" → name has at least 2 chars, second-to-last is '_', last is digit
-            let bytes = name.as_bytes();
+            let base = match name.rsplit_once("-part") {
+                Some((b, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => b,
+                _ => name,
+            };
+            let bytes = base.as_bytes();
             !(bytes.len() >= 2
               && bytes[bytes.len() - 2] == b'_'
               && bytes[bytes.len() - 1].is_ascii_digit())
@@ -1022,6 +1158,30 @@ fn stable_disk_path_for(canonical: &Path) -> PathBuf {
         Err(_) => return canonical.to_path_buf(),
     };
     pick_stable_disk_path(canonical, &entries)
+        .unwrap_or_else(|| canonical.to_path_buf())
+}
+
+/// Same as [`stable_disk_path_for`], but for a PARTITION node
+/// (/dev/nvme0n1p3 → /dev/disk/by-id/nvme-<model>_<serial>-part3).
+///
+/// The guest's root disk is a partition now, so this is the path that
+/// protects it. backend-xen's `resolve_disk_source()` re-resolves the
+/// `-partN` suffix through /sys/class/nvme serial matching inside the
+/// udev-less dom0, which is what keeps the guest off the Windows disk when
+/// NVMe enumeration flips.
+fn stable_partition_path_for(canonical: &Path) -> PathBuf {
+    let by_id = Path::new("/dev/disk/by-id");
+    let entries: Vec<(PathBuf, PathBuf)> = match std::fs::read_dir(by_id) {
+        Ok(rd) => rd.flatten()
+            .filter_map(|entry| {
+                let link = entry.path();
+                let target = std::fs::canonicalize(&link).ok()?;
+                Some((link, target))
+            })
+            .collect(),
+        Err(_) => return canonical.to_path_buf(),
+    };
+    pick_stable_partition_path(canonical, &entries)
         .unwrap_or_else(|| canonical.to_path_buf())
 }
 
@@ -1268,6 +1428,43 @@ mod tests {
     }
 
     #[test]
+    fn pick_stable_partition_path_keeps_the_part_suffix() {
+        // The guest's ROOT DISK is a partition now. This nearly shipped
+        // broken: pick_stable_disk_path drops every `-part` row (it was
+        // written for whole disks), so the partition silently fell back to
+        // the canonical /dev/nvme0n1p3 — re-opening the exact hazard by-id
+        // exists to close. NVMe enumeration is firmware-dependent and can
+        // swap nvme0 ↔ nvme1 between boots; the other disk here is the
+        // user's WINDOWS install, and the guest takes its root rw-exclusive.
+        //
+        // Real by-id shape from this laptop, `_1` namespace dups included.
+        let canonical = PathBuf::from("/dev/nvme0n1p3");
+        let entries: Vec<(PathBuf, PathBuf)> = vec![
+            // the whole-disk row — must LOSE when we want a partition
+            (PathBuf::from("/dev/disk/by-id/nvme-Samsung_SSD_990_EVO_Plus_2TB_S7U6NU0Y743256F"),
+             PathBuf::from("/dev/nvme0n1")),
+            // the _1 namespace dup of the partition — must LOSE. Note the
+            // `_1` sits BEFORE `-part3`, so a naive "ends with _<digit>"
+            // check never sees it (every partition name ends in a digit).
+            (PathBuf::from("/dev/disk/by-id/nvme-Samsung_SSD_990_EVO_Plus_2TB_S7U6NU0Y743256F_1-part3"),
+             PathBuf::from("/dev/nvme0n1p3")),
+            // the primary partition row — must WIN
+            (PathBuf::from("/dev/disk/by-id/nvme-Samsung_SSD_990_EVO_Plus_2TB_S7U6NU0Y743256F-part3"),
+             PathBuf::from("/dev/nvme0n1p3")),
+            // a DIFFERENT partition of the same disk — must LOSE
+            (PathBuf::from("/dev/disk/by-id/nvme-Samsung_SSD_990_EVO_Plus_2TB_S7U6NU0Y743256F-part2"),
+             PathBuf::from("/dev/nvme0n1p2")),
+        ];
+        let pick = pick_stable_partition_path(&canonical, &entries).unwrap();
+        assert_eq!(pick, PathBuf::from(
+            "/dev/disk/by-id/nvme-Samsung_SSD_990_EVO_Plus_2TB_S7U6NU0Y743256F-part3"));
+
+        // And the two pickers must never trade places.
+        assert!(pick_stable_disk_path(&canonical, &entries).is_none(),
+                "a partition must not resolve through the whole-disk picker");
+    }
+
+    #[test]
     fn pick_stable_disk_path_returns_none_when_no_matches() {
         // If by-id is empty or nothing points at our canonical device,
         // return None so the caller can fall back to the canonical path
@@ -1362,6 +1559,8 @@ mod tests {
             user_root_uuid: "abcd-1234-cafe-babe".to_string(),
             user_root_fstype: "ext4".to_string(),
             user_root_disk: PathBuf::from("/dev/nvme1n1"),
+            user_root_partition: PathBuf::from("/dev/nvme1n1p3"),
+            boot_partition: Some(PathBuf::from("/dev/nvme1n1p2")),
             persistent_state_dir: PathBuf::from("/var/lib/rotten-apple"),
             grub_entry_name: "rotten-apple ThinDom0".to_string(),
             has_separate_boot: true,
@@ -1452,8 +1651,10 @@ mod tests {
                 "summary must announce the GRUB preview");
         assert!(s.contains("menuentry 'rotten-apple ThinDom0'"),
                 "preview must include the actual menuentry header");
-        assert!(s.contains("search --no-floppy --fs-uuid --set=root boot-uuid-1111"),
-                "preview must use the boot fs UUID, not the rootfs UUID");
+        // ESP host → chainload entries search for the ESP's fs UUID
+        // (the multiboot2 fallback that searched the boot fs is gone).
+        assert!(s.contains("search --no-floppy --fs-uuid --set=root B6D5-2FF2"),
+                "preview must search for the ESP fs UUID: {s}");
     }
 
     #[test]

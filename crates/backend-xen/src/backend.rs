@@ -104,7 +104,27 @@ impl HypervisorBackend for XenBackend {
         let raw_ctx = ctx.raw_mut();
 
         let mode_sel = select_mode(profile, &LsblkProbe);
-        let plan = DomainConfigPlan::from_profile(profile, mode_sel.mode)?;
+        let mut plan = DomainConfigPlan::from_profile(profile, mode_sel.mode)?;
+
+        // Manifest disk identities (by-id) → device nodes that exist in
+        // THIS dom0. No udev here, so /dev/disk/by-id is empty and libxl
+        // would INVAL on the stat — resolve via /sys/class/nvme instead.
+        for d in &mut plan.disks {
+            d.source = crate::config::resolve_disk_source(&d.source)?;
+        }
+
+        // Direct-boot pre-flight: libxl reports a missing kernel file as a
+        // bare ERROR_INVAL with no path in the message — name the file
+        // here instead so the cockpit's one-line error is actionable
+        // (e.g. /init failed to stage it before releasing /boot-host).
+        for (what, path) in [("kernel", &plan.kernel), ("initrd", &plan.ramdisk)] {
+            if let Some(p) = path
+                && !std::path::Path::new(p).is_file()
+            {
+                return Err(BackendError::insufficient_resources(format!(
+                    "[boot] direct-boot {what} not found at {p}")));
+            }
+        }
 
         // SAFETY: raw_ctx is a valid libxl_ctx; OwnedDomainConfig handles
         // its own dispose lifecycle on every error path inside ::new and

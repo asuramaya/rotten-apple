@@ -1937,6 +1937,10 @@ enum Mode {
     /// overlay never appears again on this account.
     FirstRunWelcome,
     ConfirmKill { handle: GuestHandle },
+    /// [q] must never be a one-keystroke exit: on dom0 the cockpit IS the
+    /// console — quitting drops tty1 to the respawn loop's blank gap and
+    /// reads as a bricked machine (operator report, 2026-07-12).
+    ConfirmQuit,
     ConfirmPromote,
     /// `[B]` confirmation. `target` is the mode we'll switch INTO if
     /// the user confirms — i.e. the opposite of `state.boot_mode`.
@@ -2318,6 +2322,15 @@ impl State {
                     _ => { self.mode = Mode::Normal; None }
                 }
             }
+            Mode::ConfirmQuit => {
+                match k.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.should_quit = true;
+                    }
+                    _ => { self.mode = Mode::Normal; }
+                }
+                None
+            }
             Mode::ConfirmPromote => {
                 match k.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -2548,7 +2561,7 @@ impl State {
             return None;
         }
         match k.code {
-            KeyCode::Char('q') => { self.should_quit = true; None }
+            KeyCode::Char('q') => { self.mode = Mode::ConfirmQuit; None }
             KeyCode::Char('r') => Some(Cmd::Refresh),
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.mode = Mode::HelpOverlay; None
@@ -2840,6 +2853,7 @@ fn render(f: &mut Frame, state: &mut State) {
         Mode::ConfirmKill { handle } => {
             render_confirm_kill(f, area, handle);
         }
+        Mode::ConfirmQuit => render_confirm_quit(f, area),
         Mode::ConfirmPromote => render_confirm_promote(f, area),
         Mode::ConfirmBootMode { target } =>
             render_confirm_boot_mode(f, area, state.boot_mode, *target),
@@ -3412,6 +3426,7 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Esc", " or any key to dismiss");
         }
         Mode::ConfirmKill { .. }
+        | Mode::ConfirmQuit
         | Mode::ConfirmPromote
         | Mode::ConfirmBootMode { .. } => {
             push(&mut primary, "y", "es");
@@ -3892,6 +3907,25 @@ fn render_confirm_kill(f: &mut Frame, area: Rect, handle: &GuestHandle) {
         width: 60,
         height: 8,
         accent: Color::Red,
+    };
+    widgets::render_overlay_card(f, area, card);
+}
+
+fn render_confirm_quit(f: &mut Frame, area: Rect) {
+    let card = widgets::OverlayCard {
+        title: "confirm",
+        headline: Some(Line::from(Span::styled("quit cockpit?",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)))),
+        body: vec![
+            Line::from("  On dom0 the cockpit is the console — quitting"),
+            Line::from("  leaves tty1 to the respawn loop (it returns in ~2s)."),
+            Line::from("  Guests keep running either way."),
+        ],
+        footer: Some(Line::from(Span::styled("  [y] quit   [Esc] stay",
+            Style::default().fg(Color::Yellow)))),
+        width: 60,
+        height: 9,
+        accent: Color::Yellow,
     };
     widgets::render_overlay_card(f, area, card);
 }

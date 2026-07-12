@@ -85,6 +85,18 @@ pub fn select_mode(profile: &Profile, probe: &dyn DiskProbe) -> ModeSelection {
         };
     }
 
+    // An explicit direct-boot kernel IS the Linux signal — no disk probe
+    // needed (and none possible on a busybox dom0 without lsblk, where
+    // the probe's failure would otherwise mis-route this guest to HVM
+    // and a qemu-dm that the slim rootfs doesn't ship).
+    if profile.boot.mode == "direct" {
+        return ModeSelection {
+            mode: XenDomainMode::Pvh,
+            rationale: "[boot] mode = \"direct\" declares an explicit Linux \
+                        kernel; PVH without probing the disk".into(),
+        };
+    }
+
     if let Some(src) = profile.storage.root.source.as_deref()
         .or(profile.storage.root.path.as_deref())
         && probe.looks_linux(src)
@@ -140,6 +152,21 @@ mod tests {
             mode = "none"
             [autostart]
         "#)
+    }
+
+    #[test]
+    fn direct_boot_short_circuits_to_pvh_without_probing() {
+        // On a busybox dom0 there is no lsblk, so the disk probe always
+        // fails — an explicit direct-boot kernel must still land on PVH,
+        // never fall through to HVM (whose qemu-dm the slim rootfs
+        // doesn't ship).
+        let mut p = linux_disk_profile();
+        p.boot.mode = "direct".into();
+        p.boot.kernel = Some("/run/rotten-apple/guest/vmlinuz".into());
+        let sel = select_mode(&p, &FakeProbe { linux: false });
+        assert_eq!(sel.mode, XenDomainMode::Pvh,
+                   "direct boot must select PVH regardless of probe: {}",
+                   sel.rationale);
     }
 
     fn linux_disk_profile_path_only() -> Profile {

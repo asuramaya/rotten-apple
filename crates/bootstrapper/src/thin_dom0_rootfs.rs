@@ -162,6 +162,15 @@ r#"#!/bin/busybox sh
 PERSIST_LOG=""
 TMP_LOG=/tmp/init.log
 
+# dom0's home on the ESP (see mount_esp_state). Loop devices are FIXED, not
+# `losetup -f`: the guest manifest is rendered at INSTALL time and must name
+# a device that will exist at BOOT time. ThinDom0 is a closed world — dom0
+# creates every loop device on this system — so fixed numbers cannot collide.
+# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
+# a test pins the pair together.
+STATE_LOOP=/dev/loop0
+GUEST_ESP_LOOP=/dev/loop7
+
 stage() {
     msg="[init] $*"
     echo "$msg" > /dev/console 2>/dev/null
@@ -265,6 +274,143 @@ mount_host_boot() {
     return 1
 }
 
+# ensure_loop_node(): devtmpfs creates /dev/loopN when the loop module
+# loads (CONFIG_BLK_DEV_LOOP_MIN_COUNT), but don't bet dom0's only home on
+# a kernel config we don't own. Loop is major 7, minor N.
+ensure_loop_node() {
+    [ -b "$1" ] && return 0
+    mknod "$1" b 7 "$2" 2>/dev/null
+}
+
+# mount_esp_state(): dom0's PERMANENT HOME, and the guest's synthetic ESP.
+#
+# ThinDom0 runs entirely from RAM — the initramfs IS the root filesystem —
+# so dom0 forgets everything at every reboot unless it owns a writable
+# filesystem somewhere. On this machine there is nowhere obvious: both M.2
+# slots are populated, the user's disk has zero free bytes and zero free
+# LVM extents, and removable media is disqualified by ruling (anything not
+# permanently attached is disposable and dangerous).
+#
+# The answer was already on the disk. The ESP is the FIRMWARE'S COMMONS —
+# \EFI\ubuntu\, \EFI\Dell\, \EFI\BOOT\ and \EFI\xen\ already sit there side
+# by side, exactly as the UEFI spec intends. It was never the guest's
+# property; whole-disk passthrough just handed it over along with
+# everything else. The guest now gets PARTITIONS, dom0 keeps the ESP, and
+# dom0 has a permanent home that cost no hardware. (Ruling f37f1318.)
+#
+# Identify OUR ESP by the one marker that cannot lie: \EFI\xen\xen.efi is
+# the hypervisor this very kernel booted from. Then:
+#   - loop-mount \rotten-apple\state.img (ext4 IN A FILE — vfat has no
+#     permission bits for swtpm NVRAM and no journal; the image is
+#     preallocated so its FAT entries never change and vfat's missing
+#     journal never bites) at /var/lib/rotten-apple.
+#   - loop-BIND \rotten-apple\guest-esp.img so libxl finds the guest's
+#     synthetic ESP at guest-create time. The guest's fstab mounts
+#     /boot/efi by UUID with `defaults 0 1` and NO nofail — absent it, the
+#     guest fails local-fs.target and lands in an emergency shell.
+#
+# Degrades quietly at every step: no ESP, no image, no loop module → return
+# 1, and the caller falls back to a removable debug stick, then to
+# /boot-host. dom0 must ALWAYS boot. Forensics are a bonus, never a
+# precondition — that lesson cost two black-screen nights.
+mount_esp_state() {
+    mkdir -p /esp /var/lib/rotten-apple
+    try "modprobe loop" timeout 10 modprobe loop
+    try "modprobe vfat" timeout 10 modprobe vfat
+
+    _found=0
+    for dev in /dev/nvme*n*p* /dev/sd*[0-9]* /dev/vd*[0-9]*; do
+        [ -b "$dev" ] || continue
+        timeout 5 mount -t vfat "$dev" /esp 2>/dev/null || continue
+        if [ -f /esp/EFI/xen/xen.efi ]; then
+            _found=1
+            stage "ESP: $dev (carries the xen.efi we booted)"
+            break
+        fi
+        # Not ours (a Windows ESP, a stray vfat) — release the CANDIDATE and
+        # keep looking. This is the only place /esp is ever unmounted: once
+        # claimed below, it stays mounted for the life of dom0.
+        umount /esp 2>/dev/null
+    done
+    [ "$_found" = 1 ] || { stage "no ESP with /EFI/xen/xen.efi found"; return 1; }
+
+    if [ ! -f /esp/rotten-apple/state.img ]; then
+        stage "ESP has no rotten-apple/state.img — re-run the lift"
+        return 1
+    fi
+    ensure_loop_node "$STATE_LOOP" 0
+    if ! losetup "$STATE_LOOP" /esp/rotten-apple/state.img 2>/dev/null; then
+        stage "FAIL  losetup $STATE_LOOP state.img"
+        return 1
+    fi
+    if ! timeout 5 mount -t ext4 "$STATE_LOOP" /var/lib/rotten-apple 2>/dev/null; then
+        stage "FAIL  mount $STATE_LOOP at /var/lib/rotten-apple"
+        losetup -d "$STATE_LOOP" 2>/dev/null
+        return 1
+    fi
+    if [ ! -f /var/lib/rotten-apple/.rotten-apple-state ]; then
+        stage "FAIL  state.img mounted but carries no marker"
+        umount /var/lib/rotten-apple 2>/dev/null
+        losetup -d "$STATE_LOOP" 2>/dev/null
+        return 1
+    fi
+
+    # The guest's synthetic ESP. A failure here does NOT fail dom0's home:
+    # the guest simply won't create, and backend-xen names the missing
+    # device explicitly in cockpit-stderr.log. dom0 still boots, still logs.
+    if [ -f /esp/rotten-apple/guest-esp.img ]; then
+        ensure_loop_node "$GUEST_ESP_LOOP" 7
+        if losetup "$GUEST_ESP_LOOP" /esp/rotten-apple/guest-esp.img 2>/dev/null; then
+            stage "guest ESP bound: $GUEST_ESP_LOOP -> guest-esp.img"
+        else
+            stage "FAIL  losetup $GUEST_ESP_LOOP (guest will not create)"
+        fi
+    else
+        stage "ESP has no rotten-apple/guest-esp.img (guest will not create)"
+    fi
+    return 0
+}
+
+# mount_state_volume(): find dom0's persistent home and mount it at
+# /var/lib/rotten-apple. Two sources, in priority order:
+#
+#   1. THE ESP (mount_esp_state, above) — permanent, internal, no hardware
+#      cost. This is the real answer and the default on any UEFI machine.
+#   2. A removable marker volume — a stick or SD carrying
+#      `.rotten-apple-state` at its root. DEBUG AND RECOVERY ONLY: never
+#      load-bearing (operator's ruling — anything not permanently attached
+#      is disposable and dangerous). Kept because it is exactly the right
+#      tool for a box whose ESP is broken or absent, and it costs nothing:
+#      the marker contract is identical, so one code path serves both.
+#
+# Marker-file discovery, not label: there is no udev here and busybox blkid
+# isn't guaranteed, but try-mount + test -f is free. Removable enumeration
+# takes seconds after modprobe — poll ~10s, then give up. Finding nothing
+# is FINE: dom0 degrades to /boot-host logging and boots normally.
+mount_state_volume() {
+    mkdir -p /var/lib/rotten-apple
+    if mount_esp_state; then
+        return 0
+    fi
+    stage "no ESP home — falling back to removable debug media"
+    _sv=0
+    while [ "$_sv" -lt 10 ]; do
+        for dev in /dev/sd[a-z] /dev/sd*[0-9]* /dev/mmcblk[0-9] /dev/mmcblk*p*; do
+            [ -b "$dev" ] || continue
+            if timeout 5 mount -t ext4 "$dev" /var/lib/rotten-apple 2>/dev/null; then
+                if [ -f /var/lib/rotten-apple/.rotten-apple-state ]; then
+                    stage "state volume: $dev (removable debug media)"
+                    return 0
+                fi
+                umount /var/lib/rotten-apple 2>/dev/null
+            fi
+        done
+        _sv=$((_sv + 1))
+        sleep 1
+    done
+    return 1
+}
+
 stage "rotten-apple ThinDom0 /init starting"
 
 # busybox shipped as a single binary; install symlinks for every applet
@@ -317,6 +463,18 @@ try "modprobe virtio_pci" timeout 10 modprobe virtio_pci
 try "modprobe virtio_blk" timeout 10 modprobe virtio_blk
 try "modprobe virtio_scsi" timeout 10 modprobe virtio_scsi
 try "modprobe sd_mod"      timeout 10 modprobe sd_mod
+# dom0 state volume drivers — dom0's ONLY persistent writable home
+# (both NVMes belong whole-disk to guests). USB stick (prototype) needs
+# the xhci controller up EARLY — the generic PCI coldplug below runs
+# after mount_host_boot, too late for the state volume to catch the
+# risky-coldplug logs. SD card (final target) rides the Realtek PCIe
+# reader (rtsx_pci + rtsx_pci_sdmmc + mmc_block).
+try "modprobe xhci_pci"       timeout 10 modprobe xhci_pci
+try "modprobe usb_storage"    timeout 10 modprobe usb_storage
+try "modprobe uas"            timeout 10 modprobe uas
+try "modprobe rtsx_pci"       timeout 10 modprobe rtsx_pci
+try "modprobe rtsx_pci_sdmmc" timeout 10 modprobe rtsx_pci_sdmmc
+try "modprobe mmc_block"      timeout 10 modprobe mmc_block
 
 # xen-pciback — needed to honor `xen-pciback.hide=(<bdf>)` from the
 # kernel cmdline. Without this module loaded, the hide directive is
@@ -350,8 +508,55 @@ if mount_host_boot; then
         ls -la /dev/nvme* /dev/sd* /dev/mmcblk* /dev/vd* /dev/xvd* 2>/dev/null
     } >> "$PERSIST_LOG" 2>/dev/null
     stage "persistent log: $PERSIST_LOG"
+
+    # Stage the guest kernel: the user-desktop guest direct-boots the
+    # host's OWN kernel + initrd (this python-less rootfs cannot run
+    # pygrub). Copied into /run (tmpfs) so they survive the /boot-host
+    # release before the cockpit handoff — libxl reads them once, at
+    # guest-create time. cp -L follows Ubuntu's vmlinuz/initrd.img
+    # symlinks. ~70 MB of RAM against dom0's 4 GB boot allocation.
+    # Both mount layouts: separate /boot mounts the kernels at the fs
+    # root; /boot-on-root keeps them under /boot.
+    GUEST_STAGE=/run/rotten-apple/guest
+    mkdir -p "$GUEST_STAGE"
+    for _pfx in /boot-host /boot-host/boot; do
+        if [ -f "$_pfx/vmlinuz" ]; then
+            try "stage guest kernel from $_pfx" \
+                cp -L "$_pfx/vmlinuz" "$GUEST_STAGE/vmlinuz"
+            try "stage guest initrd from $_pfx" \
+                cp -L "$_pfx/initrd.img" "$GUEST_STAGE/initrd.img"
+            break
+        fi
+    done
 else
     stage "FAIL  could not mount host /boot for persistent log"
+fi
+
+# dom0's HOME — the ESP's state.img, or a removable debug volume as
+# fallback. Mounted BEFORE the risky KMS coldplug below so its log catches
+# a wedge there, and before the /boot-host release so logging survives the
+# guest taking its partitions. When found, the persistent log MOVES here
+# (carrying the full history so far); /boot-host stays only as the kernel-
+# staging path and dies at the release.
+#
+# NOTE the asymmetry, and keep it: /boot-host is RELEASED (the guest owns
+# that filesystem), /esp is NEVER released (dom0 owns it, exclusively, and
+# it holds both dom0's state and the guest's synthetic ESP image).
+if mount_state_volume; then
+    _state_log_dir=/var/lib/rotten-apple/log
+    mkdir -p "$_state_log_dir"
+    _state_log="$_state_log_dir/init-$(date +%Y%m%d-%H%M%S 2>/dev/null || echo unknown).log"
+    {
+        echo "=== rotten-apple ThinDom0 /init log (state volume) ==="
+        echo "kernel : $(uname -r 2>/dev/null)"
+        echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+        echo "==="
+        cat "$TMP_LOG" 2>/dev/null
+    } >> "$_state_log" 2>/dev/null
+    PERSIST_LOG="$_state_log"
+    stage "state volume at /var/lib/rotten-apple — persistent log moved there"
+else
+    stage "no state volume (marker .rotten-apple-state) — logs stay on /boot-host"
 fi
 
 # Light the panel. THE reason ThinDom0 black-screened for weeks: this is a
@@ -541,7 +746,51 @@ if [ -x /usr/local/bin/rotten-apple ]; then
 fi
 
 dump_xen_logs
+
+# Release the host's /boot BEFORE cockpit can autostart the user-desktop
+# guest: that FILESYSTEM is handed to the guest rw-exclusive, and dom0
+# keeping it mounted would double-mount the guest's ext4 and corrupt it
+# (Sacred Ubuntu).
+#
+# The invariant is per-FILESYSTEM, not per-disk — that distinction is what
+# gives dom0 a home at all. dom0 and the guest DO share the physical disk:
+# the guest holds /boot and the LUKS root partition, dom0 holds the ESP.
+# Sharing a disk is ordinary Xen; sharing a filesystem would be corruption.
+# So /boot-host is released here and /esp is NOT — never add it below.
+#
+# If the persistent log lives on dom0's home it keeps going; if it lives on
+# /boot-host it must end here (the dump_xen_logs snapshot above was its last
+# write). The guest kernel staged into /run earlier is unaffected (tmpfs).
+if grep -q ' /boot-host ' /proc/mounts 2>/dev/null; then
+    case "$PERSIST_LOG" in
+        /boot-host/*)
+            stage "releasing host boot disk — persistent log ends here"
+            PERSIST_LOG=""
+            ;;
+        *)
+            stage "releasing host boot disk — logs continue on state volume"
+            ;;
+    esac
+    try "umount /boot-host" umount /boot-host
+    if grep -q ' /boot-host ' /proc/mounts 2>/dev/null; then
+        # Nothing should hold it open (logs are open-append-close), but a
+        # stuck fd must not leave the disk double-mountable — detach lazily.
+        try "umount -l /boot-host (lazy fallback)" umount -l /boot-host
+    fi
+fi
+
 stage "init complete — handing off to cockpit on tty1"
+
+# Cockpit stderr goes to a FILE, not tty1: the TUI owns stdout, so
+# anything on stderr (libxl's xtl logger — the ONLY place libxl explains
+# an ERROR_INVAL in detail — plus Rust panics) was being painted over
+# and lost. Prefer the state volume so the log survives reboots.
+if [ -f /var/lib/rotten-apple/.rotten-apple-state ]; then
+    COCKPIT_ERRLOG=/var/lib/rotten-apple/log/cockpit-stderr.log
+else
+    COCKPIT_ERRLOG=/var/log/cockpit-stderr.log
+fi
+stage "cockpit stderr -> $COCKPIT_ERRLOG (libxl detail lands there)"
 
 # Cockpit on tty1 in a respawn loop. If the cockpit binary itself is
 # broken (missing libs, etc.), respawning helps nothing — fall through
@@ -556,7 +805,7 @@ while true; do
     fi
     setsid -c /usr/local/bin/rotten-apple cockpit \
         --manifest "$COCKPIT_MANIFEST" \
-        < /dev/tty1 > /dev/tty1 2>&1
+        < /dev/tty1 > /dev/tty1 2>> "$COCKPIT_ERRLOG"
     rc=$?
     stage "cockpit exited rc=$rc"
     COCKPIT_FAILS=$((COCKPIT_FAILS + 1))
@@ -795,6 +1044,13 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 const DOM0_SEED_MODULES: &[&str] = &[
     // storage + root fs
     "nvme", "nvme_core", "sd_mod", "ext4",
+    // dom0's HOME on the ESP. `loop` binds state.img (ext4 in a file) and
+    // the guest's synthetic ESP; `vfat` (+ its NLS charsets, which the
+    // kernel request_module()s from the FAT default codepage/iocharset)
+    // mounts the ESP itself. Miss any of these and dom0 cannot reach its
+    // own state — it boots, but amnesiac and blind. See mount_esp_state().
+    "loop", "vfat", "fat",
+    "nls_cp437", "nls_iso8859-1", "nls_ascii",
     // xen control plane + PV backends + passthrough (must match /init)
     "xen_blkback", "xen_netback", "xenfs",
     "xen_gntdev", "xen_gntalloc", "xen_evtchn", "xen_pciback",
@@ -802,6 +1058,13 @@ const DOM0_SEED_MODULES: &[&str] = &[
     "bridge", "af_packet",
     // USB host controllers (dock / USB-NIC enumeration)
     "xhci_pci", "xhci_hcd",
+    // Removable DEBUG media only — never load-bearing (operator's ruling,
+    // 2026-07-12: anything not permanently attached is disposable and
+    // dangerous). dom0's real home is the ESP; a marker-bearing stick is
+    // the fallback when there is no ESP, and the forensics drop for a box
+    // that won't boot.
+    "usb_storage", "uas",
+    "rtsx_pci", "rtsx_pci_sdmmc", "mmc_block",
     // input: internal PS/2 keyboard (i8042/atkbd) + USB HID keyboards, so
     // the cockpit's VT/stdin actually gets key events. Without these the
     // kernel delivers zero keystrokes and crossterm's event::read() on tty1
@@ -1194,6 +1457,119 @@ mod tests {
         assert!(!has("udev"), "udev pulls systemd; ThinDom0 reads /sys directly via cockpit");
         assert!(!has("openssh-server"),
                 "use dropbear instead of openssh-server (smaller, faster)");
+    }
+
+    #[test]
+    fn init_script_state_volume_contract() {
+        // dom0's home. Pin the load-bearing pieces: marker-file discovery
+        // (no udev/blkid in busybox init), the mount point matching the
+        // manifest's persistent_state_dir, drivers loaded BEFORE the scan,
+        // kernel staging BEFORE the /boot-host release, and the release NOT
+        // killing a state-volume log (only a /boot-host one).
+        let s = render_init_script();
+        assert!(s.contains(".rotten-apple-state"),
+                "state volume must be discovered by marker file");
+        assert!(s.contains("mount_state_volume"),
+                "state volume mount helper missing");
+        assert!(s.contains("/var/lib/rotten-apple"),
+                "state volume mounts at the persistent state dir");
+        let usb_probe = s.find("modprobe usb_storage").expect("usb_storage modprobe");
+        let sd_probe = s.find("modprobe rtsx_pci").expect("rtsx_pci modprobe");
+        let scan = s.find("if mount_state_volume").expect("state volume scan");
+        assert!(usb_probe < scan && sd_probe < scan,
+                "state volume drivers must load before the scan");
+        let stage_kernel = s.find("stage guest kernel").expect("guest kernel staging");
+        let release = s.find("releasing host").expect("boot disk release");
+        assert!(stage_kernel < release,
+                "guest kernel must be staged before /boot-host is released");
+        assert!(s.contains("/boot-host/*)"),
+                "release must clear PERSIST_LOG only when it lives on /boot-host");
+    }
+
+    #[test]
+    fn init_script_esp_is_dom0s_home_and_is_never_released() {
+        // The heart of ruling f37f1318. dom0 runs from RAM and owns no
+        // partition; the ESP — the firmware's commons — is its only
+        // permanent home. Two invariants, both fatal if broken:
+        //
+        //   1. The ESP is identified by \EFI\xen\xen.efi, the hypervisor
+        //      this kernel actually booted from. Any weaker test (label,
+        //      device order) can mount the WRONG machine's ESP.
+        //   2. /boot-host is released (the guest owns that filesystem);
+        //      /esp is NEVER released. Releasing it would take dom0's state
+        //      AND the guest's synthetic ESP out from under a running guest.
+        let s = render_init_script();
+        assert!(s.contains("mount_esp_state"), "ESP home helper missing");
+        assert!(s.contains("/esp/EFI/xen/xen.efi"),
+                "ESP must be identified by the xen.efi we booted, nothing weaker");
+        assert!(s.contains("/esp/rotten-apple/state.img"),
+                "dom0 state image path missing");
+        assert!(s.contains("umount /boot-host"),
+                "the guest's /boot filesystem must be released before it starts");
+
+        // /esp is unmounted in exactly ONE place: the probe loop, discarding
+        // a candidate that turned out not to be ours. Once CLAIMED it stays
+        // mounted for the life of dom0 — releasing it would pull dom0's state
+        // and the guest's synthetic ESP image out from under a running guest.
+        assert_eq!(s.matches("umount /esp").count(), 1,
+                   "/esp may only be unmounted while probing candidates");
+        let claimed = s.find("_found=1").expect("esp claim");
+        let last_umount = s.rfind("umount /esp").expect("probe umount");
+        assert!(last_umount > claimed,
+                "the only umount /esp must be the probe loop's reject path");
+        let release = s.find("# Release the host's /boot").expect("release block");
+        assert!(!s[release..].contains("umount /esp"),
+                "/esp must NEVER be released at handoff — it is dom0's home \
+                 AND holds the guest's synthetic ESP while the guest runs");
+
+        // The ESP is tried FIRST; removable media is only the fallback.
+        // Reverse this and a stray marker-bearing stick silently becomes
+        // load-bearing — exactly what the operator's ruling forbids.
+        let esp = s.find("if mount_esp_state; then").expect("esp tried");
+        let fallback = s.find("falling back to removable debug media")
+            .expect("removable fallback");
+        assert!(esp < fallback,
+                "the ESP must be dom0's primary home; removable media is a \
+                 debug fallback, never load-bearing");
+    }
+
+    #[test]
+    fn init_script_loop_devices_match_the_manifest() {
+        // The guest manifest is rendered at INSTALL time and names a loop
+        // device that /init binds at BOOT time. If these two ever drift,
+        // libxl fails the domain create with a bare "does not exist" and
+        // nothing in the codebase explains why. Pin them together.
+        use crate::thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
+        let s = render_init_script();
+        assert!(s.contains(&format!("STATE_LOOP={STATE_LOOP_DEV}")),
+                "/init's STATE_LOOP must equal thin_dom0_esp_state::STATE_LOOP_DEV");
+        assert!(s.contains(&format!("GUEST_ESP_LOOP={GUEST_ESP_LOOP_DEV}")),
+                "/init's GUEST_ESP_LOOP must equal \
+                 thin_dom0_esp_state::GUEST_ESP_LOOP_DEV — the manifest names it");
+    }
+
+    #[test]
+    fn seed_modules_cover_dom0s_home_on_the_esp() {
+        // vfat mounts the ESP; loop binds state.img and the guest's ESP;
+        // the NLS charsets are request_module()'d by the kernel from FAT's
+        // default codepage/iocharset — miss those and the vfat mount fails
+        // with "Unable to load NLS charset" and dom0 is homeless and blind.
+        for m in ["loop", "vfat", "nls_cp437", "nls_iso8859-1"] {
+            assert!(DOM0_SEED_MODULES.contains(&m),
+                    "{m} missing from DOM0_SEED_MODULES — dom0 cannot reach \
+                     its own home on the ESP without it");
+        }
+    }
+
+    #[test]
+    fn seed_modules_cover_state_volume_paths() {
+        // usb_storage/uas (prototype stick) and rtsx_pci/rtsx_pci_sdmmc/
+        // mmc_block (SD final target) must stay seeded or the state
+        // volume silently never appears and dom0 boots amnesiac.
+        for m in ["usb_storage", "uas", "rtsx_pci", "rtsx_pci_sdmmc", "mmc_block"] {
+            assert!(DOM0_SEED_MODULES.contains(&m),
+                    "state volume driver {m} missing from DOM0_SEED_MODULES");
+        }
     }
 
     #[test]

@@ -198,6 +198,29 @@ pub struct Storage {
     pub extra_disks: Vec<StorageSpec>,
 }
 
+/// `[boot]` — how the guest finds its kernel. `mode = "bootloader"`
+/// (default) runs pygrub in dom0 to read the guest's own /boot;
+/// `mode = "direct"` hands libxl an explicit kernel/initrd/cmdline
+/// from dom0's filesystem. ThinDom0 uses direct boot because its
+/// busybox rootfs ships no python, so pygrub cannot run there.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Boot {
+    #[serde(default = "default_boot_mode")]
+    pub mode: String, // "bootloader" | "direct"
+    #[serde(default)]
+    pub kernel: Option<String>,
+    #[serde(default)]
+    pub initrd: Option<String>,
+    #[serde(default)]
+    pub cmdline: Option<String>,
+}
+impl Default for Boot {
+    fn default() -> Self {
+        Boot { mode: default_boot_mode(), kernel: None, initrd: None, cmdline: None }
+    }
+}
+fn default_boot_mode() -> String { "bootloader".into() }
+
 /// `egress` may be either `"any"` or `["host1", "host2", ...]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -457,6 +480,8 @@ pub struct Profile {
     pub meta: Meta,
     pub resources: Resources,
     pub storage: Storage,
+    #[serde(default)]
+    pub boot: Boot,
     #[serde(default)]
     pub network: Network,
     #[serde(default)]

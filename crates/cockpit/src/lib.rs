@@ -1855,6 +1855,70 @@ struct State {
     /// guest auto-spawns without keypress. User can press Esc/q to
     /// cancel during the countdown.
     autostart_deadline: Option<Instant>,
+    /// Name of the guest this machine exists to run — the user's own desktop.
+    /// Read from the manifest ONCE at startup (Profile::load is file I/O and
+    /// this is consulted every frame). Needed even when the guest does not
+    /// exist as a domain, which is exactly the case we most need to explain:
+    /// "your desktop failed to start" must still be able to say its name.
+    primary_guest: Option<String>,
+    /// Last guest-create failure, kept so the status band can say what went
+    /// wrong in words rather than leaving the user to decode `rc=-6` out of
+    /// the event log.
+    last_create_error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Guidance — the answer to "what do I press?"
+//
+// The cockpit used to be an admin dashboard: it reported the state of a
+// hypervisor (domains, balloon targets, `libxl rc=-6`) and left the operator
+// to infer what to do about it. But on a ThinDom0 this screen is not a console
+// an administrator opened — it is the FIRST THING YOU SEE when you turn your
+// laptop on, and the person looking at it wants their desktop back, not a
+// domain inventory. It answered "what is true?" when the only question that
+// matters is "what do I press?".
+//
+// So: one plain-English sentence about where you are, and one obvious key.
+// Enter is always that key, it is always the useful thing, and it is never
+// destructive.
+
+/// What Enter does right now, and how to say it in a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Guidance {
+    /// Where you are, in one SHORT clause. Must not wrap: if it pushes the
+    /// action line off the band, the screen has silently lost the only thing
+    /// a person needed from it. (It did, the first time I rendered it.)
+    headline: String,
+    /// The one action worth offering, phrased as an imperative.
+    /// `None` when there is genuinely nothing useful to press.
+    action: Option<String>,
+    /// The why, underneath, dimmed. Free to be long — nothing depends on it
+    /// being read.
+    detail: Option<String>,
+    tone: GuidanceTone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidanceTone {
+    /// Everything is fine; the offered action is the happy path.
+    Ready,
+    /// Something is in flight — don't offer an action, just say so.
+    Working,
+    /// Something went wrong. Say what, and offer the way forward.
+    Problem,
+}
+
+/// The action Enter performs. Deliberately a tiny set: Enter must always be
+/// safe to press. Nothing here destroys anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrimaryAction {
+    /// The primary guest exists but is stopped → start it.
+    StartGuest(GuestHandle),
+    /// The primary guest was never created (or its create failed) → create it
+    /// from the manifest. This is the retry path after a failed boot.
+    CreatePrimary,
+    /// The guest is running → put its console on this screen.
+    AttachConsole(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2222,6 +2286,13 @@ impl State {
                 .map(|secs| Instant::now() + std::time::Duration::from_secs(secs))
         };
 
+        // The guest this machine exists to run. Read once — Profile::load is
+        // file I/O and the status band consults this every frame. Kept even
+        // when the guest has no domain, so a failed create can still say its
+        // name instead of "the guest".
+        let primary_guest = Profile::load(&config.manifest_path).ok()
+            .map(|p| p.name().to_string());
+
         Self {
             config,
             backend_name: None,
@@ -2241,6 +2312,8 @@ impl State {
             event_verbosity: EventVerbosity::All,
             pending_console_attach: None,
             autostart_deadline,
+            primary_guest,
+            last_create_error: None,
         }
     }
 
@@ -2283,6 +2356,16 @@ impl State {
     }
 
     fn push_event(&mut self, e: EventEntry) {
+        // Remember a failed guest-create so the status band can explain it in
+        // words. Otherwise the only account of "your computer did not start"
+        // is a red line in a scrolling log that reads `libxl rc=-6` — which is
+        // what the operator actually had to work with for three boots.
+        if e.kind == EventKind::Error && e.text.starts_with("create_guest") {
+            self.last_create_error = Some(e.text.clone());
+        }
+        if e.kind == EventKind::Success && e.text.starts_with("created ") {
+            self.last_create_error = None;
+        }
         if self.events.len() >= MAX_EVENTS {
             self.events.pop_front();
         }
@@ -2561,6 +2644,23 @@ impl State {
             return None;
         }
         match k.code {
+            // ENTER — the one key a person should be able to press without
+            // reading anything. Always does the useful thing for where you
+            // are (start the desktop / retry a failed start / show a running
+            // desktop on this screen), and is NEVER destructive. Everything
+            // else on this screen is optional.
+            KeyCode::Enter => match primary_action(self) {
+                Some(PrimaryAction::AttachConsole(domid)) => {
+                    self.pending_console_attach = Some(domid);
+                    None
+                }
+                Some(PrimaryAction::StartGuest(handle)) => Some(Cmd::Start(handle)),
+                Some(PrimaryAction::CreatePrimary) => {
+                    self.last_create_error = None;   // a retry clears the old complaint
+                    Some(Cmd::CreateFromManifest(self.config.manifest_path.clone()))
+                }
+                None => None,
+            },
             KeyCode::Char('q') => { self.mode = Mode::ConfirmQuit; None }
             KeyCode::Char('r') => Some(Cmd::Refresh),
             KeyCode::Char('?') | KeyCode::F(1) => {
@@ -2808,14 +2908,16 @@ fn render(f: &mut Frame, state: &mut State) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),  // header
+            Constraint::Length(6),  // status band — "what do I press?"
             Constraint::Min(0),     // body
             Constraint::Length(2),  // footer
         ])
         .split(area);
 
     render_header(f, state, layout[0]);
-    render_body(f, state, layout[1]);
-    render_footer(f, state, layout[2]);
+    render_status_band(f, state, layout[1]);
+    render_body(f, state, layout[2]);
+    render_footer(f, state, layout[3]);
 
     // Toast overlay
     if let Some((started, text, kind)) = &state.toast
@@ -3147,6 +3249,192 @@ fn render_confirm_boot_mode(
     widgets::render_overlay_card(f, area, card);
 }
 
+/// Decide what Enter does. Pure over the bits of State that matter, so the
+/// whole decision table is unit-testable without a terminal or a hypervisor.
+///
+/// Order is deliberate: the most alarming true thing wins. A user whose Xen is
+/// dead should not be told "press Enter to start your desktop".
+fn primary_action(state: &State) -> Option<PrimaryAction> {
+    if state.backend_error.is_some() {
+        return None;
+    }
+    // The guest we exist to run. Prefer the live domain; fall back to the
+    // manifest name so we can still offer a retry when the domain does not
+    // exist at all — which is precisely the failed-create case.
+    let primary = state.primary_guest.as_deref();
+    let domain = state.snapshot.as_ref().and_then(|snap| {
+        snap.domains.iter().find(|d| {
+            !is_dom0(&d.handle)
+                && primary.is_none_or(|p| d.handle.0 == p || d.name == p)
+        })
+    });
+
+    match domain {
+        Some(d) => match d.state {
+            GuestState::Running | GuestState::Idle =>
+                handle_to_domid(&d.handle).map(PrimaryAction::AttachConsole),
+            _ => Some(PrimaryAction::StartGuest(d.handle.clone())),
+        },
+        // No such domain: it was never created, or its create failed.
+        None if primary.is_some() => Some(PrimaryAction::CreatePrimary),
+        None => None,
+    }
+}
+
+/// Say where we are, in words a person who did not write this can read.
+fn guidance(state: &State) -> Guidance {
+    let name = state.primary_guest.as_deref().unwrap_or("your desktop");
+
+    if let Some(e) = &state.backend_error {
+        return Guidance {
+            headline: "Xen isn't answering.".into(),
+            action: Some("press [r] to retry".into()),
+            detail: Some(format!("The hypervisor backend failed to start: {e}")),
+            tone: GuidanceTone::Problem,
+        };
+    }
+    if state.snapshot.is_none() {
+        return Guidance {
+            headline: "Starting up — talking to Xen…".into(),
+            action: None,
+            detail: None,
+            tone: GuidanceTone::Working,
+        };
+    }
+    // Autostart is counting down: say so, so the machine doing something on
+    // its own never looks like the machine doing something inexplicable.
+    if let Some(deadline) = state.autostart_deadline {
+        let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+        return Guidance {
+            headline: format!("Starting {name} automatically in {}s…", secs + 1),
+            action: Some("press Esc to stay here instead".into()),
+            detail: None,
+            tone: GuidanceTone::Working,
+        };
+    }
+
+    match primary_action(state) {
+        Some(PrimaryAction::AttachConsole(_)) => Guidance {
+            headline: format!("{name} is running."),
+            action: Some("press ENTER to put it on this screen".into()),
+            detail: None,
+            tone: GuidanceTone::Ready,
+        },
+        Some(PrimaryAction::StartGuest(_)) => Guidance {
+            headline: format!("{name} is off."),
+            action: Some("press ENTER to start it".into()),
+            detail: None,
+            tone: GuidanceTone::Ready,
+        },
+        Some(PrimaryAction::CreatePrimary) => match &state.last_create_error {
+            // The case the operator actually hit, three boots running. Do not
+            // make them read `libxl rc=-6` out of a scrolling log to find out
+            // their computer didn't start.
+            Some(e) => Guidance {
+                headline: format!("{name} didn't start."),
+                action: Some("press ENTER to try again   ·   [?] what is this?".into()),
+                detail: Some(humanize_error(e).0),
+                tone: GuidanceTone::Problem,
+            },
+            None => Guidance {
+                headline: format!("{name} isn't running yet."),
+                action: Some("press ENTER to start it".into()),
+                detail: None,
+                tone: GuidanceTone::Ready,
+            },
+        },
+        None => Guidance {
+            headline: "No guest is configured on this host.".into(),
+            action: Some("press [n] to create one".into()),
+            detail: None,
+            tone: GuidanceTone::Working,
+        },
+    }
+}
+
+/// Turn a backend error into a sentence, plus (where we have one) the raw
+/// text worth keeping underneath it.
+///
+/// `create_guest user-desktop: BackendInternal: libxl_domain_create_new: libxl
+/// error code 6 (libxl rc=-6)` tells a person nothing. It does not say what
+/// went wrong, whose fault it is, or what to do — and it was the entire
+/// user-facing account of three failed boots.
+fn humanize_error(raw: &str) -> (String, Option<String>) {
+    let detail = Some(raw.to_string());
+    let lower = raw.to_ascii_lowercase();
+
+    // ERROR_INVAL from domain create: Xen looked at the guest's configuration
+    // and refused it. That is OUR bug, not the user's, and it is worth saying
+    // so — plus where the evidence went.
+    if lower.contains("rc=-6") || lower.contains("error code 6") || lower.contains("inval") {
+        return (
+            "Xen rejected the guest's configuration. This is a rotten-apple bug, \
+             not something you did — the full report was saved to \
+             /var/lib/rotten-apple/log/."
+                .into(),
+            detail,
+        );
+    }
+    if lower.contains("not found") || lower.contains("no such file") {
+        return (
+            "Something the guest needs is missing from disk (see the detail below)."
+                .into(),
+            detail,
+        );
+    }
+    if lower.contains("nomem") || lower.contains("insufficient") {
+        return ("Not enough free memory on the host to start it.".into(), detail);
+    }
+    if lower.contains("permission") || lower.contains("denied") {
+        return ("Permission denied — dom0 couldn't reach a device it needs.".into(), detail);
+    }
+    // Unknown: don't invent a story. Say plainly that we don't know.
+    ("It failed for a reason we don't have a friendly explanation for yet.".into(), detail)
+}
+
+/// The band between the header and the body: one sentence, one key. This is
+/// the part of the screen a person should be able to act on without reading
+/// anything else.
+fn render_status_band(f: &mut Frame, state: &State, area: Rect) {
+    let g = guidance(state);
+    let (accent, glyph) = match g.tone {
+        GuidanceTone::Ready   => (Color::Green,  "▶"),
+        GuidanceTone::Working => (Color::Yellow, "…"),
+        GuidanceTone::Problem => (Color::Red,    "!"),
+    };
+
+    // Order matters and is load-bearing: headline, then ACTION, then the why.
+    // The first render of this band put a long explanation in the headline, it
+    // wrapped, and it pushed the action clean off the bottom — the screen
+    // silently dropped the one thing a person needed from it. Keep the action
+    // above the fold; the detail is free to be long because nothing depends on
+    // it being read.
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" {glyph}  "), Style::default().fg(accent)),
+        Span::styled(g.headline,
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+    ])];
+    if let Some(action) = g.action {
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(action,
+                Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+        ]));
+    }
+    if let Some(detail) = g.detail {
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(detail, Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).border_style(
+            Style::default().fg(accent)))
+        .wrap(Wrap { trim: true });
+    f.render_widget(p, area);
+}
+
 fn render_header(f: &mut Frame, state: &State, area: Rect) {
     let lines = match (&state.backend_name, &state.libxl_version, &state.backend_error) {
         (Some(b), Some(v), _) => {
@@ -3375,25 +3663,45 @@ fn render_event_log(f: &mut Frame, state: &State, area: Rect) {
         EventVerbosity::All        => " events ".to_string(),
         v                          => format!(" events ({}) — [V] cycle ", v.label()),
     };
-    let lines: Vec<Line> = state.events.iter()
+    let mut lines: Vec<Line> = Vec::new();
+    for e in state.events.iter()
         .rev()
         .filter(|e| state.event_verbosity.allows(e.kind))
         .take(area.height as usize)
-        .map(|e| {
-            let secs = e.when.elapsed().as_secs();
-            let (color, sym) = match e.kind {
-                EventKind::Info    => (Color::Cyan,  "·"),
-                EventKind::Success => (Color::Green, "✓"),
-                EventKind::Error   => (Color::Red,   "✗"),
-            };
-            Line::from(vec![
+    {
+        let secs = e.when.elapsed().as_secs();
+        let (color, sym) = match e.kind {
+            EventKind::Info    => (Color::Cyan,  "·"),
+            EventKind::Success => (Color::Green, "✓"),
+            EventKind::Error   => (Color::Red,   "✗"),
+        };
+        // Errors get an English sentence first and the machine's own words
+        // underneath, dimmed. Both matter: the sentence is what a person can
+        // act on, the raw text is what a developer needs — and the old log
+        // showed only the second, which is why `libxl rc=-6` was the entire
+        // user-facing account of a computer that would not start.
+        if e.kind == EventKind::Error {
+            let (friendly, raw) = humanize_error(&e.text);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{sym} "), Style::default().fg(color)),
+                Span::styled(format!("{secs:>4}s ago "),
+                    Style::default().fg(Color::DarkGray)),
+                Span::styled(friendly, Style::default().fg(Color::White)),
+            ]));
+            if let Some(raw) = raw {
+                lines.push(Line::from(Span::styled(
+                    format!("       {raw}"),
+                    Style::default().fg(Color::DarkGray))));
+            }
+        } else {
+            lines.push(Line::from(vec![
                 Span::styled(format!("{sym} "), Style::default().fg(color)),
                 Span::styled(format!("{secs:>4}s ago "),
                     Style::default().fg(Color::DarkGray)),
                 Span::raw(e.text.clone()),
-            ])
-        })
-        .collect();
+            ]));
+        }
+    }
 
     let block = Block::default()
         .borders(Borders::TOP)
@@ -3457,41 +3765,57 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Enter", " create + start");
             push(&mut primary, "Esc", " cancel");
         }
-        // Normal mode → context-sensitive primary actions for the
-        // selected domain, plus the global navigation row.
+        // Normal mode. The old footer laid thirteen keys out flat, which meant
+        // [X]Kill sat next to [s]tart looking exactly as harmless — and left
+        // a person with no idea which one they were supposed to want. Rank
+        // them instead:
+        //
+        //   row 1  the thing to press (Enter), then the few that are useful
+        //          on what you have selected. Destructive keys go LAST and in
+        //          RED, so "safe" and "wipes your VM" never look the same.
+        //   row 2  navigation + escape hatches, dim. Everything else lives
+        //          behind [?], which is a real guide now.
         Mode::Normal => {
+            if primary_action(state).is_some() {
+                primary.push(Span::styled("[Enter]",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
+                primary.push(Span::styled(
+                    match primary_action(state) {
+                        Some(PrimaryAction::AttachConsole(_)) => " show on screen",
+                        Some(PrimaryAction::StartGuest(_))    => " start",
+                        Some(PrimaryAction::CreatePrimary)    => " start",
+                        None => "",
+                    },
+                    Style::default().fg(Color::Green)));
+            }
             match state.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
-                    dim_push(&mut primary, "s", "tart");
-                    dim_push(&mut primary, "x", "Stop");
-                    dim_push(&mut primary, "X", "Kill");
-                    push(&mut primary, "b", "alloon");
+                    push(&mut primary, "b", "memory");
                     push(&mut primary, "M", "policy");
                 }
                 Some(d) => {
                     let running = matches!(d.state,
                         GuestState::Running | GuestState::Idle);
-                    if running { dim_push(&mut primary, "s", "tart") }
-                    else       { push    (&mut primary, "s", "tart") }
-                    if running { push    (&mut primary, "x", "Stop") }
-                    else       { dim_push(&mut primary, "x", "Stop") }
-                    push(&mut primary, "X", "Kill");
-                    push(&mut primary, "b", "alloon");
-                    push(&mut primary, "t", "erm");
-                    push(&mut primary, "M", "policy");
+                    if running {
+                        push(&mut primary, "t", "erminal");
+                        push(&mut primary, "x", " shut down");
+                    }
+                    push(&mut primary, "b", "memory");
+                    // Destructive, and it must LOOK destructive.
+                    if !primary.is_empty() { primary.push(Span::raw("  ")); }
+                    primary.push(Span::styled("[X] force-kill",
+                        Style::default().fg(Color::Red)));
                 }
                 None => {}
             }
-            // Always-relevant globals on the second row, ordered by
-            // frequency-of-use rather than alphabetical.
-            push(&mut secondary, "n", "ew");
-            push(&mut secondary, "H", "ost");
-            push(&mut secondary, "B", "oot");
-            push(&mut secondary, "P", "romote");
-            push(&mut secondary, "L", " clear log");
-            push(&mut secondary, "r", "efresh");
-            push(&mut secondary, "?", "help");
-            push(&mut secondary, "q", "uit");
+            dim_push(&mut secondary, "↑/↓", " select");
+            dim_push(&mut secondary, "n", "ew guest");
+            dim_push(&mut secondary, "H", "ost info");
+            dim_push(&mut secondary, "r", "efresh");
+            dim_push(&mut secondary, "q", "uit");
+            if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
+            secondary.push(Span::styled("[?] help — what is this screen?",
+                Style::default().fg(Color::Yellow)));
         }
     }
     let p = Paragraph::new(vec![
@@ -3642,38 +3966,60 @@ fn render_first_run_welcome(f: &mut Frame, area: Rect, _state: &State) {
     f.render_widget(p, overlay);
 }
 
+/// Help. It used to be a keyboard reference — twenty keys, no context — which
+/// is only useful to someone who already knows what the screen IS. Explain
+/// that first. Nobody needs `[M] edit memory policy` until they understand
+/// that their laptop is now a hypervisor and their Ubuntu is a guest on it.
 fn render_help_overlay(f: &mut Frame, area: Rect) {
+    let head = |s: &'static str| Line::from(Span::styled(s,
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
+    let body = |s: &'static str| Line::from(Span::styled(s,
+        Style::default().fg(Color::Gray)));
+    let key = |k: &'static str, d: &'static str| Line::from(vec![
+        Span::styled(format!("  {k:<9}"), Style::default().fg(Color::Yellow)),
+        Span::styled(d, Style::default().fg(Color::Gray)),
+    ]);
+
     let lines = vec![
-        Line::from(Span::styled("rotten-apple cockpit",
-            Style::default().add_modifier(Modifier::BOLD))),
+        head("WHAT IS THIS SCREEN?"),
+        body("  Your laptop now boots a tiny hypervisor (Xen) instead of booting"),
+        body("  Ubuntu directly. This is its control panel. Your real Ubuntu is"),
+        body("  still here, untouched — it now runs as a guest ON TOP of this,"),
+        body("  and this screen is how you start it and show it."),
         Line::raw(""),
-        Line::from("  ↑/k, ↓/j     move selection"),
-        Line::from("  s            start selected guest"),
-        Line::from("  x            graceful shutdown"),
-        Line::from("  X            destroy (asks for confirmation)"),
-        Line::from("  b            balloon — prompts for new MB"),
-        Line::from("  t            attach to guest console (Ctrl-] detaches)"),
-        Line::from("  M            edit memory policy"),
-        Line::from("  c            create from active manifest"),
-        Line::from("  n            new instance (CoW overlay on a base image)"),
-        Line::from("  P            promote Xen entry to GRUB default"),
-        Line::from("  B            toggle next-boot UI (cockpit ⇄ desktop)"),
-        Line::from("  H            host resources (CPU + RAM + GPU allocation)"),
-        Line::from("  L            clear event log"),
-        Line::from("  V            cycle event verbosity (all / important / errors)"),
-        Line::from("  r            refresh now"),
-        Line::from("  ?  /  F1     this help"),
-        Line::from("  q  /  Ctrl-C quit  (drops to shell on tty1; otherwise exits)"),
-        Line::from("  Esc          cancel overlay / prompt"),
+        body("  Nothing here can hurt your Ubuntu install. To go back to booting"),
+        body("  it normally, reboot and pick 'Ubuntu' at the boot menu."),
         Line::raw(""),
-        Line::from(Span::styled("press any key to dismiss",
+        head("THE ONLY KEY YOU NEED"),
+        key("Enter", "do the obvious thing — start your desktop, or show it"),
+        body("            once it's running. Always safe."),
+        Line::raw(""),
+        head("IF YOU WANT MORE"),
+        key("↑ ↓", "pick a machine from the list"),
+        key("t", "open its text console (Ctrl-] to come back here)"),
+        key("x", "shut it down politely"),
+        key("X", "force-kill it — unsaved work in the guest is lost"),
+        key("b", "give it more or less memory"),
+        key("n", "create a new guest"),
+        key("H", "what hardware this host has, and who's using it"),
+        key("r", "refresh"),
+        key("q", "quit the cockpit (it comes straight back)"),
+        Line::raw(""),
+        head("IF SOMETHING WENT WRONG"),
+        body("  Every failure is written to /var/lib/rotten-apple/log/ , which"),
+        body("  lives on the internal disk and survives reboots. You don't need"),
+        body("  a USB stick. Reboot into Ubuntu and run:"),
+        Line::from(Span::styled("    sudo scripts/read_dom0_state.sh",
+            Style::default().fg(Color::Cyan))),
+        Line::raw(""),
+        Line::from(Span::styled("press any key to go back",
             Style::default().fg(Color::DarkGray))),
     ];
-    let overlay = centered_rect(60, 50, area);
+    let overlay = centered_rect(72, 88, area);
     f.render_widget(Clear, overlay);
     let p = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL).title(" help "))
-        .style(Style::default().fg(Color::Yellow));
+        .wrap(Wrap { trim: false });
     f.render_widget(p, overlay);
 }
 
@@ -3989,6 +4335,139 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------
+    // Guidance — "what do I press?"
+    //
+    // The operator's verdict on the old cockpit: "kind of alien and scary, I
+    // have no idea how to navigate it intuitively." It reported the state of a
+    // hypervisor and never said what to DO. These pin the decision table that
+    // fixes that: every reachable state must offer exactly one obvious, SAFE
+    // key, and must say where you are in words a person can read.
+
+    fn dom(name: &str, id: &str, state: GuestState) -> DomainView {
+        DomainView {
+            handle: GuestHandle(id.into()),
+            name: name.into(),
+            state,
+            status: None,
+        }
+    }
+
+    fn state_with(domains: Vec<DomainView>) -> State {
+        let mut s = State::new(CockpitConfig::default());
+        s.primary_guest = Some("user-desktop".into());
+        s.autostart_deadline = None;
+        s.snapshot = Some(Snapshot { domains, host: None });
+        s
+    }
+
+    #[test]
+    fn enter_starts_the_desktop_when_it_is_off() {
+        let s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "3", GuestState::Stopped),
+        ]);
+        assert_eq!(primary_action(&s),
+                   Some(PrimaryAction::StartGuest(GuestHandle("3".into()))));
+        let g = guidance(&s);
+        assert!(g.action.unwrap().contains("ENTER"));
+        assert_eq!(g.tone, GuidanceTone::Ready);
+    }
+
+    #[test]
+    fn enter_shows_the_desktop_when_it_is_running() {
+        let s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "3", GuestState::Running),
+        ]);
+        assert_eq!(primary_action(&s), Some(PrimaryAction::AttachConsole(3)));
+        assert!(guidance(&s).headline.contains("running"));
+    }
+
+    #[test]
+    fn enter_retries_when_the_guest_failed_to_create() {
+        // THE case the operator actually hit, three boots running: dom0 is up,
+        // the desktop domain does not exist because create_guest failed, and
+        // the only account of it was a red `libxl rc=-6` in a scrolling log.
+        // Now: the band says it in English and Enter retries.
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.last_create_error = Some(
+            "create_guest user-desktop: BackendInternal: libxl_domain_create_new: \
+             libxl error code 6 (libxl rc=-6)".into());
+
+        assert_eq!(primary_action(&s), Some(PrimaryAction::CreatePrimary));
+        let g = guidance(&s);
+        assert_eq!(g.tone, GuidanceTone::Problem);
+        assert!(g.headline.contains("didn't start"), "headline: {}", g.headline);
+        assert!(!g.headline.contains("rc=-6"),
+                "the headline must not make a person decode libxl: {}", g.headline);
+
+        // The headline must stay SHORT. A long one wraps, and a wrapped
+        // headline pushes the action line off the band — which is how the
+        // first cut of this screen silently dropped the only thing a person
+        // needed from it. Caught by rendering it and looking.
+        assert!(g.headline.len() < 60, "headline must not wrap: {}", g.headline);
+
+        // The action is the point of the whole band.
+        assert!(g.action.unwrap().contains("ENTER"));
+
+        // We own the failure rather than blaming the user — but in the detail,
+        // where it has room to breathe.
+        let detail = g.detail.expect("a failed boot must explain itself");
+        assert!(detail.contains("rotten-apple bug"), "detail: {detail}");
+    }
+
+    #[test]
+    fn enter_is_never_destructive() {
+        // Enter is the one key we tell people to press without reading. It
+        // must never map to anything that destroys state.
+        for st in [GuestState::Running, GuestState::Idle, GuestState::Stopped,
+                   GuestState::Created, GuestState::Suspended, GuestState::Failed] {
+            let s = state_with(vec![
+                dom("Domain-0", "0", GuestState::Running),
+                dom("user-desktop", "3", st),
+            ]);
+            match primary_action(&s) {
+                Some(PrimaryAction::StartGuest(_))
+                | Some(PrimaryAction::AttachConsole(_))
+                | Some(PrimaryAction::CreatePrimary)
+                | None => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_backend_does_not_offer_to_start_anything() {
+        // "Press ENTER to start your desktop" is a lie when Xen isn't up.
+        // The most alarming true thing must win.
+        let mut s = state_with(vec![]);
+        s.backend_error = Some("no libxl".into());
+        assert_eq!(primary_action(&s), None);
+        let g = guidance(&s);
+        assert_eq!(g.tone, GuidanceTone::Problem);
+        assert!(g.headline.contains("Xen isn't answering"));
+    }
+
+    #[test]
+    fn humanize_error_explains_inval_and_keeps_the_raw_text() {
+        let raw = "create_guest user-desktop: BackendInternal: \
+                   libxl_domain_create_new: libxl error code 6 (libxl rc=-6)";
+        let (friendly, detail) = humanize_error(raw);
+        assert!(friendly.contains("Xen rejected"), "{friendly}");
+        assert!(friendly.contains("/var/lib/rotten-apple/log/"),
+                "must say where the evidence went: {friendly}");
+        // The machine's own words survive underneath — a person needs the
+        // sentence, a developer needs the string. Show both, not one.
+        assert_eq!(detail.as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn humanize_error_does_not_invent_a_story_it_does_not_have() {
+        let (friendly, _) = humanize_error("create_guest x: something we never saw");
+        assert!(friendly.contains("don't have a friendly explanation"),
+                "an unknown error must admit it is unknown: {friendly}");
+    }
 
     #[test]
     fn truncate_short_string_unchanged() {
@@ -4420,5 +4899,51 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         assert_eq!(handle_to_domid(&GuestHandle("0".into())), Some(0));
         assert_eq!(handle_to_domid(&GuestHandle("123".into())), Some(123));
         assert_eq!(handle_to_domid(&GuestHandle("ubuntu".into())), None);
+    }
+}
+
+#[cfg(test)]
+mod visual_check {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Not an assertion — a LOOK. Renders the screen a person will actually
+    /// see on the failed-boot path and prints it, so the design can be judged
+    /// with eyes instead of imagined from a struct.
+    ///   cargo test -p rotten-apple-cockpit -- --nocapture render_the_failed_boot_screen
+    #[test]
+    #[ignore]
+    fn render_the_failed_boot_screen() {
+        let mut s = State::new(CockpitConfig::default());
+        s.primary_guest = Some("user-desktop".into());
+        s.autostart_deadline = None;
+        s.backend_name = Some("xen".into());
+        s.libxl_version = Some("4.20".into());
+        s.snapshot = Some(Snapshot {
+            domains: vec![DomainView {
+                handle: GuestHandle("0".into()),
+                name: "dom0".into(),
+                state: GuestState::Running,
+                status: None,
+            }],
+            host: None,
+        });
+        s.push_event(EventEntry::success("backend ready (via libxl): libxl 4.20"));
+        s.push_event(EventEntry::error(
+            "create_guest user-desktop: BackendInternal: libxl_domain_create_new: \
+             libxl error code 6 (libxl rc=-6)"));
+
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| render(f, &mut s)).unwrap();
+        let buf = term.backend().buffer();
+        println!("\n{}", "═".repeat(100));
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            println!("{}", line.trim_end());
+        }
+        println!("{}", "═".repeat(100));
     }
 }

@@ -102,13 +102,26 @@ pub fn dump_create_failure(
         writeln!(f)?;
         writeln!(f, "--- the plan we built it from (our intent) ---")?;
         writeln!(f, "{plan:#?}")?;
+
+        // fsync, then sync the world. This report exists to survive a boot
+        // that ends badly, and a ThinDom0 that has just failed its only job
+        // is exactly the machine an operator power-cycles. A report still
+        // sitting in the page cache when the power drops is a report that was
+        // never written — and it would cost another reboot cycle to learn
+        // that, which is the whole cost this file exists to avoid.
+        f.sync_all()?;
         Ok(())
     })();
-    // Also to stderr, which the cockpit routes to a file. Belt and braces:
-    // if one path is empty the other still speaks.
+    // SAFETY: sync(2) takes no arguments and cannot fail. Flushes the ext4
+    // journal inside state.img AND the vfat write of the image file itself.
+    unsafe { libc::sync() };
+
+    // Also to stderr, which the cockpit routes to a file on the same volume.
+    // Belt and braces: if one path is empty the other still speaks.
     eprintln!(
         "create_guest {guest}: libxl_domain_create_new rc={rc} ({}) — full \
          config + plan written to {}",
         error_name(rc), path.display());
     let _ = std::io::stderr().flush();
+    unsafe { libc::sync() };
 }

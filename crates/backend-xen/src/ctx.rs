@@ -69,10 +69,17 @@ impl Ctx {
         //    SAFETY: `stderr` is the C runtime's global FILE*, valid for
         //    the life of the process. xtl_createlogger_stdiostream returns
         //    a heap-allocated logger that we own and free in Drop.
+        // XTL_DEBUG, not XTL_PROGRESS. libxl reports WHY a domain create was
+        // rejected through this logger and nowhere else — and three creates
+        // on metal returned a bare ERROR_INVAL with an empty log, which sent
+        // us diagnosing by code-reading instead of by evidence. The volume is
+        // irrelevant (cockpit routes stderr to a file on dom0's state volume,
+        // and a guest create happens once); a missing explanation costs a
+        // reboot cycle. Default to loud.
         let logger_stdio = unsafe {
             sys::xtl_createlogger_stdiostream(
                 stderr,
-                sys::xentoollog_level::XTL_PROGRESS,
+                sys::xentoollog_level::XTL_DEBUG,
                 0,
             )
         };

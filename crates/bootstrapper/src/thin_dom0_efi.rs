@@ -213,44 +213,111 @@ pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
             return;
         }
     };
+    // Create the entry if it isn't there. Either way we fall through to the
+    // BootOrder step below — an entry that EXISTS but is not in BootOrder is
+    // invisible, which is the bug this used to have: `-c` prepends to
+    // BootOrder, we then restored the PRE-CREATE order to keep Ubuntu the
+    // default (sacred rule), and the pre-create order of course did not
+    // contain the entry we had just made. So it was evicted every lift, the
+    // firmware never listed it, and the operator's F12 menu showed no Xen
+    // option at all (confirmed on the Dell, 2026-07-13).
+    let mut current = current;
     if nvram_has_current_entry(&current) {
-        log(format!("entry {NVRAM_ENTRY_LABEL:?} already present — OK"));
+        log(format!("entry {NVRAM_ENTRY_LABEL:?} already present"));
+    } else {
+        let created = Command::new("efibootmgr")
+            .args(["-c", "-d"]).arg(esp_disk)
+            .args(["-p", &esp_partition.to_string(),
+                   "-L", NVRAM_ENTRY_LABEL,
+                   "-l", "\\EFI\\xen\\xen.efi"])
+            .output();
+        match created {
+            Ok(o) if o.status.success() => {
+                log(format!("created {NVRAM_ENTRY_LABEL:?} -> \\EFI\\xen\\xen.efi"));
+                current = String::from_utf8_lossy(&o.stdout).to_string();
+            }
+            Ok(o) => {
+                log(format!("efibootmgr -c exit={} — entry not created: {}",
+                            o.status, String::from_utf8_lossy(&o.stderr).trim()));
+                return;
+            }
+            Err(e) => { log(format!("efibootmgr -c spawn failed: {e}")); return; }
+        }
+        // Re-read: `-c` output alone may not carry BootOrder.
+        if let Ok(o) = Command::new("efibootmgr").output()
+            && o.status.success()
+        {
+            current = String::from_utf8_lossy(&o.stdout).to_string();
+        }
+    }
+
+    let Some(id) = boot_entry_id_for_label(&current, NVRAM_ENTRY_LABEL) else {
+        log(format!("WARNING: cannot find a Boot#### id for {NVRAM_ENTRY_LABEL:?} \
+                     — it will not appear in the firmware boot menu"));
+        return;
+    };
+    let Some(order_before) = boot_order_value(&current) else {
+        log("WARNING: firmware exposes no BootOrder — leaving it alone".into());
+        return;
+    };
+
+    // Place our entry SECOND: the firmware's first entry stays the default
+    // (Sacred Ubuntu — an unattended reboot must never land in Xen), but the
+    // entry is now IN the order, which is what makes Dell's F12 one-shot menu
+    // list it at all. Idempotent: re-lifting yields the same order.
+    let want = boot_order_with_entry_second(&order_before, &id);
+    if want == order_before {
+        log(format!("BootOrder already {order_before} — {NVRAM_ENTRY_LABEL:?} \
+                     (Boot{id}) is listed, default unchanged"));
         return;
     }
-    let order_before = boot_order_value(&current);
-    let created = Command::new("efibootmgr")
-        .args(["-c", "-d"]).arg(esp_disk)
-        .args(["-p", &esp_partition.to_string(),
-               "-L", NVRAM_ENTRY_LABEL,
-               "-l", "\\EFI\\xen\\xen.efi"])
-        .output();
-    match created {
+    match Command::new("efibootmgr").args(["-o", &want]).output() {
         Ok(o) if o.status.success() => log(format!(
-            "created {NVRAM_ENTRY_LABEL:?} -> \\EFI\\xen\\xen.efi")),
-        Ok(o) => {
-            log(format!("efibootmgr -c exit={} — entry not created: {}",
-                        o.status, String::from_utf8_lossy(&o.stderr).trim()));
-            return;
-        }
-        Err(e) => { log(format!("efibootmgr -c spawn failed: {e}")); return; }
+            "BootOrder {order_before} -> {want} — Boot{id} now offered at F12; \
+             first entry still the default")),
+        Ok(o) => log(format!(
+            "WARNING: BootOrder update FAILED (exit={}) — entry exists but the \
+             firmware will not list it. Fix with: efibootmgr -o {want} ({})",
+            o.status, String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => log(format!(
+            "WARNING: BootOrder update FAILED ({e}) — fix with: efibootmgr -o {want}")),
     }
-    // `-c` prepends the new entry to BootOrder — restore the pre-create
-    // order so Ubuntu remains the firmware default (sacred rule). If
-    // the restore fails we say so LOUDLY: the machine would now default
-    // to Xen on unattended reboots.
-    if let Some(order) = order_before {
-        match Command::new("efibootmgr").args(["-o", &order]).output() {
-            Ok(o) if o.status.success() =>
-                log(format!("BootOrder restored to {order} (Ubuntu stays default)")),
-            Ok(o) => log(format!(
-                "WARNING: BootOrder restore FAILED (exit={}) — firmware may now \
-                 default to Xen! Fix with: efibootmgr -o {order} ({})",
-                o.status, String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => log(format!(
-                "WARNING: BootOrder restore FAILED ({e}) — firmware may now \
-                 default to Xen! Fix with: efibootmgr -o {order}")),
+}
+
+/// Pull the `Boot####` id for a label out of `efibootmgr` output.
+/// `Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,...)` → `"0004"`.
+pub fn boot_entry_id_for_label(efibootmgr_out: &str, label: &str) -> Option<String> {
+    for line in efibootmgr_out.lines() {
+        let Some(rest) = line.strip_prefix("Boot") else { continue };
+        // "0004* label..." — 4 hex digits, then '*' (active) or ' '.
+        if rest.len() < 5 { continue; }
+        let (id, tail) = rest.split_at(4);
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) { continue; }
+        let tail = tail.trim_start_matches('*').trim_start();
+        // The label runs to the tab that precedes the device path.
+        let name = tail.split('\t').next().unwrap_or(tail).trim();
+        if name == label {
+            return Some(id.to_string());
         }
     }
+    None
+}
+
+/// Insert `id` into `BootOrder` in SECOND position, removing any existing
+/// occurrence. The first entry — whatever the firmware currently defaults to
+/// — is never displaced: an unattended reboot must still land in Ubuntu.
+/// Pure and idempotent.
+pub fn boot_order_with_entry_second(order: &str, id: &str) -> String {
+    let mut ids: Vec<&str> = order.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| !s.eq_ignore_ascii_case(id))
+        .collect();
+    if ids.is_empty() {
+        return id.to_string();
+    }
+    ids.insert(1, id);
+    ids.join(",")
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +327,74 @@ pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
 mod tests {
     use super::*;
     use crate::thin_dom0_manifest::UserDesktopDisplayMode;
+
+    /// Verbatim `efibootmgr` output from the Dell Precision 5770 on
+    /// 2026-07-13 — the boot where the operator reported "the F12 menu does
+    /// not show a xen option". Note Boot0004 EXISTS and is absent from
+    /// BootOrder: that is the whole bug, captured.
+    const REAL_EFIBOOTMGR: &str = "\
+BootCurrent: 0003
+Timeout: 5 seconds
+BootOrder: 0003,0000,0002,0005,0001
+Boot0000* UEFI Samsung SSD 990 EVO Plus 2TB S7U6NU0Y743256F 1\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\Boot\\BootX64.efi
+Boot0001* UEFI KXG50ZNV1T02 NVMe TOSHIBA 1024GB 58JS10DVT8LQ 1\tHD(3,GPT,fa345752,0x771f8800,0x1c4000)/\\EFI\\Boot\\BootX64.efi
+Boot0002* UEFI HTTPs Boot\tPciRoot(0x0)/Pci(0x1f,0x6)/MAC(000000000000,0)
+Boot0003* Ubuntu\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubuntu\\shimx64.efi
+Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\xen\\xen.efi
+Boot0005* Linux Firmware Updater\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubuntu\\fwupdx64.efi";
+
+    #[test]
+    fn finds_our_boot_entry_id_by_label() {
+        assert_eq!(
+            boot_entry_id_for_label(REAL_EFIBOOTMGR, NVRAM_ENTRY_LABEL).as_deref(),
+            Some("0004"));
+        // A label we never wrote must not match something else by accident.
+        assert_eq!(boot_entry_id_for_label(REAL_EFIBOOTMGR, "Windows Boot Manager"), None);
+        // Ubuntu's entry must be findable too — we must never displace it.
+        assert_eq!(boot_entry_id_for_label(REAL_EFIBOOTMGR, "Ubuntu").as_deref(),
+                   Some("0003"));
+    }
+
+    #[test]
+    fn boot_order_lists_us_second_without_stealing_the_default() {
+        // THE BUG, pinned. Boot0004 existed but was not in BootOrder, so the
+        // firmware never listed it and F12 showed no Xen option. It was
+        // evicted by our own code: `efibootmgr -c` prepends to BootOrder, we
+        // restored the PRE-CREATE order to keep Ubuntu the default, and that
+        // order of course never contained the entry we had just created.
+        let order = boot_order_value(REAL_EFIBOOTMGR).expect("BootOrder");
+        assert_eq!(order, "0003,0000,0002,0005,0001");
+        assert!(!order.split(',').any(|i| i == "0004"),
+                "precondition: the entry is missing from BootOrder — that is the bug");
+
+        let want = boot_order_with_entry_second(&order, "0004");
+        assert_eq!(want, "0003,0004,0000,0002,0005,0001");
+
+        // Sacred Ubuntu: the FIRST entry is untouched, so an unattended
+        // reboot still lands in Ubuntu, never in Xen.
+        assert!(want.starts_with("0003,"),
+                "the firmware default must remain whatever it already was");
+        // And we are now IN the order, which is what makes F12 list us.
+        assert!(want.split(',').any(|i| i == "0004"));
+    }
+
+    #[test]
+    fn boot_order_update_is_idempotent() {
+        // A re-lift must not keep shuffling the order or duplicating us.
+        let once = boot_order_with_entry_second("0003,0000,0002,0005,0001", "0004");
+        let twice = boot_order_with_entry_second(&once, "0004");
+        assert_eq!(once, twice);
+        assert_eq!(twice.matches("0004").count(), 1, "no duplicate entries");
+    }
+
+    #[test]
+    fn boot_order_with_a_single_existing_entry_appends_rather_than_panics() {
+        // insert(1, ..) on a 1-element vec is valid (index == len), but pin it:
+        // a machine with one boot entry must not panic the lift.
+        assert_eq!(boot_order_with_entry_second("0003", "0004"), "0003,0004");
+        // And a machine whose only entry IS ours stays sane.
+        assert_eq!(boot_order_with_entry_second("0004", "0004"), "0004");
+    }
 
     fn sample_inputs() -> GrubEntryInputs {
         GrubEntryInputs {

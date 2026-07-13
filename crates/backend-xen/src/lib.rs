@@ -35,6 +35,7 @@ pub mod compat;
 pub mod config;
 pub mod ctx;
 pub mod backend;
+pub mod forensics;
 pub mod mode;
 
 pub use backend::XenBackend;

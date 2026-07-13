@@ -131,6 +131,21 @@ impl HypervisorBackend for XenBackend {
         // via Drop here.
         let mut owned = unsafe { OwnedDomainConfig::new(raw_ctx, &plan)? };
 
+        // Serialize the config BEFORE the call. Three guest-creates on metal
+        // died as a bare `rc=-6` with nothing on stderr, and each time we
+        // diagnosed by reading code rather than by reading libxl — an hour
+        // per guess, a reboot per guess, and the same silent -6 back. libxl's
+        // own JSON of the struct we are handing it is the artifact that ends
+        // that: it shows every field, including the defaults libxl filled in.
+        // Captured up front because libxl mutates d_config during setdefault,
+        // so a post-mortem dump would show a half-defaulted struct rather
+        // than what we actually built.
+        //
+        // SAFETY: raw_ctx is live; owned.raw_mut() is fully initialized.
+        let config_json = unsafe {
+            crate::forensics::config_to_json(raw_ctx, owned.raw_mut())
+        };
+
         let mut domid: u32 = 0;
         // SAFETY: raw_ctx is live; owned.raw_mut() is a fully-populated
         // libxl_domain_config we just built; ao_how/aop_console_how NULL
@@ -147,6 +162,8 @@ impl HypervisorBackend for XenBackend {
         };
         // owned drops here regardless — dispose is required.
         if rc != 0 {
+            crate::forensics::dump_create_failure(
+                &plan.name, rc, &plan, config_json.as_deref());
             return Err(map_rc(rc, "libxl_domain_create_new"));
         }
         Ok(GuestHandle(domid.to_string()))

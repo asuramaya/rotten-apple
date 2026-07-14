@@ -51,7 +51,12 @@ fn report_path(guest: &str) -> PathBuf {
 /// SAFETY: `libxl_error_to_string` returns a pointer to a static string table
 /// or NULL for an unknown code; we never free it.
 pub fn error_name(rc: i32) -> String {
-    let code = sys::libxl_error(rc.unsigned_abs() as i32);
+    // libxl_error's values are negative (ERROR_INVAL = -6). Pass rc straight
+    // through — abs()ing it first yields a code libxl has never heard of, and
+    // libxl_error_to_string dutifully returns NULL, which is how the first
+    // report on metal managed to say "<unknown libxl error -6>" about the
+    // single most common libxl error there is.
+    let code = sys::libxl_error(rc);
     let p = unsafe { sys::libxl_error_to_string(code) };
     if p.is_null() {
         return format!("<unknown libxl error {rc}>");

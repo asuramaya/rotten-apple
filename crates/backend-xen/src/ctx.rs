@@ -20,10 +20,42 @@ use std::marker::PhantomData;
 use std::os::raw::{c_int, c_uint};
 use std::ptr;
 
-// libc's `stderr` global. We pass it to libxl's stdio logger; we never
+// libc's `stderr` global. Fallback sink for libxl's stdio logger; we never
 // close it (it's owned by the C runtime, lasts the life of the process).
 unsafe extern "C" {
     static stderr: *mut sys::FILE;
+}
+
+/// Where libxl's own log goes, when dom0's state volume is mounted.
+///
+/// libxl explains a rejected `libxl_domain_create_new` through its xtl logger
+/// and NOWHERE ELSE — the return code is a bare integer. So that logger must
+/// land somewhere that survives, and it must not depend on fd 2, because the
+/// process that owns fd 2 is a full-screen TUI that has every right to do what
+/// it likes with it (and did: it dup2'd /dev/null over stderr to keep
+/// libxenctrl's chatter off the terminal, which silently ate four boots' worth
+/// of libxl diagnostics).
+///
+/// Give libxl its own FILE*. Then no amount of terminal management upstream can
+/// take its voice away.
+const LIBXL_LOG_PATH: &str = "/var/lib/rotten-apple/log/libxl.log";
+
+/// Open LIBXL_LOG_PATH for append as a C `FILE*`, or NULL if we can't (no
+/// state volume — a dev box, or a dom0 whose ESP never mounted). Caller falls
+/// back to `stderr`.
+fn open_libxl_log() -> *mut sys::FILE {
+    use std::ffi::CString;
+    let dir = std::path::Path::new(LIBXL_LOG_PATH).parent();
+    if !dir.is_some_and(|d| d.is_dir()) {
+        return ptr::null_mut();
+    }
+    let (Ok(path), Ok(mode)) = (CString::new(LIBXL_LOG_PATH), CString::new("a")) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: both pointers are valid NUL-terminated C strings for the call.
+    // The FILE* is intentionally never fclosed — it must outlive the ctx and
+    // the process owns it until exit, exactly like `stderr`.
+    unsafe { libc::fopen(path.as_ptr(), mode.as_ptr()) as *mut sys::FILE }
 }
 
 /// Owns a `libxl_ctx` and its required logger. Every backend method
@@ -69,16 +101,24 @@ impl Ctx {
         //    SAFETY: `stderr` is the C runtime's global FILE*, valid for
         //    the life of the process. xtl_createlogger_stdiostream returns
         //    a heap-allocated logger that we own and free in Drop.
-        // XTL_DEBUG, not XTL_PROGRESS. libxl reports WHY a domain create was
-        // rejected through this logger and nowhere else — and three creates
-        // on metal returned a bare ERROR_INVAL with an empty log, which sent
-        // us diagnosing by code-reading instead of by evidence. The volume is
-        // irrelevant (cockpit routes stderr to a file on dom0's state volume,
-        // and a guest create happens once); a missing explanation costs a
-        // reboot cycle. Default to loud.
+        // libxl's OWN file, not stderr — and XTL_DEBUG, not XTL_PROGRESS.
+        //
+        // libxl reports WHY a domain create was rejected through this logger
+        // and nowhere else; the rc is a bare integer. Four boots on metal
+        // returned ERROR_INVAL with an empty log, and we burned them guessing,
+        // because the cockpit's TUI had dup2'd /dev/null over fd 2 to keep
+        // libxenctrl's chatter off the terminal — throwing libxl's explanation
+        // away with it. A logger whose voice can be taken by unrelated terminal
+        // management upstream is not a logger. Give it a file it owns.
+        //
+        // Falls back to stderr when there is no state volume (a dev box).
+        let sink = {
+            let f = open_libxl_log();
+            if f.is_null() { unsafe { stderr } } else { f }
+        };
         let logger_stdio = unsafe {
             sys::xtl_createlogger_stdiostream(
-                stderr,
+                sink,
                 sys::xentoollog_level::XTL_DEBUG,
                 0,
             )
@@ -169,10 +209,14 @@ impl Drop for Ctx {
 /// falls through to `BackendInternal` with the libxl error string in
 /// the `detail` field.
 pub(crate) fn map_rc(rc: c_int, op: &'static str) -> BackendError {
-    // libxl returns the error code as a negative int. The libxl_error
-    // enum values are positive; the convention is `return ERROR_FOO`
-    // negated. So abs-value the rc and look it up.
-    let code = rc.unsigned_abs() as i32;
+    // The libxl_error enum values are THEMSELVES NEGATIVE (ERROR_INVAL = -6,
+    // ERROR_NOMEM = -5) — libxl returns the constant, it does not negate a
+    // positive one. This used to abs() the rc first and then compare against
+    // those constants, so `6 == -6` was never true and EVERY libxl error fell
+    // through to the catch-all BackendInternal. That is why the cockpit spent
+    // four boots reporting "BackendInternal: libxl error code 6" for what is
+    // simply ERROR_INVAL: the mapping never fired. Compare rc directly.
+    let code = rc as i32;
 
     // libxl_error is a newtype enum (`pub struct libxl_error(pub i32)`),
     // so the constants are values like `libxl_error::ERROR_NOMEM` and we
@@ -245,6 +289,40 @@ fn libxl_strerror(code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libxl_error_constants_are_negative_and_map_rc_respects_that() {
+        // The bug this pins cost four boots. libxl's error constants are
+        // NEGATIVE (ERROR_INVAL = -6); libxl returns the constant as-is rather
+        // than negating a positive one. map_rc used to abs() the rc before
+        // comparing, so `6 == -6` was never true, EVERY libxl error fell
+        // through to the BackendInternal catch-all, and the cockpit reported
+        // "BackendInternal: libxl error code 6" for what is plainly
+        // ERROR_INVAL. Pin the sign so this cannot silently return.
+        assert!(sys::libxl_error::ERROR_INVAL.0 < 0,
+                "libxl error constants are negative — if this ever flips, \
+                 map_rc and forensics::error_name both need the other sign");
+        assert_eq!(sys::libxl_error::ERROR_INVAL.0, -6);
+        assert_eq!(sys::libxl_error::ERROR_NOMEM.0, -5);
+
+        // And the mapping must actually fire on a real libxl rc.
+        let e = map_rc(sys::libxl_error::ERROR_NOMEM.0, "test_op");
+        assert_eq!(e.kind, ErrorKind::InsufficientResources,
+                   "a negative rc must map to its ErrorKind, not fall through");
+    }
+
+    #[test]
+    fn error_name_resolves_the_commonest_libxl_error() {
+        // "<unknown libxl error -6>" was the first thing the forensics report
+        // said on metal, about the single most common libxl failure there is.
+        // libxl's own spelling is lowercase ("inval") — keep its word rather
+        // than prettifying it, so what we print is what libxl actually said.
+        let name = crate::forensics::error_name(sys::libxl_error::ERROR_INVAL.0);
+        assert!(name.to_ascii_uppercase().contains("INVAL"),
+                "ERROR_INVAL must resolve to a name, got {name:?}");
+        assert!(!name.contains("unknown"),
+                "the commonest libxl error must not print as <unknown>: {name:?}");
+    }
 
     #[test]
     fn ctx_new_returns_typed_error_when_not_dom0() {

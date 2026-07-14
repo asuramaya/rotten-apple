@@ -52,7 +52,19 @@ else
     echo "no guest-create report — either the guest started, or cockpit never tried."
 fi
 
-section "COCKPIT STDERR (libxl xtl log, panics)"
+# libxl's OWN log. It gets its own FILE* rather than riding on stderr,
+# because the cockpit's TUI dup2's /dev/null over fd 2 to keep libxenctrl
+# chatter off the terminal — which silently ate four boots' worth of libxl
+# diagnostics. A logger whose voice can be taken away by unrelated terminal
+# management upstream is not a logger.
+section "LIBXL (its own log — why a domain create was rejected)"
+if [[ -s $MNT/log/libxl.log ]]; then
+    tail -80 "$MNT/log/libxl.log"
+else
+    echo "(empty — libxl said nothing, or the ctx never opened this file)"
+fi
+
+section "COCKPIT STDERR (panics, our own eprintln)"
 if [[ -s $MNT/log/cockpit-stderr.log ]]; then
     cat "$MNT/log/cockpit-stderr.log"
 else

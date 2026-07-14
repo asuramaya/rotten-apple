@@ -473,8 +473,31 @@ struct StderrSilencer {
 impl StderrSilencer {
     /// None on failure (couldn't open /dev/null, dup, or dup2). The
     /// caller carries on without silencing — degraded but functional.
+    ///
+    /// ALSO None when fd 2 is NOT a terminal — and that check is the whole
+    /// reason this comment is long.
+    ///
+    /// This guard was written to keep libxenctrl's chatter off the user's
+    /// terminal scrollback, which is right when stderr IS a terminal. But on a
+    /// ThinDom0 it is not: /init redirects the cockpit's stderr to a log file
+    /// on dom0's state volume, precisely so that libxl's xtl logger — the ONLY
+    /// channel through which libxl explains a rejected domain create — is
+    /// captured. Silencing that is not tidiness, it is destroying the evidence.
+    ///
+    /// It did. Four boots failed with a bare ERROR_INVAL and a zero-byte
+    /// cockpit-stderr.log; we diagnosed by reading code, guessed three
+    /// different root causes, fixed three real-but-unrelated bugs, and the
+    /// error never moved. The log was empty because THIS FUNCTION was throwing
+    /// libxl's explanation into /dev/null the entire time — along with our own
+    /// panic messages and every eprintln! on the failure path.
+    ///
+    /// So: silence a terminal, never a log.
     fn install() -> Option<Self> {
         use std::os::fd::AsRawFd;
+        // SAFETY: isatty(2) on a fd we did not open is safe; it only reports.
+        if unsafe { libc::isatty(2) } == 0 {
+            return None;
+        }
         let devnull = std::fs::OpenOptions::new()
             .write(true).open("/dev/null").ok()?;
         // SAFETY: libc::dup is a standard syscall; saved_fd valid on success.

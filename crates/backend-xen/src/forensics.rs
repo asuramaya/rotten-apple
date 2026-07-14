@@ -82,6 +82,15 @@ pub unsafe fn config_to_json(
     Some(s)
 }
 
+/// A successful create retracts the failure report: the file's contract is
+/// "the LAST attempt at this guest failed, and here is why". Without this,
+/// a report from an earlier boot outlives the bug it described, and the
+/// forensics script announces a failure the machine no longer has.
+/// Never fails the caller; missing file is the common case.
+pub fn clear_create_failure(guest: &str) {
+    let _ = std::fs::remove_file(report_path(guest));
+}
+
 /// Write the full failure report. Never fails the caller.
 pub fn dump_create_failure(
     guest: &str,

@@ -1813,12 +1813,31 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
             match Profile::load(&path) {
                 Err(e) => EventEntry::error(
                     &format!("load {}: {e}", path.display())),
-                Ok(p) => match backend.create_guest(&p) {
-                    Ok(h) => EventEntry::success(
-                        &format!("created {} → domid {h}", p.name())),
-                    Err(e) => EventEntry::error(
-                        &format!("create_guest {}: {e}", p.name())),
-                },
+                Ok(p) => {
+                    // Breadcrumbs to stderr (→ cockpit-stderr.log), not the
+                    // TUI event log: a create that OOMs dom0 mid-flight
+                    // takes the TUI with it, and the last breadcrumb on the
+                    // state volume is then the only bracket around the
+                    // allocation that killed the machine.
+                    eprintln!("create_guest {}: dispatch begin", p.name());
+                    match backend.create_guest(&p) {
+                        Ok(h) => {
+                            eprintln!("create_guest {}: ok domid {h}", p.name());
+                            // libxl creates domains PAUSED; a manifest that
+                            // said autostart meant "running", not "frozen
+                            // until someone finds the Enter key".
+                            match backend.start_guest(&h) {
+                                Ok(()) => EventEntry::success(&format!(
+                                    "started {} → domid {h}", p.name())),
+                                Err(e) => EventEntry::error(&format!(
+                                    "{} created (domid {h}) but unpause \
+                                     failed: {e}", p.name())),
+                            }
+                        }
+                        Err(e) => EventEntry::error(
+                            &format!("create_guest {}: {e}", p.name())),
+                    }
+                }
             }
         }
         Cmd::PromoteXenDefault => promote_xen_default(),

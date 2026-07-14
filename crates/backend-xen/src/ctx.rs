@@ -55,7 +55,21 @@ fn open_libxl_log() -> *mut sys::FILE {
     // SAFETY: both pointers are valid NUL-terminated C strings for the call.
     // The FILE* is intentionally never fclosed — it must outlive the ctx and
     // the process owns it until exit, exactly like `stderr`.
-    unsafe { libc::fopen(path.as_ptr(), mode.as_ptr()) as *mut sys::FILE }
+    let f = unsafe { libc::fopen(path.as_ptr(), mode.as_ptr()) };
+    if !f.is_null() {
+        // UNBUFFERED, or the log dies with the process. stdio's default
+        // block buffering only flushes on fflush/fclose — and this file's
+        // whole reason to exist is deaths nobody flushes for: the sim's
+        // create-path OOM had the OOM killer SIGKILL the cockpit and dom0
+        // panic, and libxl's entire explanation (a create's worth of DEBUG
+        // trail) evaporated from the buffer, leaving one partial line
+        // (2026-07-14, sim run 3). A forensic log that buffers is a
+        // forensic log that lies by omission at exactly the wrong moment.
+        // SAFETY: f is a valid FILE*; setvbuf before any I/O is the
+        // documented-safe window.
+        unsafe { libc::setvbuf(f, ptr::null_mut(), libc::_IONBF, 0) };
+    }
+    f as *mut sys::FILE
 }
 
 /// Owns a `libxl_ctx` and its required logger. Every backend method

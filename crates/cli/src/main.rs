@@ -210,10 +210,19 @@ enum Commands {
         max_mb: u64,
         #[arg(long, default_value_t = 256)]
         per_guest_mb: u64,
-        #[arg(long, default_value_t = 12)]
-        low_watermark_pct: u64,
-        #[arg(long, default_value_t = 30)]
-        high_watermark_pct: u64,
+        /// Grow when MemAvailable drops below this many MiB (absolute, not a
+        /// percent — a percent of a shrinking denominator approves its own
+        /// starvation).
+        #[arg(long, default_value_t = 384)]
+        grow_below_avail_mb: u64,
+        /// Reclaim toward the floor only while MemAvailable exceeds this
+        /// many MiB.
+        #[arg(long, default_value_t = 768)]
+        shrink_above_avail_mb: u64,
+        /// Floor margin above dom0's used memory — protects the RAM-rooted
+        /// initramfs and absorbs the balloon's command-vs-MemTotal bias.
+        #[arg(long, default_value_t = 512)]
+        headroom_mb: u64,
         #[arg(long, default_value_t = 256)]
         step_mb: u64,
         #[arg(long, default_value_t = 128)]
@@ -388,11 +397,13 @@ fn main() -> ExitCode {
         Commands::Recover => cmd_recover(),
         Commands::CockpitDiag => cmd_cockpit_diag(),
         Commands::Dom0Memd {
-            steady_mb, max_mb, per_guest_mb, low_watermark_pct,
-            high_watermark_pct, step_mb, dead_band_mb, tick_secs,
+            steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
+            shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
+            tick_secs,
         } => cmd_dom0_memd(
-            steady_mb, max_mb, per_guest_mb, low_watermark_pct,
-            high_watermark_pct, step_mb, dead_band_mb, tick_secs),
+            steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
+            shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
+            tick_secs),
     }
 }
 
@@ -401,12 +412,13 @@ fn main() -> ExitCode {
 /// its last size, which is safe, so /init does not respawn it.
 #[allow(clippy::too_many_arguments)]
 fn cmd_dom0_memd(
-    steady_mb: u64, max_mb: u64, per_guest_mb: u64, low_watermark_pct: u64,
-    high_watermark_pct: u64, step_mb: u64, dead_band_mb: u64, tick_secs: u64,
+    steady_mb: u64, max_mb: u64, per_guest_mb: u64, grow_below_avail_mb: u64,
+    shrink_above_avail_mb: u64, headroom_mb: u64, step_mb: u64,
+    dead_band_mb: u64, tick_secs: u64,
 ) -> ExitCode {
     let cfg = rotten_apple_dom0_memd::GovernorConfig {
-        steady_mb, max_mb, per_guest_mb, low_watermark_pct,
-        high_watermark_pct, step_mb, dead_band_mb,
+        steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
+        shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
         tick: std::time::Duration::from_secs(tick_secs),
     };
     match rotten_apple_dom0_memd::run(cfg) {

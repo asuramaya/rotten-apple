@@ -46,6 +46,24 @@ Options:
   --init-overlay FILE
       replace /init in the staged cpio with FILE (via a concatenated overlay
       cpio) without rebuilding — to test an /init fix against the real image
+  --extra-disk FILE
+      attach FILE as an additional raw virtio disk (repeatable). The guest
+      sees them as /dev/vdb, /dev/vdc, ... in attach order — used to hand
+      the simulated dom0 a fake ESP (state volume) and guest disks so the
+      REAL cockpit guest-create path runs against real block devices.
+  --dom0-arg TOKEN
+      append TOKEN to the dom0 kernel cmdline (repeatable, no commas —
+      the -initrd module split eats them). E.g.
+      rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml
+  --autostart
+      serial-debug mode only: DROP rotten_apple.no_autostart=1 from the
+      dom0 cmdline so the cockpit's manifest autostart fires in the sim —
+      this is how the guest-create path is exercised end-to-end on the
+      desk instead of burning a metal reboot per attempt.
+  --guest-boot DIR
+      copy DIR/vmlinuz and DIR/initrd.img (symlinks followed) into the
+      scratch disk root, so /init's guest-kernel staging finds a REAL
+      kernel where on metal it finds the host's /boot
   --dom0-mem MB
       override Xen dom0_mem for the simulated entry
       default: read /etc/grub.d/41_rotten_apple_thindom0, fallback 2048
@@ -81,6 +99,10 @@ break_stage=""
 dom0_mem_mb=""
 dom0_pin=""
 init_overlay=""
+extra_disks=()
+dom0_args=()
+autostart=0
+guest_boot=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -102,6 +124,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --init-overlay)
             init_overlay="${2:?missing value for --init-overlay}"
+            shift 2
+            ;;
+        --extra-disk)
+            extra_disks+=("${2:?missing value for --extra-disk}")
+            shift 2
+            ;;
+        --dom0-arg)
+            dom0_args+=("${2:?missing value for --dom0-arg}")
+            shift 2
+            ;;
+        --autostart)
+            autostart=1
+            shift
+            ;;
+        --guest-boot)
+            guest_boot="${2:?missing value for --guest-boot}"
             shift 2
             ;;
         --dom0-mem)
@@ -312,6 +350,18 @@ if [[ -n "$dom0_pin" ]]; then
     dom0_cmdline="$dom0_cmdline rotten_apple.dom0_pinned_cpu=$dom0_pin"
 fi
 
+# --autostart: serial-debug deliberately parks the cockpit (no_autostart=1)
+# because a TUI on a headless serial sim can't be driven interactively. To
+# exercise the guest-create path, the manifest's own [autostart] must be
+# allowed to fire — so strip the token back out.
+if [[ $autostart -eq 1 ]]; then
+    dom0_cmdline="${dom0_cmdline// rotten_apple.no_autostart=1/}"
+fi
+
+for tok in "${dom0_args[@]:+"${dom0_args[@]}"}"; do
+    dom0_cmdline="$dom0_cmdline $tok"
+done
+
 if [[ "$dom0_cmdline" == *,* ]]; then
     echo "internal error: dom0 cmdline contains a comma (would break -initrd module split): $dom0_cmdline" >&2
     exit 3
@@ -323,7 +373,7 @@ fi
 # The second module is the cpio rootfs (no cmdline).
 initrd_arg="$workdir/vmlinuz $dom0_cmdline,$workdir/thin-dom0.cpio.gz"
 
-qemu-img create -f raw "$workdir/bootlog.img" 128M >/dev/null
+qemu-img create -f raw "$workdir/bootlog.img" 256M >/dev/null
 
 guestfish -a "$workdir/bootlog.img" <<'EOF' >/dev/null
 run
@@ -337,6 +387,31 @@ mkdir /boot
 mkdir /boot/rotten-apple
 write /boot/rotten-apple/vmlinuz marker
 EOF
+
+# --guest-boot DIR: make the scratch disk look like the host's /boot so
+# /init's guest-kernel staging (cp -L /boot-host/vmlinuz + initrd.img into
+# /run) finds the real thing. Symlinks are resolved HERE — guestfish
+# upload writes plain files, and /init's cp -L expects to land on content.
+if [[ -n "$guest_boot" ]]; then
+    if [[ ! -r "$guest_boot/vmlinuz" || ! -r "$guest_boot/initrd.img" ]]; then
+        echo "--guest-boot: $guest_boot must contain vmlinuz and initrd.img" >&2
+        exit 2
+    fi
+    guestfish -a "$workdir/bootlog.img" -m /dev/sda1 <<EOF >/dev/null
+upload $(readlink -f "$guest_boot/vmlinuz") /vmlinuz
+upload $(readlink -f "$guest_boot/initrd.img") /initrd.img
+EOF
+    echo "guest-boot: staged $(readlink -f "$guest_boot/vmlinuz") + initrd.img onto scratch disk"
+fi
+
+extra_drive_args=()
+for d in "${extra_disks[@]:+"${extra_disks[@]}"}"; do
+    if [[ ! -r "$d" ]]; then
+        echo "--extra-disk: cannot read $d" >&2
+        exit 2
+    fi
+    extra_drive_args+=(-drive "file=$d,format=raw,if=virtio")
+done
 
 pick_accel() {
     if [[ "$accel" == "kvm" || "$accel" == "tcg" ]]; then
@@ -391,6 +466,7 @@ timeout "${timeout_sec}s" qemu-system-x86_64 \
     -initrd "$initrd_arg" \
     -append "$xen_cmdline" \
     -drive "file=$workdir/bootlog.img,format=raw,if=virtio" \
+    "${extra_drive_args[@]:+"${extra_drive_args[@]}"}" \
     -nic none \
     -vga none -display none -serial stdio -monitor none -no-reboot \
     >"$serial_log" 2>&1

@@ -126,10 +126,13 @@ impl HypervisorBackend for XenBackend {
             }
         }
 
+        eprintln!("create_guest {}: plan built, disks resolved", plan.name);
+
         // SAFETY: raw_ctx is a valid libxl_ctx; OwnedDomainConfig handles
         // its own dispose lifecycle on every error path inside ::new and
         // via Drop here.
         let mut owned = unsafe { OwnedDomainConfig::new(raw_ctx, &plan)? };
+        eprintln!("create_guest {}: libxl config materialized", plan.name);
 
         // Serialize the config BEFORE the call. Three guest-creates on metal
         // died as a bare `rc=-6` with nothing on stderr, and each time we
@@ -146,6 +149,7 @@ impl HypervisorBackend for XenBackend {
             crate::forensics::config_to_json(raw_ctx, owned.raw_mut())
         };
 
+        eprintln!("create_guest {}: calling libxl_domain_create_new", plan.name);
         let mut domid: u32 = 0;
         // SAFETY: raw_ctx is live; owned.raw_mut() is a fully-populated
         // libxl_domain_config we just built; ao_how/aop_console_how NULL
@@ -160,12 +164,18 @@ impl HypervisorBackend for XenBackend {
                 ptr::null(),
             )
         };
+        eprintln!("create_guest {}: libxl_domain_create_new rc={rc}", plan.name);
         // owned drops here regardless — dispose is required.
         if rc != 0 {
             crate::forensics::dump_create_failure(
                 &plan.name, rc, &plan, config_json.as_deref());
             return Err(map_rc(rc, "libxl_domain_create_new"));
         }
+        // Success: retract any stale failure report from an earlier boot.
+        // The report means "the LAST attempt failed"; leaving an old one
+        // on the state volume makes read_dom0_state.sh announce a failure
+        // that a later boot already fixed.
+        crate::forensics::clear_create_failure(&plan.name);
         Ok(GuestHandle(domid.to_string()))
     }
 

@@ -700,6 +700,30 @@ while [ $xs_i -lt 10 ]; do
     xs_i=$((xs_i + 1))
 done
 stage "xenstore ready=$xs_ready (waited ${xs_i}s)"
+
+# Seed dom0's identity into the freshly-started xenstore. On a stock
+# distro this is xencommons' job (it runs xen-init-dom0); a hand-rolled
+# init that skips it leaves /local/pool/0/name unset — and the VERY FIRST
+# validation in libxl_domain_create_new (libxl__domain_config_setdefault)
+# looks Pool-0 up BY NAME in xenstore and returns ERROR_INVAL when the key
+# is absent: "Illegal pool specified: (null)". One missing key, five
+# silent metal boots. The config was never the problem.
+#
+# Prefer the real xen-init-dom0 (shipped in the cpio by the host's own
+# xen packages — it also registers dom0's libxl userdata, whatever this
+# exact libxl version expects). Fall back to writing the keys directly:
+# create must never again die on an unseeded xenstore.
+XEN_INIT_DOM0=$(ls /usr/lib/xen-*/bin/xen-init-dom0 2>/dev/null | head -1)
+if [ -n "$XEN_INIT_DOM0" ]; then
+    try "xen-init-dom0 (seed Domain-0 + Pool-0)" timeout 10 "$XEN_INIT_DOM0"
+fi
+if ! xenstore-exists /local/pool/0/name 2>/dev/null; then
+    try "seed xenstore dom0 identity by hand" timeout 10 xenstore-write \
+        /local/domain/0/domid 0 \
+        /local/domain/0/name Domain-0 \
+        /local/pool/0/name Pool-0
+fi
+
 stage "starting xenconsoled"
 xenconsoled --pid-file /run/xenconsoled.pid </dev/null >/var/log/xen/xenconsoled.log 2>&1 &
 
@@ -740,10 +764,43 @@ stage "starting dropbear"
 # and let it grow again on guest/pressure demand. Backgrounded so it can never
 # wedge the cockpit handoff; xenstored is already up so its `xl` calls work. A
 # dead governor just means dom0 holds its boot size (safe) — so no respawn.
-if [ -x /usr/local/bin/rotten-apple ]; then
-    stage "starting dom0 memory governor"
-    (setsid -c /usr/local/bin/rotten-apple dom0-memd >/var/log/dom0-memd.log 2>&1) &
+# Memory timeline, 1 Hz, on the state volume. ~200 bytes/second, priceless
+# when dom0 dies of memory: the OOM killer's one-line verdicts name the
+# victims but not the mechanism, and a governor that manages memory needs
+# an independent witness of what MemTotal/Free/Available actually did.
+if [ -d /var/lib/rotten-apple/log ]; then
+    ( while true; do
+        echo "t=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+        grep -E '^(MemTotal|MemFree|MemAvailable|Unevictable|Slab|Shmem|CmaTotal|CmaFree):' /proc/meminfo 2>/dev/null
+        sleep 1
+      done >> /var/lib/rotten-apple/log/meminfo-trace.log 2>&1 ) &
 fi
+
+# OFF BY DEFAULT (opt in with rotten_apple.memd=1). Ballooning dom0 down on
+# this kernel (Ubuntu 7.0 under Xen PV) corrupts the page allocator's
+# free-page accounting: as the balloon shrinks dom0, ordinary free pages get
+# counted as CMA-free (CmaTotal:0 yet CmaFree:1GB — an impossible pair,
+# sim-proven 2026-07-14), the watermark check subtracts them from usable
+# free, and the kernel OOM-kills the process table with a gigabyte "free".
+# No userspace policy survives an actuator that poisons its own gauge. The
+# doctrine floor (1 GiB dom0) will come from BOOTING at the target size
+# (dom0_mem=2048M, no ballooning at all) — Phase B, one variable at a time.
+case " $(cat /proc/cmdline) " in *" rotten_apple.memd=1 "*)
+    if [ -x /usr/local/bin/rotten-apple ]; then
+        stage "starting dom0 memory governor (opt-in)"
+        # Log to the STATE VOLUME when we have one, not /var/log (tmpfs — a
+        # governor that balloons dom0 to death takes its own testimony down
+        # with the machine; that exact blindness cost three sim runs of
+        # misattribution, 2026-07-14).
+        _memd_log=/var/log/dom0-memd.log
+        [ -d /var/lib/rotten-apple/log ] && _memd_log=/var/lib/rotten-apple/log/dom0-memd.log
+        (setsid -c /usr/local/bin/rotten-apple dom0-memd >"$_memd_log" 2>&1) &
+    fi
+    ;;
+*)
+    stage "dom0 memory governor: OFF (balloon poisons free-page accounting on this kernel; opt in: rotten_apple.memd=1)"
+    ;;
+esac
 
 dump_xen_logs
 
@@ -1041,6 +1098,60 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 /// bring-up harness ([[project_thindom0_qemu_simulator]]) still works.
 /// Anything not in a seed's dep chain is simply absent — modprobe of an
 /// unmatched modalias in /init fails gracefully (it's wrapped in `try`).
+/// Minimal `block` hotplug script for a udev-less busybox dom0. libxl runs
+/// this per disk with XENBUS_PATH=backend/vbd/<domid>/<devid> (xenstore
+/// paths without a leading `/` resolve relative to dom0's home). For a phy
+/// backend the contract is: write `physical-device` (hex major:minor) +
+/// `physical-device-path`, then `hotplug-status` = connected — the node
+/// libxl watches. `stat -c %t:%T` is hex device numbers, exactly the
+/// format xen-blkback parses. hotplug-status is written LAST: it is the
+/// commit point, and everything it depends on must already be in place.
+const HOTPLUG_BLOCK_SH: &str = r#"#!/bin/sh
+# rotten-apple minimal block hotplug (busybox ash; distro script needs bash).
+# Failure mode is loud: no hotplug-status write -> libxl reports the device
+# as failed instead of timing out in silence.
+case "$1" in
+add)
+    params=$(xenstore-read "$XENBUS_PATH/params") || exit 1
+    [ -b "$params" ] || { echo "block: $params is not a block device" >&2; exit 1; }
+    physdev=$(stat -c '%t:%T' "$params") || exit 1
+    xenstore-write "$XENBUS_PATH/physical-device" "$physdev" \
+                   "$XENBUS_PATH/physical-device-path" "$params" \
+                   "$XENBUS_PATH/hotplug-status" connected
+    ;;
+remove)
+    # phy devices hold no dom0-side resources (no loop to detach); libxl
+    # removes the xenstore backend directory itself.
+    exit 0
+    ;;
+esac
+"#;
+
+/// Minimal `vif-bridge` hotplug script, same doctrine as [`HOTPLUG_BLOCK_SH`].
+/// Wires the netback vif into the bridge named by the backend's own xenstore
+/// `bridge` node (falling back to xenbr0), brings it up, and commits with
+/// hotplug-status. iproute2 ships in the cpio (`ip link set ... master`);
+/// the vif name is derived from XENBUS_PATH (vif<domid>.<devid>) because a
+/// udev-less dom0 never renames interfaces.
+const HOTPLUG_VIF_BRIDGE_SH: &str = r#"#!/bin/sh
+# rotten-apple minimal vif-bridge hotplug (busybox ash).
+domid=${XENBUS_PATH#backend/vif/}; domid=${domid%%/*}
+devid=${XENBUS_PATH##*/}
+vif="vif${domid}.${devid}"
+case "$1" in
+add|online)
+    bridge=$(xenstore-read "$XENBUS_PATH/bridge" 2>/dev/null) || bridge=xenbr0
+    ip link set "$vif" master "$bridge" || exit 1
+    ip link set "$vif" up || exit 1
+    xenstore-write "$XENBUS_PATH/hotplug-status" connected
+    ;;
+offline|remove)
+    ip link set "$vif" down 2>/dev/null
+    exit 0
+    ;;
+esac
+"#;
+
 const DOM0_SEED_MODULES: &[&str] = &[
     // storage + root fs
     "nvme", "nvme_core", "sd_mod", "ext4",
@@ -1340,6 +1451,28 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         USER_DESKTOP_MANIFEST_FILENAME,
         USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
     ));
+
+    // 5c. Xen hotplug scripts — REPLACE the distro's. The stock
+    // /etc/xen/scripts/block and vif-bridge are #!/bin/bash scripts built
+    // for a udev-ful distro dom0; in this busybox rootfs they HANG (no
+    // bash — busybox sh limps partway into block-common.sh and blocks),
+    // libxl's async_exec times out per disk, and every domain create dies
+    // "unable to add disk devices" after ~120s of silence (sim, 2026-07-14).
+    // For phy disks and bridge vifs the scripts' real job is tiny: resolve
+    // the device, write physical-device, flip hotplug-status to connected
+    // (the node libxl actually watches). Do exactly that, in ash.
+    let xen_scripts = spec.workdir.join("etc/xen/scripts");
+    std::fs::create_dir_all(&xen_scripts).map_err(|e| RootfsError::Step {
+        step: "mkdir /etc/xen/scripts", detail: e.to_string(),
+    })?;
+    for (name, body) in [("block", HOTPLUG_BLOCK_SH), ("vif-bridge", HOTPLUG_VIF_BRIDGE_SH)] {
+        let p = xen_scripts.join(name);
+        std::fs::write(&p, body).map_err(|e| RootfsError::Step {
+            step: "write xen hotplug script", detail: format!("{name}: {e}"),
+        })?;
+        set_executable(&p)?;
+    }
+    log("bake", format!("→ {}/block + vif-bridge (busybox-native, distro scripts replaced)", xen_scripts.display()));
 
     // 5b. SSH authorized_keys — the user reaches dom0 from inside the
     // user-desktop guest via dropbear once iGPU passthrough makes the
@@ -1671,6 +1804,55 @@ mod tests {
                  opens /dev/xen/evtchn too): {modprobe_line:?}");
         assert!(cmd_pos < xenstored_pos,
                 "gntdev must load BEFORE xenstored starts");
+    }
+
+    #[test]
+    fn hotplug_scripts_are_busybox_native_and_commit_hotplug_status() {
+        // The distro's block/vif-bridge are bash scripts that HANG in the
+        // busybox dom0 (no bash), so every disk attach timed out and domain
+        // create died "unable to add disk devices" (sim, 2026-07-14). Our
+        // replacements must stay /bin/sh and must write hotplug-status —
+        // the xenstore node libxl actually watches for completion.
+        for (name, body) in [("block", HOTPLUG_BLOCK_SH),
+                             ("vif-bridge", HOTPLUG_VIF_BRIDGE_SH)] {
+            assert!(body.starts_with("#!/bin/sh\n"),
+                    "{name} must be busybox sh, not bash");
+            assert!(body.contains("hotplug-status\" connected"),
+                    "{name} must commit hotplug-status=connected");
+        }
+        // block: physical-device in hex major:minor is what blkback parses.
+        assert!(HOTPLUG_BLOCK_SH.contains("stat -c '%t:%T'"),
+                "block must write HEX major:minor (stat %t:%T)");
+        assert!(HOTPLUG_BLOCK_SH.contains("physical-device"),
+                "block must write physical-device");
+    }
+
+    #[test]
+    fn init_script_seeds_xenstore_dom0_identity_before_cockpit() {
+        // libxl's FIRST validation in domain create looks Pool-0 up BY NAME
+        // in xenstore (/local/pool/0/name) and returns ERROR_INVAL when the
+        // key is absent — "Illegal pool specified: (null)". On a stock
+        // distro xencommons seeds it via xen-init-dom0; this init must do
+        // the same or every guest create dies before reading the config.
+        // Cost of the missing key: five silent metal boots (2026-07-11..14).
+        // Reproduced + root-caused in the QEMU sim, 2026-07-14.
+        let s = render_init_script();
+        let seed_pos = s.find("xen-init-dom0")
+            .expect("init must run xen-init-dom0 to seed dom0's xenstore \
+                     identity (Domain-0 + Pool-0)");
+        let fallback_pos = s.find("/local/pool/0/name")
+            .expect("init must verify (and, absent xen-init-dom0, hand-write) \
+                     /local/pool/0/name — the key libxl's cpupool validation \
+                     reads");
+        let xenstored_pos = s.find("xenstored --no-fork")
+            .expect("init must start xenstored");
+        let cockpit_pos = s.find("handing off to cockpit")
+            .expect("init must hand off to cockpit");
+        assert!(xenstored_pos < seed_pos,
+                "xenstore seeding must run AFTER xenstored starts");
+        assert!(seed_pos < cockpit_pos && fallback_pos < cockpit_pos,
+                "xenstore seeding must complete BEFORE the cockpit handoff \
+                 (autostart fires 5s in — an unseeded store means INVAL)");
     }
 
     #[test]

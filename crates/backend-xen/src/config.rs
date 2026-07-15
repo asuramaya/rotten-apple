@@ -126,6 +126,13 @@ pub enum DisplayPlan {
     PvVnc,
     /// HVM visible-debug path: emulated stdvga + VNC + vkbd.
     HvmVnc,
+    /// PV / PVH qemu-free path: native Xen paravirtual display (vdispl)
+    /// frontend/backend protocol plus PV input (vkb, `LIBXL_VKB_BACKEND_LINUX`
+    /// — not qemu). The guest's unmodified `CONFIG_DRM_XEN_FRONTEND` driver
+    /// produces a real DRM device; the backend half is a dom0 daemon that
+    /// does not exist yet, so nothing answers the frontend today. This is
+    /// the ThinDom0 path — dom0 ships no qemu, so `PvVnc` can't run here.
+    PvDisplif,
 }
 
 impl DomainConfigPlan {
@@ -393,6 +400,14 @@ fn pick_display_plan(profile: &Profile, mode: XenDomainMode) -> DisplayPlan {
             XenDomainMode::Hvm => DisplayPlan::HvmVnc,
             XenDomainMode::Pv | XenDomainMode::Pvh => DisplayPlan::PvVnc,
         },
+        // Qemu-free path: dom0 has no qemu, so PV/PVH guests get a native
+        // vdispl+vkb device pair instead of PvVnc. HVM display is a
+        // separate, not-yet-built path — fall back to headless rather
+        // than inventing a new error type for it here.
+        "pv-display" => match mode {
+            XenDomainMode::Pv | XenDomainMode::Pvh => DisplayPlan::PvDisplif,
+            XenDomainMode::Hvm => DisplayPlan::None,
+        },
         _ => DisplayPlan::None,
     }
 }
@@ -619,6 +634,68 @@ impl OwnedDomainConfig {
                     sys::libxl_device_vkb_init(vkb);
                     let vkb = &mut *vkb;
                     vkb.backend_type = sys::libxl_vkb_backend::LIBXL_VKB_BACKEND_QEMU;
+                    dc.vkbs = vkbs;
+                    dc.num_vkbs = 1;
+                }
+                DisplayPlan::PvDisplif => {
+                    // Native Xen paravirtual display: vdispl (framebuffer,
+                    // backend = dom0) + vkb with the Linux (not qemu)
+                    // backend, since ThinDom0 ships no qemu.
+                    let vdispls = libc::calloc(1, std::mem::size_of::<sys::libxl_device_vdispl>())
+                        as *mut sys::libxl_device_vdispl;
+                    if vdispls.is_null() {
+                        sys::libxl_domain_config_dispose(&mut dc);
+                        return Err(BackendError::insufficient_resources("calloc vdispls"));
+                    }
+                    let vdispl = vdispls;
+                    sys::libxl_device_vdispl_init(vdispl);
+                    let vdispl = &mut *vdispl;
+                    vdispl.backend_domid = 0; // dom0 is the backend domain
+                    vdispl.be_alloc = false;  // frontend allocates buffers (v1)
+
+                    let connectors = libc::calloc(1, std::mem::size_of::<sys::libxl_connector_param>())
+                        as *mut sys::libxl_connector_param;
+                    if connectors.is_null() {
+                        dc.vdispls = vdispls;
+                        dc.num_vdispls = 1;
+                        sys::libxl_domain_config_dispose(&mut dc);
+                        return Err(BackendError::insufficient_resources("calloc connectors"));
+                    }
+                    let connector = connectors;
+                    sys::libxl_connector_param_init(connector);
+                    let connector = &mut *connector;
+                    connector.unique_id = match strdup("0") {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vdispl.connectors = connectors;
+                            vdispl.num_connectors = 1;
+                            dc.vdispls = vdispls;
+                            dc.num_vdispls = 1;
+                            sys::libxl_domain_config_dispose(&mut dc);
+                            return Err(e);
+                        }
+                    };
+                    // Provisional fixed mode — resolution negotiation with
+                    // the panel is a later refinement once the dom0 backend
+                    // daemon exists.
+                    connector.width = 1920;
+                    connector.height = 1080;
+                    vdispl.connectors = connectors;
+                    vdispl.num_connectors = 1;
+                    dc.vdispls = vdispls;
+                    dc.num_vdispls = 1;
+
+                    let vkbs = libc::calloc(1, std::mem::size_of::<sys::libxl_device_vkb>())
+                        as *mut sys::libxl_device_vkb;
+                    if vkbs.is_null() {
+                        sys::libxl_domain_config_dispose(&mut dc);
+                        return Err(BackendError::insufficient_resources("calloc vkbs"));
+                    }
+                    let vkb = vkbs;
+                    sys::libxl_device_vkb_init(vkb);
+                    let vkb = &mut *vkb;
+                    vkb.backend_type = sys::libxl_vkb_backend::LIBXL_VKB_BACKEND_LINUX;
+                    vkb.backend_domid = 0;
                     dc.vkbs = vkbs;
                     dc.num_vkbs = 1;
                 }
@@ -1054,6 +1131,66 @@ mod tests {
         "#);
         let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
         assert_eq!(plan.display, DisplayPlan::PvVnc);
+    }
+
+    #[test]
+    fn plan_pv_display_gpu_on_pvh_gets_pv_displif() {
+        // ThinDom0 ships no qemu, so gpu.mode="pv-display" must route to the
+        // qemu-free vdispl+vkb path, not PvVnc, for PV/PVH guests.
+        let p = load(r#"
+            [profile]
+            name = "linux-displif"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "2G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 2
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1", mode = "rw-exclusive" }
+            [[network.interfaces]]
+            name = "primary"
+            mac = "auto"
+            egress = "any"
+            [gpu]
+            mode = "pv-display"
+            [tpm]
+            mode = "none"
+            [autostart]
+        "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert_eq!(plan.display, DisplayPlan::PvDisplif);
+    }
+
+    #[test]
+    fn plan_pv_display_gpu_on_hvm_stays_headless() {
+        // HVM display for pv-display isn't built yet; must not silently
+        // fall through to PvVnc/HvmVnc or invent an error.
+        let p = load(r#"
+            [profile]
+            name = "windows-displif"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "4G"
+            memory_idle = "2G"
+            memory_minimum = "1G"
+            vcpus_active = 2
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1", mode = "rw-exclusive" }
+            [gpu]
+            mode = "pv-display"
+            [tpm]
+            mode = "none"
+            [autostart]
+        "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.display, DisplayPlan::None);
     }
 
     #[test]

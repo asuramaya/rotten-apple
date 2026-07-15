@@ -252,8 +252,17 @@ pub struct Network {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Gpu {
+    /// "passthrough" | "paravirt" | "pv-display" | "none".
+    ///
+    /// - "passthrough": real GPU handed to the guest via PCI passthrough.
+    /// - "paravirt": qemu-backed VNC debug surface (vfb + qemu-VNC vkbd).
+    ///   Requires a qemu-capable backend; ThinDom0 ships none.
+    /// - "pv-display": qemu-free Xen paravirtual display — a native
+    ///   vdispl frontend/backend protocol plus PV input (vkb, Linux
+    ///   backend, not qemu). Backend is a dom0 daemon, not qemu.
+    /// - "none": headless / console-only.
     #[serde(default = "default_none")]
-    pub mode: String,           // "passthrough" | "paravirt" | "none"
+    pub mode: String,
     #[serde(default)]
     pub device: Option<String>, // PCI BDF, e.g. "0000:00:02.0"
     #[serde(default)]
@@ -788,6 +797,38 @@ mod tests {
         let hv  = p.validate_against(&BackendCapabilities::hyperv_reference());
         assert_eq!(xen.len(), 2, "xen issues: {xen:?}");
         assert_eq!(hv.len(), 1,  "hyperv issues: {hv:?}");
+    }
+
+    #[test]
+    fn gpu_mode_pv_display_parses_and_validates_clean() {
+        // "pv-display" is the qemu-free paravirtual-display path (vdispl +
+        // vkb/Linux). It isn't "passthrough", so it must not trip the
+        // PCI-passthrough capability check, and there's no enum-style
+        // gpu.mode validation today that would reject an unrecognized
+        // string — pin that it round-trips and validates with zero issues.
+        let toml = r#"
+            [profile]
+            name = "displif-guest"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "2G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 2
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1" }
+            [gpu]
+            mode = "pv-display"
+            [tpm]
+            mode = "none"
+        "#;
+        let p = Profile::from_str(toml).unwrap();
+        assert_eq!(p.gpu.mode, "pv-display");
+        let issues = p.validate_against(&BackendCapabilities::xen_reference());
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
     }
 
     // -----------------------------------------------------------------------

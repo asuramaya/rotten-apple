@@ -1468,6 +1468,27 @@ fn module_dep_files(module: &str, kver: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Recursively collect every `*.ko` file under `dir`. The bundled module
+/// tree is nested (`kernel/drivers/net/...`), so a single `read_dir` pass
+/// isn't enough; this crate is std-only (no `walkdir`), hence the small
+/// hand-rolled recursion.
+fn collect_ko_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(collect_ko_files(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ko") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Bundle ONLY the modules a thin dom0 needs (the closure of
 /// `DOM0_SEED_MODULES` + the detected GPU driver) into the cpio, then
 /// regenerate modules.dep/alias against that slimmed set with `depmod -b`.
@@ -1536,6 +1557,63 @@ fn bundle_kernel_modules(spec: &RootfsSpec) -> Result<(), RootfsError> {
             detail: format!("exit={}\nstderr: {}",
                 cp_out.status, String::from_utf8_lossy(&cp_out.stderr)),
         });
+    }
+
+    // Strip debug info from the copied .ko files BEFORE depmod indexes them.
+    // The operator's kernel (7.0.6-ucsi-pdo-rfc) builds modules with full
+    // DWARF debug sections and never strips or compresses them — i915.ko
+    // alone is ~184 MiB unstripped, and those .debug_* sections are never
+    // read at module-load time (that's exactly what INSTALL_MOD_STRIP=1
+    // and every distro's stripped-module + separate -dbgsym split assume).
+    //
+    // `--strip-debug` SPECIFICALLY, not `--strip-all`/`--strip-unneeded`:
+    // the latter two also drop `.symtab`/`__ksymtab*`, which the in-kernel
+    // module loader and depmod both need for inter-module symbol
+    // resolution. `--strip-debug` removes only `.debug_*` and leaves
+    // `.symtab`/`__ksymtab*`/`.modinfo` intact, so the module still loads
+    // and depmod still resolves dependencies identically.
+    //
+    // Safe because this is DOM0's bundled copy only: the user-desktop
+    // guest boots the host kernel with the host's OWN full, unstripped
+    // /lib/modules from its real disk — dom0's stripped copy is invisible
+    // to the guest. i915 still drives dom0's iGPU for cockpit identically
+    // stripped or not.
+    //
+    // A `strip` failure on one odd file (non-ELF, permission) is logged
+    // and skipped — that module just ships unstripped, not fatal to the
+    // whole lift. A `strip` binary that won't even spawn means binutils
+    // is missing on the lift host (a prerequisite like `cp`/`depmod`
+    // already are) — that IS fatal, loudly, on the first file.
+    let ko_files = collect_ko_files(&dst_modules);
+    let mut stripped_count = 0usize;
+    let mut bytes_before: u64 = 0;
+    let mut bytes_after: u64 = 0;
+    for ko in &ko_files {
+        let before = std::fs::metadata(ko).map(|m| m.len()).unwrap_or(0);
+        let strip_out = Command::new("strip")
+            .arg("--strip-debug")
+            .arg(ko)
+            .output()
+            .map_err(|e| RootfsError::Step {
+                step: "strip --strip-debug spawn",
+                detail: format!("{e} (binutils missing on lift host? \
+                                  `apt install binutils`)"),
+            })?;
+        if !strip_out.status.success() {
+            log(format!(
+                "⚠ strip --strip-debug failed on {} (left unstripped): {}",
+                ko.display(), String::from_utf8_lossy(&strip_out.stderr).trim()));
+            continue;
+        }
+        bytes_before += before;
+        bytes_after += std::fs::metadata(ko).map(|m| m.len()).unwrap_or(before);
+        stripped_count += 1;
+    }
+    if stripped_count > 0 {
+        log(format!(
+            "→ stripped debug info from {stripped_count} modules: {:.0} MiB → {:.0} MiB",
+            bytes_before as f64 / (1024.0 * 1024.0),
+            bytes_after as f64 / (1024.0 * 1024.0)));
     }
 
     // depmod needs the builtin/order metadata to resolve builtin symbols;
@@ -2653,5 +2731,27 @@ mod tests {
         let p = rotten_apple_manifest::Profile::from_str(&m)
             .expect("dom0 active manifest must parse");
         assert_eq!(p.name(), "rotten-apple-dom0");
+    }
+
+    #[test]
+    fn collect_ko_files_finds_only_dot_ko_in_nested_tree() {
+        // The bundled module tree is nested (kernel/drivers/net/wireless/...);
+        // the strip step's walk must descend into it and must NOT pick up
+        // modules.dep/modules.alias or other non-.ko files sitting alongside.
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("kernel/drivers/net/wireless");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("iwlwifi.ko"), b"fake elf").unwrap();
+        std::fs::write(tmp.path().join("kernel/drivers/net").join("e1000e.ko"), b"fake elf").unwrap();
+        std::fs::write(tmp.path().join("modules.dep"), b"not a module").unwrap();
+        std::fs::write(nested.join("README"), b"not a module").unwrap();
+
+        let mut found = collect_ko_files(tmp.path());
+        found.sort();
+
+        assert_eq!(found.len(), 2, "must find exactly the two .ko files: {found:?}");
+        assert!(found.iter().all(|p| p.extension().and_then(|e| e.to_str()) == Some("ko")));
+        assert!(found.iter().any(|p| p.ends_with("iwlwifi.ko")));
+        assert!(found.iter().any(|p| p.ends_with("e1000e.ko")));
     }
 }

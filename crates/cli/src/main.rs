@@ -144,7 +144,13 @@ enum Commands {
     Cockpit {
         /// Manifest used by the [c]reate keybinding (Active mode) and
         /// installed into dom0 by the lift (PreLift mode).
-        #[arg(long, default_value = "/etc/rotten-apple/active.toml")]
+        ///
+        /// Default = the user-desktop GUEST, never active.toml: active.toml
+        /// describes dom0 itself, and a cockpit that defaults to it will
+        /// happily offer "press ENTER to create dom0" — which is exactly
+        /// what metal boot #6 did after a console-attach bounce re-exec'd
+        /// the cockpit without --manifest (2026-07-14).
+        #[arg(long, default_value = "/etc/rotten-apple/user-desktop.toml")]
         manifest: PathBuf,
         /// Path to the orchestrator binary the lift will install into
         /// dom0. If omitted, the cockpit looks next to itself.

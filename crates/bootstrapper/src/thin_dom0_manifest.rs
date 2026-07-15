@@ -167,11 +167,16 @@ idle_on_e_cores = false
 # before releasing the disk to this guest. The cmdline mirrors the
 # host's GRUB entry: same root mapper path, console on the Xen PV
 # console (hvc0) where cockpit's [t] attach can reach the LUKS prompt.
+# rd.luks.options=timeout=0: the passphrase prompt must WAIT FOREVER —
+# systemd's default gives up after ~90s and drops to emergency, which is
+# less time than a human needs to find the console the first time
+# (metal boot #6: the operator was still fighting the attach when the
+# prompt expired).
 [boot]
 mode    = "direct"
 kernel  = "{guest_kernel}"
 initrd  = "{guest_initrd}"
-cmdline = "root={root_device} ro console=hvc0 plymouth.enable=0"
+cmdline = "root={root_device} ro console=hvc0 plymouth.enable=0 rd.luks.options=timeout=0"
 
 [network]
 mode = "bridge"

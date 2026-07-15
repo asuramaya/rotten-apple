@@ -661,7 +661,13 @@ if [ -n "$HIDE_PCI" ]; then
 fi
 
 # Xen control plane.
-mkdir -p /var/run/xen /var/log/xen /var/lib/xen
+# /var/lock is LOAD-BEARING for the console: xenconsole (the client that
+# `xl console` spawns) takes /var/lock/xenconsole.<domid> before it will
+# connect, and fails with exit 2 when the directory is missing. That one
+# absent mkdir cost metal boot #6 its LUKS unlock: the operator attached,
+# xenconsole died instantly (stderr goes to a log, so silently), the
+# cockpit re-exec'd, and the passphrase was typed blind into the TUI.
+mkdir -p /var/run/xen /var/log/xen /var/lib/xen /var/lock
 # xen-gntdev/xen-gntalloc are LOAD-BEARING for xenstored: it maps the
 # xenstore ring through the grant table, so without /dev/xen/gntdev the
 # daemon dies on startup with "FATAL: Failed to open connection to gnttab:
@@ -725,7 +731,17 @@ if ! xenstore-exists /local/pool/0/name 2>/dev/null; then
 fi
 
 stage "starting xenconsoled"
-xenconsoled --pid-file /run/xenconsoled.pid </dev/null >/var/log/xen/xenconsoled.log 2>&1 &
+# Log every guest's console to the state volume when we have one. The
+# guest's console transcript is the ONLY record of what ring 1 printed —
+# without it, "the screen was blank when I attached" is undiagnosable
+# (the LUKS prompt scrolls past before any human can attach). ~KBs per
+# boot, priceless the first time a guest dies before anyone is watching.
+XENCONSOLED_LOG_ARGS=""
+if [ -d /var/lib/rotten-apple/log ]; then
+    mkdir -p /var/lib/rotten-apple/log/console
+    XENCONSOLED_LOG_ARGS="--log=guest --log-dir=/var/lib/rotten-apple/log/console"
+fi
+xenconsoled --pid-file /run/xenconsoled.pid $XENCONSOLED_LOG_ARGS </dev/null >/var/log/xen/xenconsoled.log 2>&1 &
 
 # Pin dom0 to its assigned E-core (skipped if cmdline didn't carry one).
 # `timeout` guard is LOAD-BEARING: on the real laptop this xl call blocks
@@ -835,6 +851,11 @@ if grep -q ' /boot-host ' /proc/mounts 2>/dev/null; then
         try "umount -l /boot-host (lazy fallback)" umount -l /boot-host
     fi
 fi
+
+# Keep kernel chatter off the cockpit's screen: blkback/vif attach lines
+# (level 6) print straight over the TUI at guest create. Errors (<=3)
+# still surface. The full stream is always in dmesg and the init log.
+echo "3 4 1 3" > /proc/sys/kernel/printk 2>/dev/null
 
 stage "init complete — handing off to cockpit on tty1"
 

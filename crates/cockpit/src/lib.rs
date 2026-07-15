@@ -227,7 +227,7 @@ pub fn run(config: CockpitConfig) -> io::Result<()> {
         PostUiAction::DisableCockpitBootAndReboot =>
             execute_disable_cockpit_boot_and_reboot(),
         PostUiAction::AttachConsole(domid) =>
-            execute_attach_console_after_teardown(domid),
+            execute_attach_console_after_teardown(domid, &config.manifest_path),
     }
 }
 
@@ -375,36 +375,50 @@ fn execute_disable_cockpit_boot_and_reboot() -> io::Result<()> {
 /// host without `xl` we surface the missing binary and fall through —
 /// the user gets dumped back to their shell rather than into a broken
 /// TUI re-exec.
-fn execute_attach_console_after_teardown(domid: u32) -> io::Result<()> {
-    eprintln!();
-    eprintln!("==> attaching to domid {domid} console.");
-    eprintln!("    Press Ctrl-] to detach (returns to the cockpit).");
-    eprintln!();
+fn execute_attach_console_after_teardown(
+    domid: u32,
+    manifest_path: &std::path::Path,
+) -> io::Result<()> {
+    // STDOUT, not stderr: under ThinDom0 the cockpit's fd 2 is redirected
+    // to a log file, so everything printed here on stderr is INVISIBLE to
+    // the person at the keyboard. Metal boot #6: xenconsole failed with
+    // exit 2, three times, and the operator saw a blank screen each time —
+    // then typed their LUKS passphrase into the re-exec'd TUI, blind.
+    println!();
+    println!("==> attaching to domid {domid} console. Ctrl-] detaches.");
+    println!("    Blank screen? The guest printed before you attached —");
+    println!("    press Enter once and a live prompt will repaint.");
+    println!();
     let status = std::process::Command::new("xl")
         .args(["console", &domid.to_string()])
         .status();
     match status {
         Ok(s) if s.success() => {
-            eprintln!();
-            eprintln!("==> detached from domid {domid} console; restoring cockpit.");
+            println!();
+            println!("==> detached from domid {domid} console; restoring cockpit.");
         }
         Ok(s) => {
-            eprintln!();
-            eprintln!("==> xl console exited with {s}; restoring cockpit.");
+            println!();
+            println!("==> could not attach: xl console exited with {s}.");
+            println!("    The guest is still running — this is a dom0-side failure.");
         }
         Err(e) => {
-            eprintln!();
-            eprintln!("==> could not spawn `xl console`: {e}");
-            eprintln!("    Is xen-utils installed? (apt-get install xen-utils-4.x)");
+            println!();
+            println!("==> could not spawn `xl console`: {e}");
+            println!("    Is xen-utils installed? (apt-get install xen-utils-4.x)");
             return Ok(());
         }
     }
     // Re-exec the cockpit so we land back in the TUI without the user
-    // having to remember the command. Uses /proc/self/exe so the path
-    // is correct regardless of where rotten-apple lives on disk.
+    // having to remember the command. Uses /proc/self/exe so the path is
+    // correct regardless of where rotten-apple lives on disk. --manifest
+    // MUST ride along: without it clap refills its default and the
+    // cockpit comes back believing a different guest is primary.
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new("/proc/self/exe")
         .arg("cockpit")
+        .arg("--manifest")
+        .arg(manifest_path)
         .exec();
     Err(io::Error::other(format!("re-exec cockpit failed: {err}")))
 }
@@ -3424,8 +3438,20 @@ fn humanize_error(raw: &str) -> (String, Option<String>) {
             detail,
         );
     }
-    if lower.contains("nomem") || lower.contains("insufficient") {
+    if lower.contains("nomem") {
         return ("Not enough free memory on the host to start it.".into(), detail);
+    }
+    // InsufficientResources covers more than memory — the backend uses it
+    // for unresolvable disks too. Claiming "not enough memory" for a disk
+    // that doesn't exist sent the operator chasing the wrong resource on
+    // metal boot #6. Don't guess the noun; point at the sentence below.
+    if lower.contains("insufficient") {
+        return (
+            "The host is missing something this guest needs — the detail \
+             below names it."
+                .into(),
+            detail,
+        );
     }
     if lower.contains("permission") || lower.contains("denied") {
         return ("Permission denied — dom0 couldn't reach a device it needs.".into(), detail);

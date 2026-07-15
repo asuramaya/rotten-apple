@@ -551,12 +551,30 @@ impl ThinDom0Plan {
             let n = authorized_ssh_keys.lines().filter(|l| !l.trim().is_empty()).count();
             eprintln!("    [ssh] {n} authorized key(s) baked → dom0 reachable as `ssh root@<dom0-ip>` from guest");
         }
+        // WiFi: dom0 owns the radio, guests reach it only via NAT (operator
+        // ruling). Harvested from the host's NetworkManager keyfiles at lift
+        // time — never print SSIDs-with-PSKs, count + driver name only.
+        let wifi_networks = collect_wifi_networks();
+        let wifi_driver = host_wireless_driver();
+        if wifi_networks.is_empty() {
+            eprintln!("    [wifi] no known networks harvested from NetworkManager — \
+                      \n           dom0 uplink falls back to the first wired interface");
+        } else {
+            eprintln!("    [wifi] {} known network(s) harvested from NetworkManager \
+                      → baked into wpa_supplicant.conf", wifi_networks.len());
+        }
+        match &wifi_driver {
+            Some(d) => eprintln!("    [wifi] wireless driver: {d}"),
+            None    => eprintln!("    [wifi] no wireless NIC detected — wired/NAT uplink only"),
+        }
         let spec = RootfsSpec {
             rotten_apple_binary: cli_binary,
             user_desktop_manifest: user_desktop_manifest.clone(),
             user_desktop_visible_manifest,
             framebuffer_gpu_driver: framebuffer_gpu_driver(),
             authorized_ssh_keys,
+            wifi_networks,
+            wifi_driver,
             output_cpio: self.initrd_path.clone(),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: host_ubuntu_codename().unwrap_or_else(|| "noble".to_string()),
@@ -830,6 +848,151 @@ fn framebuffer_gpu_driver() -> Option<String> {
     enumerate_gpus().into_iter()
         .find(|g| matches!(g.role, GpuRole::Framebuffer))
         .and_then(|g| g.current_driver)
+}
+
+/// One WiFi network harvested from the host's NetworkManager connection
+/// profiles, to be baked into the dom0 rootfs's wpa_supplicant.conf (dom0
+/// owns the radio now; guests reach it only via NAT — operator ruling).
+/// Carries a live credential — deliberately NOT `#[derive(Debug)]`; an
+/// auto-derived Debug would print the PSK into any `{:?}` logging call.
+/// The manual impl below redacts it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub psk: String,
+}
+
+impl std::fmt::Debug for WifiNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WifiNetwork")
+            .field("ssid", &self.ssid)
+            .field("psk", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Harvest known WiFi networks from `<sysroot>/etc/NetworkManager/
+/// system-connections/` so dom0 can associate on its own at boot without
+/// the user re-entering every PSK. NM keyfiles are INI-style, one file per
+/// connection; we only keep `[connection] type=wifi` entries that carry
+/// BOTH an ssid and a psk (802.1x / open networks have no psk — nothing to
+/// bake, so they're skipped). WPA3-personal (`key-mgmt=sae`) is skipped
+/// for v1 too: wpa_supplicant can consume it under `key-mgmt=SAE`, but
+/// that's follow-up work, not this ruling — simplest correct thing for
+/// now. Non-UTF8 SSIDs (NM's `;`-separated decimal-byte-list keyfile form)
+/// are skipped gracefully rather than baking in a mis-encoded SSID.
+/// Sorted by SSID for a deterministic render. Missing directory (no NM,
+/// or nothing saved yet) yields an empty Vec, not an error.
+pub fn wifi_networks_from_networkmanager(sysroot: &Path) -> Vec<WifiNetwork> {
+    let dir = sysroot.join("etc/NetworkManager/system-connections");
+    let mut out: Vec<WifiNetwork> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd.flatten()
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|content| parse_nm_keyfile(&content))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    out.sort_by(|a, b| a.ssid.cmp(&b.ssid));
+    out
+}
+
+/// Pure INI-keyfile parser for one NM connection file's content. Returns
+/// `None` for anything that isn't a usable wpa-psk WiFi network (wrong
+/// type, no ssid/psk, sae, or a non-UTF8 byte-list ssid).
+fn parse_nm_keyfile(content: &str) -> Option<WifiNetwork> {
+    let mut section = String::new();
+    let mut conn_type: Option<String> = None;
+    let mut ssid: Option<String> = None;
+    let mut key_mgmt: Option<String> = None;
+    let mut psk: Option<String> = None;
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        match (section.as_str(), key.trim()) {
+            ("connection", "type")       => conn_type = Some(value.trim().to_string()),
+            ("wifi", "ssid")             => ssid      = Some(value.trim().to_string()),
+            ("wifi-security", "key-mgmt") => key_mgmt  = Some(value.trim().to_string()),
+            ("wifi-security", "psk")     => psk       = Some(value.trim().to_string()),
+            _ => {}
+        }
+    }
+
+    if conn_type.as_deref() != Some("wifi") {
+        return None;
+    }
+    let ssid = ssid?;
+    let psk = psk?;
+    if is_nm_byte_list_ssid(&ssid) {
+        return None; // non-UTF8 NM keyfile form — skip gracefully
+    }
+    match key_mgmt.as_deref() {
+        Some("wpa-psk") => Some(WifiNetwork { ssid, psk }),
+        // WPA3-personal wants `key-mgmt=SAE` on the wpa_supplicant side —
+        // not emitted for v1 (see doc comment above).
+        _ => None,
+    }
+}
+
+/// NM's keyfile form for a non-UTF8 SSID is a `;`-separated list of
+/// decimal byte values (e.g. "72;101;108;108;111"), not the literal
+/// string. Detect it so we skip rather than bake in a mis-encoded SSID.
+fn is_nm_byte_list_ssid(ssid: &str) -> bool {
+    let trimmed = ssid.trim_end_matches(';');
+    !trimmed.is_empty()
+        && trimmed.split(';').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The kernel driver bound to the host's wireless NIC (e.g. "iwlwifi"),
+/// walking `<sysroot>/sys/class/net/*` for the first interface that
+/// carries a `wireless` subdirectory or a `phy80211` entry — both mark a
+/// netdev as WiFi in sysfs, same doctrine as `enumerate_gpus_under`'s PCI
+/// class check. Deterministic (sorted) so a host with more than one
+/// wireless NIC always picks the same one. None when no wireless netdev
+/// is found, or its driver symlink can't be resolved (not yet bound).
+pub fn wireless_driver_from_sysfs(sysroot: &Path) -> Option<String> {
+    let net_root = sysroot.join("sys/class/net");
+    let mut ifaces: Vec<PathBuf> = std::fs::read_dir(&net_root).ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    ifaces.sort();
+    for iface in ifaces {
+        let is_wireless = iface.join("wireless").is_dir() || iface.join("phy80211").exists();
+        if !is_wireless {
+            continue;
+        }
+        if let Some(driver) = read_driver_symlink(&iface.join("device/driver")) {
+            return Some(driver);
+        }
+    }
+    None
+}
+
+fn read_driver_symlink(path: &Path) -> Option<String> {
+    let target = std::fs::read_link(path).ok()?;
+    target.file_name()?.to_str().map(str::to_string)
+}
+
+/// WiFi networks harvested from THIS host's NetworkManager keyfiles, at
+/// lift time. Thin wrapper over `wifi_networks_from_networkmanager` with
+/// the real filesystem root — see that function for the parsing contract.
+fn collect_wifi_networks() -> Vec<WifiNetwork> {
+    wifi_networks_from_networkmanager(Path::new("/"))
+}
+
+/// Kernel driver bound to THIS host's wireless NIC, at lift time. Thin
+/// wrapper over `wireless_driver_from_sysfs` with the real filesystem root.
+fn host_wireless_driver() -> Option<String> {
+    wireless_driver_from_sysfs(Path::new("/"))
 }
 
 /// `apt-get install -y mmdebstrap cpio`. The rootfs builder needs both;
@@ -1668,6 +1831,147 @@ mod tests {
         assert_eq!(g.dom0_initrd, PathBuf::from("rotten-apple/thin-dom0.cpio.gz"));
         assert_eq!(g.xen_image,   PathBuf::from("xen-4.20-amd64.gz"));
         assert_eq!(g.boot_fs_uuid, "boot-uuid-1111");
+    }
+
+    #[test]
+    fn wifi_networks_parse_nm_keyfiles() {
+        // Real NM keyfile shapes: a valid wpa-psk network, an 802.1x
+        // network with no psk, a WPA3/sae network (skipped for v1), a
+        // non-wifi connection, and a non-UTF8 (`;`-separated byte-list)
+        // ssid. Only the two valid wpa-psk networks should survive, sorted
+        // by ssid.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("etc/NetworkManager/system-connections");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("Home.nmconnection"), "\
+[connection]
+id=Home
+type=wifi
+
+[wifi]
+mode=infrastructure
+ssid=HomeWifi
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=fixture-not-a-secret
+").unwrap();
+
+        std::fs::write(dir.join("Work.nmconnection"), "\
+[connection]
+id=Work
+type=wifi
+
+[wifi]
+ssid=WorkWifi
+
+[wifi-security]
+key-mgmt=wpa-eap
+").unwrap();
+
+        std::fs::write(dir.join("Wpa3.nmconnection"), "\
+[connection]
+id=Wpa3
+type=wifi
+
+[wifi]
+ssid=Wpa3Net
+
+[wifi-security]
+key-mgmt=sae
+psk=fixture-not-a-secret
+").unwrap();
+
+        std::fs::write(dir.join("Wired.nmconnection"), "\
+[connection]
+id=Wired
+type=ethernet
+").unwrap();
+
+        std::fs::write(dir.join("Exotic.nmconnection"), "\
+[connection]
+id=Exotic
+type=wifi
+
+[wifi]
+ssid=72;101;108;108;111
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=fixture-not-a-secret
+").unwrap();
+
+        std::fs::write(dir.join("Abc.nmconnection"), "\
+[connection]
+id=Abc
+type=wifi
+
+[wifi]
+ssid=AbcNet
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=fixture-not-a-secret
+").unwrap();
+
+        let nets = wifi_networks_from_networkmanager(tmp.path());
+        assert_eq!(nets.len(), 2,
+                   "only the two valid wpa-psk networks should survive: {nets:?}");
+        assert_eq!(nets[0].ssid, "AbcNet", "sorted by ssid: {nets:?}");
+        assert_eq!(nets[1].ssid, "HomeWifi");
+        assert_eq!(nets[1].psk, "fixture-not-a-secret");
+    }
+
+    #[test]
+    fn wifi_networks_missing_dir_is_empty_not_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(wifi_networks_from_networkmanager(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn wireless_driver_found_via_sysfs_wireless_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = tmp.path().join("sys/class/net");
+        std::fs::create_dir_all(&net).unwrap();
+
+        // A wired NIC — no `wireless` marker, must be skipped.
+        let eth0 = net.join("eth0");
+        std::fs::create_dir_all(eth0.join("device")).unwrap();
+        std::os::unix::fs::symlink("../../../bus/pci/drivers/e1000e",
+                                    eth0.join("device/driver")).unwrap();
+
+        // The wireless NIC — marked by a `wireless` subdirectory.
+        let wlan0 = net.join("wlan0");
+        std::fs::create_dir_all(wlan0.join("wireless")).unwrap();
+        std::fs::create_dir_all(wlan0.join("device")).unwrap();
+        std::os::unix::fs::symlink("../../../bus/pci/drivers/iwlwifi",
+                                    wlan0.join("device/driver")).unwrap();
+
+        let driver = wireless_driver_from_sysfs(tmp.path());
+        assert_eq!(driver.as_deref(), Some("iwlwifi"));
+    }
+
+    #[test]
+    fn wireless_driver_none_when_no_wireless_netdev() {
+        let tmp = tempfile::tempdir().unwrap();
+        let net = tmp.path().join("sys/class/net");
+        let eth0 = net.join("eth0");
+        std::fs::create_dir_all(eth0.join("device")).unwrap();
+        std::os::unix::fs::symlink("../../../bus/pci/drivers/e1000e",
+                                    eth0.join("device/driver")).unwrap();
+        assert_eq!(wireless_driver_from_sysfs(tmp.path()), None);
+    }
+
+    #[test]
+    fn wifi_network_debug_redacts_psk() {
+        // The whole point of the manual Debug impl: a stray {:?} must
+        // never leak the PSK.
+        let net = WifiNetwork { ssid: "HomeWifi".to_string(), psk: "super-secret-passphrase".to_string() };
+        let dbg = format!("{net:?}");
+        assert!(!dbg.contains("super-secret-passphrase"),
+                "Debug must redact the psk: {dbg}");
+        assert!(dbg.contains("HomeWifi"), "Debug should still show the ssid: {dbg}");
     }
 
     #[test]

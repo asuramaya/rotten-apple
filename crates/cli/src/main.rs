@@ -80,6 +80,12 @@ enum Commands {
         /// step bombed (e.g. a renderer bug). Implies `--execute`.
         #[arg(long)]
         grub_only: bool,
+        /// Write the /init script (render_init_script()) to PATH and exit
+        /// immediately — no root, no mmdebstrap, no filesystem writes.
+        /// Lets scripts/simulate_thindom0_qemu.sh's --init-overlay swap a
+        /// fixed /init into a previously-staged cpio without a rebuild.
+        #[arg(long, value_name = "PATH")]
+        emit_init: Option<PathBuf>,
     },
 
     /// Operate on profile manifests.
@@ -366,8 +372,10 @@ fn main() -> ExitCode {
             cmd_node_info(key_path, node_id_path, full_pubkey),
         Commands::LiftReadiness => cmd_lift_readiness(),
         Commands::PlanLift => cmd_plan_lift(),
-        Commands::Lift { execute, grub_only } =>
-            cmd_lift(!execute && !grub_only, grub_only),
+        Commands::Lift { execute, grub_only, emit_init } => match emit_init {
+            Some(path) => cmd_emit_init(&path),
+            None => cmd_lift(!execute && !grub_only, grub_only),
+        },
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },
@@ -917,6 +925,25 @@ fn cmd_lift(dry_run: bool, grub_only: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// `lift --emit-init PATH`: write the rendered /init script to PATH and
+/// exit — no root, no mmdebstrap, no filesystem writes anywhere else.
+/// Lets the QEMU sim's `--init-overlay` swap a fixed /init into a
+/// previously-staged cpio.gz without a full rebuild.
+fn cmd_emit_init(path: &Path) -> ExitCode {
+    use rotten_apple_bootstrapper::thin_dom0_rootfs::render_init_script;
+    let script = render_init_script();
+    match std::fs::write(path, &script) {
+        Ok(()) => {
+            eprintln!("wrote /init ({} bytes) -> {}", script.len(), path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("emit-init: write {}: {e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_manifest_validate(path: &PathBuf) -> ExitCode {

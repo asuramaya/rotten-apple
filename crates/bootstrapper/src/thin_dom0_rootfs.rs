@@ -32,6 +32,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::thin_dom0::WifiNetwork;
 use crate::thin_dom0_manifest::{
     USER_DESKTOP_MANIFEST_FILENAME,
     USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
@@ -66,6 +67,19 @@ pub struct RootfsSpec {
     /// reachable from cockpit on tty1 before/after the guest runs,
     /// just not while it's running with iGPU).
     pub authorized_ssh_keys: String,
+    /// WiFi networks harvested from the host's NetworkManager connection
+    /// profiles at lift time (see `thin_dom0::wifi_networks_from_networkmanager`).
+    /// Non-empty → baked into /etc/wpa_supplicant/wpa_supplicant.conf so
+    /// dom0 (which now owns the radio; guests reach it only via NAT —
+    /// operator ruling) can associate at boot without a re-entered PSK.
+    pub wifi_networks: Vec<WifiNetwork>,
+    /// Kernel driver bound to the host's wireless NIC (e.g. "iwlwifi"), as
+    /// detected at install time via `thin_dom0::wireless_driver_from_sysfs`.
+    /// Drives both the module closure (`bundle_kernel_modules`) and the
+    /// firmware bundle (`bundle_wifi_firmware`). None on a wired-only or
+    /// headless-radio host — /init then falls back to the first wired
+    /// interface with no WiFi bring-up attempted.
+    pub wifi_driver: Option<String>,
     /// Path on the HOST where the cpio.gz is written. Typically
     /// /boot/rotten-apple/thin-dom0.cpio.gz.
     pub output_cpio: PathBuf,
@@ -108,7 +122,9 @@ impl RootfsSpec {
             "kbd",                   // setfont (cockpit needs it on tty1)
             "ca-certificates",       // ssl trust (image pulls etc.)
             "dropbear-bin",          // tiny ssh server — dom0 reachability after iGPU passthrough
-            "isc-dhcp-client",       // dhclient on xenbr0 so dom0 has an IP guests can reach
+            "isc-dhcp-client",       // dhclient on the uplink so dom0 (and its NAT) get a lease
+            "wpasupplicant",         // associates the harvested WiFi networks at boot
+            "iptables",              // ships iptables-legacy — NAT actuator for guest egress
             // udev intentionally NOT included: pulls systemd transitively
             // and ThinDom0 doesn't need it. cockpit reads /sys directly
             // for GPU + IOMMU enumeration; libxl uses xenstored, not udev.
@@ -125,6 +141,66 @@ impl RootfsSpec {
         pkgs.push(format!("libxenmisc{}", self.xen_version));
         pkgs
     }
+}
+
+/// Render `/etc/wpa_supplicant/wpa_supplicant.conf` from the harvested
+/// networks. Pure — no I/O.
+///
+/// SSID is HEX-encoded (unquoted `ssid=<hex>` form) — this sidesteps every
+/// escaping/injection hazard a hostile or exotic SSID could carry, since a
+/// hex string can never contain a `"`, newline, or brace.
+///
+/// PSK: a 64-hex-char value is wpa_supplicant's PRE-HASHED PSK form and is
+/// emitted unquoted; anything else is the passphrase form and is quoted.
+/// A psk containing `"`, a newline, or a non-printable byte cannot be
+/// safely quoted — that network is SKIPPED (with a rendered comment)
+/// rather than risking a config-syntax breakout from a hostile value.
+///
+/// PSK EXPOSURE: this file lands in the cleartext cpio.gz — an ACCEPTED
+/// interim exposure (operator ruling); the state-volume LUKS container is
+/// the eventual closer. See the mode-0600 write site in `build_rootfs`.
+pub fn render_wpa_supplicant_conf(networks: &[WifiNetwork]) -> String {
+    let mut out = String::from("ctrl_interface=/var/run/wpa_supplicant\n");
+    for net in networks {
+        if !psk_is_representable(&net.psk) {
+            out.push_str("# skipped unrepresentable network\n");
+            continue;
+        }
+        out.push_str("network={\n");
+        out.push_str(&format!("    ssid={}\n", hex_encode_ssid(&net.ssid)));
+        if is_pre_hashed_psk(&net.psk) {
+            out.push_str(&format!("    psk={}\n", net.psk));
+        } else {
+            out.push_str(&format!("    psk=\"{}\"\n", net.psk));
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
+fn hex_encode_ssid(ssid: &str) -> String {
+    ssid.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_pre_hashed_psk(psk: &str) -> bool {
+    psk.len() == 64 && psk.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A psk is only safe to quote (or emit pre-hashed) if it can't break out
+/// of the conf's own syntax: no `"`, no line breaks, and printable ASCII
+/// only (wpa_supplicant passphrases are printable ASCII 8-63 chars anyway;
+/// rejecting anything wider is simplest-correct, not a real-world loss).
+///
+/// The 8..=63 length rule is not cosmetic: wpa_supplicant validates
+/// passphrase length AT CONFIG PARSE TIME and rejects the ENTIRE file on
+/// one bad entry — a single out-of-range harvested psk would kill WiFi
+/// for every other network. Skip it here instead.
+fn psk_is_representable(psk: &str) -> bool {
+    let safe = !psk.contains('"')
+        && !psk.contains('\n')
+        && !psk.contains('\r')
+        && psk.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    safe && (is_pre_hashed_psk(psk) || (8..=63).contains(&psk.len()))
 }
 
 /// The /init script the kernel runs as PID 1 after extracting the
@@ -223,7 +299,7 @@ dump_xen_logs() {
         xl dmesg 2>/dev/null | tail -200
         echo "=== xen control-plane logs ==="
         for f in /var/log/xen/xenstored.log /var/log/xen/xenconsoled.log \
-                 /var/log/dhclient.log /var/log/dropbear.log; do
+                 /var/log/wpa.log /var/log/dhclient-uplink.log /var/log/dropbear.log; do
             echo "--- $f ---"
             cat "$f" 2>/dev/null
         done
@@ -759,11 +835,106 @@ if [ -n "$DOM0_PINNED_CPU" ]; then
     try "pin dom0 vcpu" timeout 10 xl vcpu-pin Domain-0 0 "$DOM0_PINNED_CPU"
 fi
 
-# Network bridge for guests + DHCP for dom0 (so guest can SSH in).
-try "create xenbr0"   ip link add name xenbr0 type bridge
-try "xenbr0 up"       ip link set xenbr0 up
-stage "dhclient xenbr0 (background)"
-(dhclient xenbr0 -nw </dev/null >/var/log/dhclient.log 2>&1) &
+# Networking: dom0 owns the radio, guests reach it only via NAT (operator
+# ruling) through a static bridge dom0 serves DHCP on itself.
+#
+# Uplink pick: prefer wlan0 when both the interface AND a baked
+# wpa_supplicant.conf exist; otherwise fall back to the first wired
+# interface. One code path serves metal WiFi, a USB-ethernet dock, and the
+# QEMU sim's virtio-net (which this udev-less dom0 sees named eth0 — no
+# udev here to rename anything). UPLINK may end up empty (no radio, no
+# baked config, no wire) — every later uplink-dependent line guards on it,
+# because a dead/absent radio must never stall the cockpit handoff.
+# iwlwifi registers wlan0 ASYNCHRONOUSLY after modprobe (ucode load takes
+# time after the PCI coldplug earlier in this script) — when credentials
+# are baked, give the netdev a bounded window to appear before falling
+# back to wired; a genuinely absent radio costs at most 5s, once.
+if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+    _wlan_wait=0
+    while [ "$_wlan_wait" -lt 5 ] && [ ! -e /sys/class/net/wlan0 ]; do
+        sleep 1
+        _wlan_wait=$((_wlan_wait+1))
+    done
+fi
+UPLINK=""
+if [ -e /sys/class/net/wlan0 ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+    UPLINK=wlan0
+    _wpa_log=/var/log/wpa.log
+    [ -d /var/lib/rotten-apple/log ] && _wpa_log=/var/lib/rotten-apple/log/wpa.log
+    stage "uplink: wlan0 (starting wpa_supplicant, background)"
+    (wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf \
+        </dev/null >"$_wpa_log" 2>&1) &
+else
+    for _eth in /sys/class/net/eth*; do
+        [ -e "$_eth" ] || continue
+        UPLINK=${_eth##*/}
+        break
+    done
+    if [ -n "$UPLINK" ]; then
+        stage "uplink: $UPLINK (wired)"
+    else
+        stage "uplink: none found (no wlan0+config, no eth*) — guests NAT nowhere yet"
+    fi
+fi
+
+if [ -n "$UPLINK" ]; then
+    try "uplink up ($UPLINK)" ip link set "$UPLINK" up
+    _dhclient_log=/var/log/dhclient-uplink.log
+    [ -d /var/lib/rotten-apple/log ] && _dhclient_log=/var/lib/rotten-apple/log/dhclient-uplink.log
+    stage "dhclient $UPLINK (background)"
+    (dhclient "$UPLINK" -nw </dev/null >"$_dhclient_log" 2>&1) &
+fi
+
+# xenbr0: STATIC address, never dhclient — guest DHCP (udhcpd, below) must
+# start immediately and never wait on an uplink that may never associate.
+try "create xenbr0" ip link add name xenbr0 type bridge
+try "xenbr0 addr"   ip addr add 10.42.0.1/24 dev xenbr0
+try "xenbr0 up"     ip link set xenbr0 up
+
+# Guest DHCP: busybox udhcpd (applet confirmed present in busybox-static),
+# static public DNS so guests never depend on the uplink's own resolv.conf
+# landing in time.
+mkdir -p /var/lib/misc
+{
+    echo "interface xenbr0"
+    echo "start 10.42.0.100"
+    echo "end 10.42.0.200"
+    echo "opt router 10.42.0.1"
+    echo "opt dns 1.1.1.1 9.9.9.9"
+    echo "opt subnet 255.255.255.0"
+    echo "lease_file /var/lib/misc/udhcpd.leases"
+} > /etc/udhcpd.conf
+try "start udhcpd" udhcpd /etc/udhcpd.conf
+
+# NAT: guests reach the uplink through dom0. iptables-legacy is explicit —
+# NOT nft (brace/semicolon shell-metachar hazard class in this repo) and
+# NOT the plain `iptables` alternatives-wrapper (nondeterministic backend
+# in a chroot). Kernel default FORWARD policy is ACCEPT — no other rule
+# needed for guests to reach the uplink.
+echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+if [ -n "$UPLINK" ]; then
+    try "NAT masquerade via $UPLINK" \
+        iptables-legacy -t nat -A POSTROUTING -o "$UPLINK" -j MASQUERADE
+fi
+
+# network_snapshot: forensic witness for the sim (and any black-metal
+# boot) — the uplink's DHCP lease lands late, so we snapshot once now and
+# once more ~15s later, backgrounded so a slow lease can't stall handoff.
+network_snapshot() {
+    _net_log=/var/log/network.log
+    [ -d /var/lib/rotten-apple/log ] && _net_log=/var/lib/rotten-apple/log/network.log
+    {
+        echo "=== network snapshot t=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) ==="
+        echo "--- ip addr ---";                     ip addr 2>&1
+        echo "--- ip route ---";                    ip route 2>&1
+        echo "--- iptables-legacy -t nat -S ---";    iptables-legacy -t nat -S 2>&1
+        echo "--- ip_forward ---";                   cat /proc/sys/net/ipv4/ip_forward 2>&1
+        echo "--- resolv.conf ---";                  cat /etc/resolv.conf 2>&1
+        echo "--- udhcpd.conf ---";                  cat /etc/udhcpd.conf 2>&1
+    } >> "$_net_log" 2>&1
+}
+network_snapshot
+(sleep 15; network_snapshot) &
 
 # Dropbear host keys + daemon for SSH-from-guest after iGPU passthrough.
 mkdir -p /etc/dropbear /root/.ssh
@@ -1067,8 +1238,33 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
     // modinfo what it references and copy those files (with their compressed
     // variants), scoped to the kernel whose modules we bundled. Builtin /
     // firmware-less drivers yield an empty list = nothing to bundle.
+    let (referenced_n, copied) =
+        copy_referenced_firmware(driver, &spec.kernel_release, &dst_root)?;
+    if referenced_n == 0 {
+        log(format!("{driver}: no /lib/firmware/{driver} dir and modinfo lists \
+                     no firmware — nothing to bundle"));
+        return Ok(());
+    }
+    log(format!("→ /lib/firmware for {driver}: {copied}/{referenced_n} referenced blobs (fallback)"));
+    Ok(())
+}
+
+/// Copy exactly the firmware blobs `driver` references (per `modinfo -F
+/// firmware`, scoped to `kernel_release`) from the host's /lib/firmware
+/// into `dst_root`, in whatever compressed form the host ships. Missing
+/// blobs are skipped silently — an accurate enumerator like iwlwifi lists
+/// many ucode generations, most of which a given host won't have
+/// installed. Returns (referenced count, copied count) for the caller's
+/// logging. Shared by `bundle_gpu_firmware`'s fallback path (i915's
+/// under-reporting means it prefers the whole-directory copy instead —
+/// see that function) and `bundle_wifi_firmware`, for which this IS the
+/// primary path (modinfo enumerates WiFi drivers like iwlwifi accurately).
+fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
+    -> Result<(usize, usize), RootfsError>
+{
+    use std::process::Command;
     let referenced: Vec<String> = match Command::new("modinfo")
-        .arg("-k").arg(&spec.kernel_release)
+        .arg("-k").arg(kernel_release)
         .arg("-F").arg("firmware").arg(driver).output()
     {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
@@ -1076,9 +1272,7 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
         _ => Vec::new(),
     };
     if referenced.is_empty() {
-        log(format!("{driver}: no /lib/firmware/{driver} dir and modinfo lists \
-                     no firmware — nothing to bundle"));
-        return Ok(());
+        return Ok((0, 0));
     }
     let fw_root = Path::new("/lib/firmware");
     let mut copied = 0usize;
@@ -1101,8 +1295,37 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
         if Command::new("cp").arg("-a").arg(&src).arg(&dst).output()
             .map(|o| o.status.success()).unwrap_or(false) { copied += 1; }
     }
-    log(format!("→ /lib/firmware for {driver}: {copied}/{} referenced blobs (fallback)",
-                referenced.len()));
+    Ok((referenced.len(), copied))
+}
+
+/// Bundle firmware for the WiFi uplink driver (harvested at plan time from
+/// sysfs). Unlike `bundle_gpu_firmware`, this has no whole-directory
+/// primary path: modinfo enumerates WiFi drivers like iwlwifi accurately
+/// (the under-reporting problem that forces i915 onto the whole-directory
+/// copy doesn't apply here), so the referenced-blob copy is the right —
+/// and only — path. Missing blobs (iwlwifi lists many ucode generations
+/// most hosts don't have installed) are skipped silently; dom0 still
+/// boots, association just tries whatever ucode IS on disk.
+fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
+    let log = |msg: String| eprintln!("    [rootfs/firmware] {msg}");
+    let driver = match spec.wifi_driver.as_deref() {
+        Some(d) if !d.is_empty() => d,
+        _ => {
+            log("no wireless driver detected — skipping WiFi firmware".to_string());
+            return Ok(());
+        }
+    };
+    let dst_root = spec.workdir.join("lib/firmware");
+    std::fs::create_dir_all(&dst_root).map_err(|e| RootfsError::Step {
+        step: "mkdir /lib/firmware", detail: e.to_string(),
+    })?;
+    let (referenced_n, copied) =
+        copy_referenced_firmware(driver, &spec.kernel_release, &dst_root)?;
+    if referenced_n == 0 {
+        log(format!("{driver}: modinfo lists no firmware — nothing to bundle"));
+        return Ok(());
+    }
+    log(format!("→ /lib/firmware for {driver}: {copied}/{referenced_n} referenced blobs"));
     Ok(())
 }
 
@@ -1190,6 +1413,11 @@ const DOM0_SEED_MODULES: &[&str] = &[
     "xen_gntdev", "xen_gntalloc", "xen_evtchn", "xen_pciback",
     // networking: bridge for xenbr0, AF_PACKET for dhclient
     "bridge", "af_packet",
+    // NAT for the guest uplink (must match /init's iptables-legacy rule).
+    // xt_MASQUERADE is the modern name (kernels merged ipt_MASQUERADE into
+    // it); iptable_nat's own dependency closure (nf_nat, nf_conntrack,
+    // x_tables, ip_tables) rides along automatically via module_dep_files.
+    "iptable_nat", "xt_MASQUERADE",
     // USB host controllers (dock / USB-NIC enumeration)
     "xhci_pci", "xhci_hcd",
     // Removable DEBUG media only — never load-bearing (operator's ruling,
@@ -1264,6 +1492,9 @@ fn bundle_kernel_modules(spec: &RootfsSpec) -> Result<(), RootfsError> {
 
     let mut seeds: Vec<String> = DOM0_SEED_MODULES.iter().map(|s| s.to_string()).collect();
     if let Some(drv) = &spec.framebuffer_gpu_driver {
+        seeds.push(drv.clone());
+    }
+    if let Some(drv) = &spec.wifi_driver {
         seeds.push(drv.clone());
     }
 
@@ -1423,6 +1654,11 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // (the /init `modprobe <driver>` is the first half).
     bundle_gpu_firmware(spec)?;
 
+    // 2.7. Bundle the firmware the WiFi uplink driver needs (e.g. iwlwifi
+    // ucode), same doctrine as 2.6 but derived from the wireless NIC
+    // instead of the framebuffer GPU. A no-op on a wired-only host.
+    bundle_wifi_firmware(spec)?;
+
     // 3. Bake in rotten-apple binary at /usr/local/bin/rotten-apple.
     let dst_bin = spec.workdir.join("usr/local/bin/rotten-apple");
     if let Some(parent) = dst_bin.parent() {
@@ -1474,6 +1710,34 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         USER_DESKTOP_MANIFEST_FILENAME,
         USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
     ));
+
+    // 5d. wpa_supplicant.conf — only when the host harvested at least one
+    // known WiFi network at plan time. Absent file = /init's uplink picker
+    // falls through to the first wired interface (see render_init_script).
+    // PSK EXPOSURE: this file lands in the cleartext cpio — an ACCEPTED
+    // interim exposure (operator ruling); state-volume LUKS is the closer.
+    if !spec.wifi_networks.is_empty() {
+        let wpa_dir = spec.workdir.join("etc/wpa_supplicant");
+        std::fs::create_dir_all(&wpa_dir).map_err(|e| RootfsError::Step {
+            step: "mkdir /etc/wpa_supplicant", detail: e.to_string(),
+        })?;
+        let wpa_conf = wpa_dir.join("wpa_supplicant.conf");
+        std::fs::write(&wpa_conf, render_wpa_supplicant_conf(&spec.wifi_networks))
+            .map_err(|e| RootfsError::Step {
+                step: "write wpa_supplicant.conf", detail: e.to_string(),
+            })?;
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&wpa_conf).map_err(|e| RootfsError::Step {
+            step: "stat wpa_supplicant.conf", detail: e.to_string(),
+        })?.permissions();
+        perm.set_mode(0o600);
+        std::fs::set_permissions(&wpa_conf, perm).map_err(|e| RootfsError::Step {
+            step: "chmod wpa_supplicant.conf", detail: e.to_string(),
+        })?;
+        log("bake", format!("→ {} ({} network(s))", wpa_conf.display(), spec.wifi_networks.len()));
+    } else {
+        log("bake", "no known WiFi networks harvested — wpa_supplicant.conf not written".to_string());
+    }
 
     // 5c. Xen hotplug scripts — REPLACE the distro's. The stock
     // /etc/xen/scripts/block and vif-bridge are #!/bin/bash scripts built
@@ -1584,6 +1848,8 @@ mod tests {
             user_desktop_visible_manifest: String::from("# stub visible-debug manifest"),
             framebuffer_gpu_driver: None,
             authorized_ssh_keys: String::from("ssh-ed25519 AAAA...stub user@example\n"),
+            wifi_networks: Vec::new(),
+            wifi_driver: None,
             output_cpio: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: "noble".to_string(),
@@ -1609,6 +1875,8 @@ mod tests {
                 "versioned xen-utils derived from host (sample = 4.20)");
         assert!(has("dropbear-bin"),
                 "dropbear required for dom0 ssh access after iGPU passthrough");
+        assert!(has("wpasupplicant"), "wpasupplicant required to associate harvested WiFi networks");
+        assert!(has("iptables"), "iptables required — ships iptables-legacy, the NAT actuator");
         assert!(!has("systemd"), "systemd is forbidden in ThinDom0 — use busybox-init");
         assert!(!has("udev"), "udev pulls systemd; ThinDom0 reads /sys directly via cockpit");
         assert!(!has("openssh-server"),
@@ -1725,6 +1993,18 @@ mod tests {
         for m in ["usb_storage", "uas", "rtsx_pci", "rtsx_pci_sdmmc", "mmc_block"] {
             assert!(DOM0_SEED_MODULES.contains(&m),
                     "state volume driver {m} missing from DOM0_SEED_MODULES");
+        }
+    }
+
+    #[test]
+    fn seed_modules_cover_nat_and_virtio_net() {
+        // iptable_nat + xt_MASQUERADE must stay seeded or /init's
+        // `iptables-legacy -t nat -A POSTROUTING ... -j MASQUERADE` rule
+        // loads no module and silently does nothing. virtio_net must stay
+        // seeded too — the QEMU sim's uplink NIC is virtio-net.
+        for m in ["iptable_nat", "xt_MASQUERADE", "virtio_net"] {
+            assert!(DOM0_SEED_MODULES.contains(&m),
+                    "{m} missing from DOM0_SEED_MODULES");
         }
     }
 
@@ -1897,18 +2177,129 @@ mod tests {
 
     #[test]
     fn init_script_starts_dropbear_and_dhcp() {
-        // Caveat: once iGPU passes through to the user-desktop guest,
-        // dom0 has no display. The escape hatch is SSH from inside
-        // the guest. /init must bring up dom0's IP on xenbr0 (so the
-        // guest can reach it) AND start the SSH server with
-        // password auth disabled (key-only).
+        // Caveat: once iGPU passes through to the user-desktop guest, dom0
+        // has no display. The escape hatch is SSH from inside the guest.
+        // /init must bring up dom0's IP via dhclient on the UPLINK
+        // (wlan0/wired) — NOT on xenbr0, which is now a static-address
+        // bridge (10.42.0.1/24) serving guest DHCP and never a DHCP client
+        // itself — AND start the SSH server with password auth disabled
+        // (key-only).
         let s = render_init_script();
-        assert!(s.contains("dhclient xenbr0"),
-                "/init must bring up dom0's IP on xenbr0: {s}");
+        assert!(s.contains("dhclient \"$UPLINK\""),
+                "/init must bring up dom0's IP via dhclient on the uplink: {s}");
+        assert!(!s.contains("dhclient xenbr0"),
+                "xenbr0 is now a static bridge — dhclient must never run on it: {s}");
         assert!(s.contains("dropbear "),
                 "/init must start dropbear: {s}");
         assert!(s.contains("-s "),
                 "dropbear must run with -s (password auth disabled): {s}");
+    }
+
+    #[test]
+    fn init_script_uplink_prefers_wlan0_and_falls_back_wired() {
+        // Uplink choice is made AT BOOT by the shell (the same rendered
+        // script runs on metal WiFi, a USB-ethernet dock, and the QEMU
+        // sim's virtio-net, which surfaces as eth0 in this udev-less
+        // dom0) — pin the conditional structure, not one host's outcome.
+        let s = render_init_script();
+        assert!(s.contains("[ -e /sys/class/net/wlan0 ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]"),
+                "uplink pick must require BOTH wlan0 AND a baked wpa_supplicant.conf: {s}");
+        assert!(s.contains("UPLINK=wlan0"), "wlan0 branch must set UPLINK=wlan0: {s}");
+        assert!(s.contains("for _eth in /sys/class/net/eth*"),
+                "wired fallback must scan /sys/class/net/eth*: {s}");
+        assert!(s.contains("wpa_supplicant -B -i wlan0"),
+                "wlan0 branch must start wpa_supplicant backgrounded: {s}");
+        assert!(s.contains("_wlan_wait"),
+                "must wait a bounded window for wlan0 to register (iwlwifi \
+                 creates the netdev asynchronously) before wired fallback: {s}");
+        assert!(s.contains("if [ -n \"$UPLINK\" ]; then"),
+                "uplink-dependent steps must guard on a non-empty UPLINK: {s}");
+    }
+
+    #[test]
+    fn init_script_gives_xenbr0_static_addr_and_no_dhclient() {
+        // xenbr0 now serves guest DHCP (10.42.0.1/24, udhcpd) instead of
+        // pulling an address from an upstream DHCP server — the old model
+        // assumed dom0 sat behind someone else's DHCP server on the
+        // bridge, which is wrong now that dom0 owns the uplink NAT path.
+        let s = render_init_script();
+        assert!(s.contains("ip addr add 10.42.0.1/24 dev xenbr0"),
+                "xenbr0 must get the static gateway address: {s}");
+        assert!(!s.contains("dhclient xenbr0"),
+                "xenbr0 must never run dhclient — it's a static bridge now: {s}");
+        let addr_pos = s.find("ip addr add 10.42.0.1/24 dev xenbr0")
+            .expect("xenbr0 addr assignment");
+        let up_pos = s.find("\"xenbr0 up\"").expect("xenbr0 up stage label");
+        assert!(addr_pos < up_pos, "xenbr0 addr must be assigned before it's brought up: {s}");
+    }
+
+    #[test]
+    fn init_script_serves_guest_dhcp_and_masquerades() {
+        let s = render_init_script();
+        for frag in [
+            "interface xenbr0",
+            "start 10.42.0.100",
+            "end 10.42.0.200",
+            "opt router 10.42.0.1",
+            "opt dns 1.1.1.1 9.9.9.9",
+            "opt subnet 255.255.255.0",
+            "lease_file /var/lib/misc/udhcpd.leases",
+        ] {
+            assert!(s.contains(frag), "udhcpd.conf missing fragment {frag:?}: {s}");
+        }
+        assert!(s.contains("echo 1 > /proc/sys/net/ipv4/ip_forward"),
+                "init must enable ip_forward: {s}");
+        assert!(s.contains("iptables-legacy") && s.contains("MASQUERADE"),
+                "init must NAT guests out via iptables-legacy MASQUERADE: {s}");
+        assert!(!s.lines().any(|l| l.trim_start().starts_with("nft ")),
+                "must not use nft — brace/semicolon shell-metachar hazard class: {s}");
+
+        // Ordering: xenbr0 must be up before udhcpd starts serving it.
+        let xenbr0_up = s.find("\"xenbr0 up\"").expect("xenbr0 up stage label");
+        let udhcpd_start = s.find("start udhcpd").expect("udhcpd start");
+        assert!(xenbr0_up < udhcpd_start, "xenbr0 must be up before udhcpd starts: {s}");
+    }
+
+    #[test]
+    fn wpa_conf_hex_encodes_ssid_and_rejects_hostile_psk() {
+        let networks = vec![
+            WifiNetwork { ssid: "Home Wifi".to_string(), psk: "fixture-not-a-secret".to_string() },
+            WifiNetwork { ssid: "hostile".to_string(), psk: "abc\"; rogue_stanza".to_string() },
+            WifiNetwork { ssid: "prehashed".to_string(), psk: "a".repeat(64) },
+            WifiNetwork { ssid: "shortpsk".to_string(), psk: "abc".to_string() },
+        ];
+        let conf = render_wpa_supplicant_conf(&networks);
+
+        // SSID is hex-encoded, unquoted — sidesteps every escaping hazard.
+        let hex = "Home Wifi".bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        assert!(conf.contains(&format!("ssid={hex}")),
+                "ssid must be hex-encoded unquoted: {conf}");
+
+        // A hostile psk (embeds a `"`) must never appear verbatim — that's
+        // a config-syntax breakout risk — and the network must be skipped
+        // with a rendered comment rather than silently dropped.
+        assert!(!conf.contains("rogue_stanza"),
+                "hostile psk must never be echoed into the conf: {conf}");
+        assert!(conf.contains("# skipped unrepresentable network"),
+                "hostile network must be skipped with a rendered comment: {conf}");
+
+        // A too-short passphrase (wpa_supplicant validates 8..=63 AT CONFIG
+        // PARSE TIME and rejects the whole file) must be skipped too — one
+        // bad harvested network must not kill WiFi for all the others.
+        assert!(!conf.contains("psk=\"abc\""),
+                "out-of-range passphrase must be skipped, not emitted: {conf}");
+
+        // A 64-hex-char psk is wpa_supplicant's pre-hashed form — unquoted.
+        let prehashed = "a".repeat(64);
+        assert!(conf.contains(&format!("psk={prehashed}\n")),
+                "64-hex-char psk must be emitted unquoted (pre-hashed form): {conf}");
+
+        // An ordinary passphrase is quoted.
+        assert!(conf.contains("psk=\"fixture-not-a-secret\""),
+                "passphrase-form psk must be quoted: {conf}");
+
+        assert!(conf.starts_with("ctrl_interface=/var/run/wpa_supplicant\n"),
+                "conf must set ctrl_interface: {conf}");
     }
 
     #[test]
@@ -2212,6 +2603,8 @@ mod tests {
             .expect("must have --include arg");
         assert!(inc.contains("busybox-static"),  "include list missing busybox: {inc}");
         assert!(inc.contains("xen-utils-common"), "include list missing xen-utils: {inc}");
+        assert!(inc.contains("wpasupplicant"), "include list missing wpasupplicant: {inc}");
+        assert!(inc.contains("iptables"), "include list missing iptables: {inc}");
     }
 
     #[test]

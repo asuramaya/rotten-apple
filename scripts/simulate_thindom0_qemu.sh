@@ -64,13 +64,32 @@ Options:
       copy DIR/vmlinuz and DIR/initrd.img (symlinks followed) into the
       scratch disk root, so /init's guest-kernel staging finds a REAL
       kernel where on metal it finds the host's /boot
+  --no-uplink
+      restore the old network-isolated behavior (-nic none, no NIC device
+      at all). DEFAULT (no flag) now attaches a slirp-backed virtio-net
+      uplink so dom0's eth0 fallback (the sim's stand-in for wlan0 on
+      metal) has something to DHCP from: QEMU slirp offers the guest
+      10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3. Mutually exclusive with
+      --expect-network (no uplink means network verification can never
+      pass).
+  --expect-network
+      after the run, grep the extracted /rotten-apple/log/network.log for:
+      xenbr0 carrying 10.42.0.1, a MASQUERADE rule in the nat table,
+      a configured udhcpd.conf, ip_forward=1, and (soft — WARN, not FAIL,
+      on a miss) the slirp uplink lease 10.0.2.15. Emits one
+      "NETWORK-VERIFY: PASS|FAIL|WARN <check>" line per check plus a
+      summary line, and exits non-zero if any hard check failed. Requires
+      the uplink NIC (errors out if combined with --no-uplink). /init is
+      expected to write network.log twice, ~15s apart — keep --timeout at
+      its 180s default (or at least 60s) so the run isn't killed before
+      the second snapshot lands.
   --dom0-mem MB
       override Xen dom0_mem for the simulated entry
       default: read /etc/grub.d/41_rotten_apple_thindom0, fallback 2048
   --accel auto|kvm|tcg
       auto prefers KVM when /dev/kvm is usable, else falls back to TCG
   --timeout SEC
-      kill QEMU after SEC seconds (default: 45)
+      kill QEMU after SEC seconds (default: 180)
   --memory MB
       guest RAM in MB (default: 4096)
   --smp N
@@ -103,6 +122,9 @@ extra_disks=()
 dom0_args=()
 autostart=0
 guest_boot=""
+no_uplink=0
+expect_network=0
+network_pass=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -141,6 +163,14 @@ while [[ $# -gt 0 ]]; do
         --guest-boot)
             guest_boot="${2:?missing value for --guest-boot}"
             shift 2
+            ;;
+        --no-uplink)
+            no_uplink=1
+            shift
+            ;;
+        --expect-network)
+            expect_network=1
+            shift
             ;;
         --dom0-mem)
             dom0_mem_mb="${2:?missing value for --dom0-mem}"
@@ -198,6 +228,12 @@ case "$accel" in
         exit 2
         ;;
 esac
+
+if [[ $no_uplink -eq 1 && $expect_network -eq 1 ]]; then
+    echo "--no-uplink and --expect-network are contradictory: --no-uplink" >&2
+    echo "removes the NIC entirely, so network verification can never pass" >&2
+    exit 2
+fi
 
 require_tool() {
     local name="$1"
@@ -413,6 +449,20 @@ for d in "${extra_disks[@]:+"${extra_disks[@]}"}"; do
     extra_drive_args+=(-drive "file=$d,format=raw,if=virtio")
 done
 
+# Default: attach a slirp-backed virtio-net NIC so dom0's uplink detection
+# (wlan0 on metal, first wired eth* otherwise) has a wired eth0 to find and
+# DHCP from — QEMU slirp offers the guest 10.0.2.15/24, gw 10.0.2.2,
+# dns 10.0.2.3. --no-uplink restores the old fully-isolated -nic none.
+net_args=()
+if [[ $no_uplink -eq 1 ]]; then
+    net_args=(-nic none)
+else
+    # shellcheck disable=SC2054 # commas here are QEMU -netdev/-device value
+    # syntax (user,id=uplink / virtio-net-pci,netdev=uplink), not array
+    # element separators — each token below is still one array element.
+    net_args=(-netdev user,id=uplink -device virtio-net-pci,netdev=uplink)
+fi
+
 pick_accel() {
     if [[ "$accel" == "kvm" || "$accel" == "tcg" ]]; then
         printf '%s\n' "$accel"
@@ -449,6 +499,11 @@ echo "timeout: ${timeout_sec}s"
 echo "dom0:    ${sim_dom0_mem_mb} MB"
 echo "memory:  ${memory_mb} MB"
 echo "smp:     $smp"
+if [[ $no_uplink -eq 1 ]]; then
+    echo "network: isolated (--no-uplink, -nic none)"
+else
+    echo "network: uplink (slirp: guest 10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3)"
+fi
 echo "xen:     $xen_basename (decompressed -> $workdir/xen)"
 echo
 echo "xen cmdline:  $xen_cmdline"
@@ -467,7 +522,7 @@ timeout "${timeout_sec}s" qemu-system-x86_64 \
     -append "$xen_cmdline" \
     -drive "file=$workdir/bootlog.img,format=raw,if=virtio" \
     "${extra_drive_args[@]:+"${extra_drive_args[@]}"}" \
-    -nic none \
+    "${net_args[@]}" \
     -vga none -display none -serial stdio -monitor none -no-reboot \
     >"$serial_log" 2>&1
 qemu_rc=$?
@@ -481,17 +536,120 @@ sed -n '1,400p' "$serial_log"
 
 echo
 echo "--- persistent logs ---"
+# Every log under /rotten-apple/log/ is extracted generically (whatever names
+# are present) and saved in full under $workdir/logs/ — not just the
+# 260-line stdout preview — so --expect-network (and anyone eyeballing the
+# workdir afterward) can grep the complete content, e.g. network.log's two
+# network_snapshot writes.
+mkdir -p "$workdir/logs"
 if guestfish -a "$workdir/bootlog.img" -m /dev/sda1 ls /rotten-apple/log >/tmp/ra-thindom-loglist.$$ 2>/dev/null; then
     cat /tmp/ra-thindom-loglist.$$ || true
     while IFS= read -r log_name; do
         [[ -n "$log_name" ]] || continue
         echo "--- /rotten-apple/log/$log_name ---"
-        guestfish -a "$workdir/bootlog.img" -m /dev/sda1 cat "/rotten-apple/log/$log_name" | sed -n '1,260p'
+        guestfish -a "$workdir/bootlog.img" -m /dev/sda1 cat "/rotten-apple/log/$log_name" \
+            | tee "$workdir/logs/$log_name" | sed -n '1,260p'
     done < /tmp/ra-thindom-loglist.$$
 else
     echo "(none)"
 fi
 rm -f /tmp/ra-thindom-loglist.$$
+
+# The scratch-disk logs above only cover what /init wrote BEFORE the state
+# volume mounted — once dom0's ESP home (state.img nested inside a fake-ESP
+# extra disk) comes up, everything (network.log, libxl.log, cockpit-stderr,
+# console transcripts) moves INSIDE that nested image. Pull those out too:
+# try each extra disk for /rotten-apple/state.img, tar its /log straight
+# into $workdir/logs/ (one guestfish appliance per image, not per file), so
+# --expect-network greps the real network.log and forensics need no manual
+# nested guestfish.
+for d in "${extra_disks[@]:+"${extra_disks[@]}"}"; do
+    guestfish -a "$d" -m /dev/sda1 download /rotten-apple/state.img \
+        "$workdir/state-volume.img" 2>/dev/null || continue
+    echo "--- state-volume logs (nested in $d) ---"
+    if guestfish -a "$workdir/state-volume.img" -m /dev/sda tar-out /log \
+        "$workdir/state-log.tar" 2>/dev/null; then
+        tar -xf "$workdir/state-log.tar" -C "$workdir/logs"
+        tar -tf "$workdir/state-log.tar" | while IFS= read -r member; do
+            f="$workdir/logs/${member#./}"
+            [[ -f "$f" ]] || continue
+            echo "--- state:/log/${member#./} ---"
+            sed -n '1,120p' "$f"
+        done
+    else
+        echo "(state image found but /log not extractable)"
+    fi
+    break
+done
+
+if [[ $expect_network -eq 1 ]]; then
+    echo
+    echo "--- network verification ---"
+    net_log="$workdir/logs/network.log"
+
+    # name, hard(1)/soft(0)-failure ok flag is passed by the caller after it
+    # runs the actual grep; this just standardizes the PASS/FAIL/WARN line
+    # and tallies network_pass.
+    network_check() {
+        local check_name="$1" result="$2" soft="${3:-0}"
+        if [[ "$result" -eq 0 ]]; then
+            echo "NETWORK-VERIFY: PASS $check_name"
+        elif [[ "$soft" -eq 1 ]]; then
+            echo "NETWORK-VERIFY: WARN $check_name"
+        else
+            echo "NETWORK-VERIFY: FAIL $check_name"
+            network_pass=0
+        fi
+    }
+
+    if [[ ! -r "$net_log" ]]; then
+        echo "NETWORK-VERIFY: FAIL network-log-present"
+        network_pass=0
+    else
+        # NOTE: `cmd || rc=$?` (not a bare `cmd; ... $?`) is required here —
+        # this script runs under `set -e`, and a plain grep with a nonzero
+        # (no-match) exit would abort the whole script before network_check
+        # ever ran. The `||` form is exempt from errexit.
+
+        # xenbr0 carries its static 10.42.0.1 — match the `ip addr show`
+        # numbered-interface stanza ("N: xenbr0: <...") and look for the
+        # address within the next few indented lines belonging to it.
+        rc=0
+        grep -A3 -E '^[0-9]+: xenbr0' "$net_log" 2>/dev/null | grep -q '10\.42\.0\.1' || rc=$?
+        network_check xenbr0-static-addr "$rc"
+
+        # `iptables-legacy -t nat -S` prints rule specs like
+        # "-A POSTROUTING -o eth0 -j MASQUERADE".
+        rc=0
+        grep -q -- '-j MASQUERADE' "$net_log" || rc=$?
+        network_check masquerade-rule "$rc"
+
+        # udhcpd.conf's pool start marker.
+        rc=0
+        grep -qE 'start[[:space:]]+10\.42\.0\.100' "$net_log" || rc=$?
+        network_check udhcpd-conf "$rc"
+
+        # ip_forward sysctl, expected as a line/value of exactly 1 near an
+        # "ip_forward" label (format: either a bare "1" a couple of lines
+        # after the label, or an inline "ip_forward = 1" / "ip_forward: 1").
+        rc=0
+        grep -A2 -i 'ip_forward' "$net_log" 2>/dev/null | grep -qE '(^|[^0-9])1([^0-9]|$)' || rc=$?
+        network_check ip-forward-enabled "$rc"
+
+        # Uplink got a slirp lease. SOFT: dhcp timing in a short sim run can
+        # legitimately miss this even when the uplink wiring is correct.
+        rc=0
+        grep -q '10\.0\.2\.15' "$net_log" || rc=$?
+        network_check uplink-slirp-lease "$rc" 1
+    fi
+
+    echo
+    if [[ $network_pass -eq 1 ]]; then
+        echo "NETWORK-VERIFY: SUMMARY all hard checks passed"
+    else
+        echo "NETWORK-VERIFY: SUMMARY one or more hard checks FAILED"
+    fi
+fi
 
 echo
 echo "artifacts:"
@@ -505,3 +663,9 @@ if [[ $qemu_rc -eq 124 ]]; then
     echo "means /init reached its cockpit respawn loop (dom0 stayed up) — read"
     echo "the serial + persistent logs above to confirm where it got to."
 fi
+
+if [[ $expect_network -eq 1 && $network_pass -ne 1 ]]; then
+    exit 1
+fi
+
+exit 0

@@ -883,6 +883,16 @@ impl std::fmt::Debug for WifiNetwork {
 /// are skipped gracefully rather than baking in a mis-encoded SSID.
 /// Sorted by SSID for a deterministic render. Missing directory (no NM,
 /// or nothing saved yet) yields an empty Vec, not an error.
+///
+/// FALLBACK ONLY as of the nmcli harvest below: this directory is where
+/// classic NM keyfile-backend hosts store connections, but modern Ubuntu
+/// Desktop (this laptop included, resolute/26.04) hands connection storage
+/// off to the netplan backend instead — profiles live at
+/// `/etc/netplan/90-NM-<uuid>.yaml`, and system-connections/ sits EMPTY
+/// even with two dozen saved WiFi profiles. `wifi_networks_via_nmcli`
+/// queries NetworkManager itself (storage-agnostic, always live-accurate)
+/// and is tried first by `collect_wifi_networks`; this keyfile parser only
+/// runs when `nmcli` is unavailable/broken (no NetworkManager at all).
 pub fn wifi_networks_from_networkmanager(sysroot: &Path) -> Vec<WifiNetwork> {
     let dir = sysroot.join("etc/NetworkManager/system-connections");
     let mut out: Vec<WifiNetwork> = match std::fs::read_dir(&dir) {
@@ -982,11 +992,153 @@ fn read_driver_symlink(path: &Path) -> Option<String> {
     target.file_name()?.to_str().map(str::to_string)
 }
 
-/// WiFi networks harvested from THIS host's NetworkManager keyfiles, at
-/// lift time. Thin wrapper over `wifi_networks_from_networkmanager` with
-/// the real filesystem root — see that function for the parsing contract.
+/// Splits an `nmcli -t` terse-mode line on the LAST colon that isn't
+/// backslash-escaped. nmcli escapes literal `:` and `\` inside field
+/// values as `\:` / `\\`, but the field separator itself is always a bare
+/// `:`; the key/field-name side (TYPE, or an nmcli property key like
+/// `802-11-wireless.ssid`) never itself contains a colon, so the last
+/// unescaped one in the line is always the true separator even when the
+/// value does (e.g. a connection NAME with a colon in it). Returns `None`
+/// for a line with no unescaped colon at all.
+fn split_last_unescaped_colon(line: &str) -> Option<(&str, &str)> {
+    let mut last: Option<usize> = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            ':' => last = Some(i),
+            _ => {}
+        }
+    }
+    let idx = last?;
+    Some((&line[..idx], &line[idx + 1..]))
+}
+
+/// Undoes nmcli terse-mode escaping in one field: `\:` -> `:`, `\\` -> `\`.
+fn unescape_nmcli_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(next) => out.push(next),
+                None => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Pure parser for `nmcli -t -f NAME,TYPE connection show` terse output —
+/// one `NAME:TYPE` line per saved connection profile. Returns the
+/// connection NAMEs (unescaped) whose TYPE is `802-11-wireless`, nmcli's
+/// internal type string for a WiFi profile regardless of which backend
+/// (keyfile or netplan) NetworkManager actually used to persist it.
+fn parse_nmcli_connection_list(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let (name_raw, type_raw) = split_last_unescaped_colon(line)?;
+            (type_raw == "802-11-wireless").then(|| unescape_nmcli_field(name_raw))
+        })
+        .collect()
+}
+
+/// Pure parser for `nmcli -s -t connection show <NAME>` terse output —
+/// one `key:value` line per property, secrets included (`-s`). Extracts
+/// the three fields the dom0 wpa_supplicant.conf needs and applies the
+/// same wpa-psk-only, non-empty-ssid-and-psk gate as the keyfile parser
+/// (see `parse_nm_keyfile`'s doc comment): `sae` and anything else besides
+/// `wpa-psk` is skipped — same v1 scope-cut, not a new ruling.
+fn parse_nmcli_connection_detail(output: &str) -> Option<WifiNetwork> {
+    let mut ssid: Option<String> = None;
+    let mut key_mgmt: Option<String> = None;
+    let mut psk: Option<String> = None;
+
+    for line in output.lines() {
+        let Some((key, value)) = split_last_unescaped_colon(line) else { continue };
+        match key {
+            "802-11-wireless.ssid"              => ssid     = Some(unescape_nmcli_field(value)),
+            "802-11-wireless-security.key-mgmt" => key_mgmt = Some(unescape_nmcli_field(value)),
+            "802-11-wireless-security.psk"      => psk      = Some(unescape_nmcli_field(value)),
+            _ => {}
+        }
+    }
+
+    let ssid = ssid.filter(|s| !s.is_empty())?;
+    let psk = psk.filter(|s| !s.is_empty())?;
+    match key_mgmt.as_deref() {
+        Some("wpa-psk") => Some(WifiNetwork { ssid, psk }),
+        _ => None,
+    }
+}
+
+/// Harvest WiFi networks by querying NetworkManager directly via `nmcli`
+/// instead of reading its on-disk connection storage — storage-backend
+/// agnostic, so it works whether NM persists connections as classic
+/// keyfiles OR (as on this laptop, and modern Ubuntu Desktop generally)
+/// hands storage off to the netplan backend, where system-connections/
+/// sits empty. `nmcli` is NetworkManager's own query tool and always
+/// reflects the live truth regardless of backend, so `collect_wifi_networks`
+/// tries this first and only falls back to the keyfile parser when nmcli
+/// itself is unavailable.
+///
+/// Runs as root (the lift always does): plain `connection show` redacts
+/// secrets, but `-s` reveals them — that's the whole reason this harvest
+/// must happen at lift time on the live host rather than by reading NM's
+/// storage out-of-band later.
+///
+/// Returns `None` when `nmcli` is missing or the connection-list query
+/// itself fails (NetworkManager effectively absent) — distinct from
+/// `Some(vec![])`, which means nmcli ran fine but found zero WiFi
+/// profiles, an honest answer we must NOT paper over with the keyfile
+/// fallback.
+fn wifi_networks_via_nmcli() -> Option<Vec<WifiNetwork>> {
+    let list_out = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
+        .output()
+        .ok()?;
+    if !list_out.status.success() {
+        return None;
+    }
+    let names = parse_nmcli_connection_list(&String::from_utf8_lossy(&list_out.stdout));
+
+    let mut out: Vec<WifiNetwork> = Vec::new();
+    for name in names {
+        let Ok(detail_out) = std::process::Command::new("nmcli")
+            .args(["-s", "-t", "connection", "show", &name])
+            .output()
+        else {
+            continue; // this one connection is unreadable — skip, don't abort the harvest
+        };
+        if !detail_out.status.success() {
+            continue;
+        }
+        if let Some(net) = parse_nmcli_connection_detail(&String::from_utf8_lossy(&detail_out.stdout)) {
+            out.push(net);
+        }
+    }
+    out.sort_by(|a, b| a.ssid.cmp(&b.ssid));
+    Some(out)
+}
+
+/// WiFi networks harvested from THIS host, at lift time. Tries
+/// `wifi_networks_via_nmcli` first — see its doc comment for why nmcli,
+/// not NM's on-disk storage, is the primary source (netplan-backend hosts
+/// leave system-connections/ empty). Falls back to the keyfile parser
+/// (`wifi_networks_from_networkmanager`) only when nmcli itself is
+/// unavailable/broken, i.e. no NetworkManager at all. If nmcli runs but
+/// reports zero WiFi connections, that IS the result — no fallback, no
+/// double-counting; empty is honest.
 fn collect_wifi_networks() -> Vec<WifiNetwork> {
-    wifi_networks_from_networkmanager(Path::new("/"))
+    wifi_networks_via_nmcli().unwrap_or_else(|| wifi_networks_from_networkmanager(Path::new("/")))
 }
 
 /// Kernel driver bound to THIS host's wireless NIC, at lift time. Thin
@@ -1927,6 +2079,73 @@ psk=fixture-not-a-secret
     fn wifi_networks_missing_dir_is_empty_not_error() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(wifi_networks_from_networkmanager(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn nmcli_connection_list_keeps_only_wireless_and_unescapes_name() {
+        // Real `nmcli -t -f NAME,TYPE connection show` shape: wifi,
+        // ethernet, and vpn profiles side by side, plus a connection name
+        // that itself contains a literal colon (nmcli escapes it `\:`).
+        // Only the two wireless NAMEs should survive, colon unescaped.
+        let out = "\
+HomeWifi:802-11-wireless
+Cafe\\: Guest:802-11-wireless
+Wired:802-3-ethernet
+CorpVPN:vpn
+";
+        let names = parse_nmcli_connection_list(out);
+        assert_eq!(names, vec!["HomeWifi".to_string(), "Cafe: Guest".to_string()],
+                   "unexpected names: {names:?}");
+    }
+
+    #[test]
+    fn nmcli_connection_detail_extracts_valid_wpa_psk() {
+        let out = "\
+connection.id:HomeWifi
+connection.type:802-11-wireless
+802-11-wireless.ssid:HomeWifi
+802-11-wireless-security.key-mgmt:wpa-psk
+802-11-wireless-security.psk:fixture-not-a-secret
+";
+        let net = parse_nmcli_connection_detail(out).unwrap();
+        assert_eq!(net.ssid, "HomeWifi");
+        assert_eq!(net.psk, "fixture-not-a-secret");
+    }
+
+    #[test]
+    fn nmcli_connection_detail_skips_sae() {
+        // WPA3-personal — same v1 scope-cut as the keyfile parser.
+        let out = "\
+802-11-wireless.ssid:Wpa3Net
+802-11-wireless-security.key-mgmt:sae
+802-11-wireless-security.psk:fixture-not-a-secret
+";
+        assert!(parse_nmcli_connection_detail(out).is_none());
+    }
+
+    #[test]
+    fn nmcli_connection_detail_skips_missing_psk() {
+        // 802.1x-style entries carry no psk — nothing to bake.
+        let out = "\
+802-11-wireless.ssid:WorkWifi
+802-11-wireless-security.key-mgmt:wpa-eap
+";
+        assert!(parse_nmcli_connection_detail(out).is_none());
+    }
+
+    #[test]
+    fn nmcli_connection_detail_unescapes_colon_in_ssid() {
+        // The ssid itself carries an escaped colon; the line's only OTHER
+        // unescaped colon is the true key/value separator, so the parser
+        // must not be fooled into splitting inside the escaped one.
+        let out = "\
+802-11-wireless.ssid:Cafe\\: Guest
+802-11-wireless-security.key-mgmt:wpa-psk
+802-11-wireless-security.psk:fixture-not-a-secret
+";
+        let net = parse_nmcli_connection_detail(out).unwrap();
+        assert_eq!(net.ssid, "Cafe: Guest");
+        assert_eq!(net.psk, "fixture-not-a-secret");
     }
 
     #[test]

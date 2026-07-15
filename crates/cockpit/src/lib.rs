@@ -375,6 +375,76 @@ fn execute_disable_cockpit_boot_and_reboot() -> io::Result<()> {
 /// host without `xl` we surface the missing binary and fall through —
 /// the user gets dumped back to their shell rather than into a broken
 /// TUI re-exec.
+/// Last meaningful lines of the newest guest console transcript
+/// (xenconsoled --log=guest writes them to the state volume), with ANSI
+/// escapes and carriage-return spinner frames stripped. None when there is
+/// no transcript — a dev box, or logging disabled.
+fn console_transcript_tail(n: usize) -> Option<Vec<String>> {
+    let dir = std::path::Path::new("/var/lib/rotten-apple/log/console");
+    let newest = std::fs::read_dir(dir).ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
+    let raw = std::fs::read_to_string(newest.path()).ok()?;
+    let mut lines: Vec<String> = raw.lines()
+        .flat_map(|l| l.split('\r'))
+        .map(strip_ansi)
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let keep = lines.len().saturating_sub(n);
+    Some(lines.split_off(keep))
+}
+
+/// Remove ANSI CSI/escape sequences — console transcripts are full of
+/// spinner redraws and color codes that turn a terminal tail into noise.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI: ESC [ ... final-byte (0x40-0x7e). Other escapes: skip one.
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for f in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&f) {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+        } else if c != '\x00' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::strip_ansi;
+
+    #[test]
+    fn strip_ansi_cleans_systemd_spinner_lines() {
+        // Verbatim shape from a real transcript: cursor-up + erase + color.
+        let line = "\x1b[K[\x1b[0;31m*\x1b[0;1;31m*\x1b[0m\x1b[0;31m*   \x1b[0m] (3 of 3) Job systemd-cryptsetup@dm_…ice/start running (12s / no limit)";
+        assert_eq!(
+            strip_ansi(line),
+            "[***   ] (3 of 3) Job systemd-cryptsetup@dm_…ice/start running (12s / no limit)"
+        );
+        // The line that matters most must survive untouched:
+        let prompt = "\x1b[0;1;39mPlease enter passphrase for disk dm_crypt-0: (press TAB for no echo) \x1b[0m";
+        assert_eq!(
+            strip_ansi(prompt).trim_end(),
+            "Please enter passphrase for disk dm_crypt-0: (press TAB for no echo)"
+        );
+    }
+}
+
 fn execute_attach_console_after_teardown(
     domid: u32,
     manifest_path: &std::path::Path,
@@ -386,8 +456,19 @@ fn execute_attach_console_after_teardown(
     // then typed their LUKS passphrase into the re-exec'd TUI, blind.
     println!();
     println!("==> attaching to domid {domid} console. Ctrl-] detaches.");
-    println!("    Blank screen? The guest printed before you attached —");
-    println!("    press Enter once and a live prompt will repaint.");
+    // The console is a live stream with no replay: everything the guest
+    // printed before this moment (like a LUKS prompt) already scrolled
+    // into xenconsoled's transcript. Show the tail so the person knows
+    // what the guest is waiting FOR before their cursor lands in it.
+    if let Some(tail) = console_transcript_tail(8) {
+        println!("    ── what the guest last said ──");
+        for line in tail {
+            println!("    {line}");
+        }
+        println!("    ──────────────────────────────");
+    }
+    println!("    (a prompt that scrolled past is still LIVE — answer it,");
+    println!("     or press Enter once to make it repaint)");
     println!();
     let status = std::process::Command::new("xl")
         .args(["console", &domid.to_string()])
@@ -401,6 +482,10 @@ fn execute_attach_console_after_teardown(
             println!();
             println!("==> could not attach: xl console exited with {s}.");
             println!("    The guest is still running — this is a dom0-side failure.");
+            // Linger: the cockpit re-exec repaints the screen within
+            // milliseconds, and an error nobody can read is an error that
+            // gets reported as "it black-screened" (metal boot #7).
+            std::thread::sleep(std::time::Duration::from_secs(6));
         }
         Err(e) => {
             println!();

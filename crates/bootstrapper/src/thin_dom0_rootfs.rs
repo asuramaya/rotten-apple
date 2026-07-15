@@ -661,13 +661,15 @@ if [ -n "$HIDE_PCI" ]; then
 fi
 
 # Xen control plane.
-# /var/lock is LOAD-BEARING for the console: xenconsole (the client that
+# /run/lock is LOAD-BEARING for the console: xenconsole (the client that
 # `xl console` spawns) takes /var/lock/xenconsole.<domid> before it will
-# connect, and fails with exit 2 when the directory is missing. That one
-# absent mkdir cost metal boot #6 its LUKS unlock: the operator attached,
-# xenconsole died instantly (stderr goes to a log, so silently), the
-# cockpit re-exec'd, and the passphrase was typed blind into the TUI.
-mkdir -p /var/run/xen /var/log/xen /var/lib/xen /var/lock
+# connect — and in this rootfs /var/lock is a SYMLINK to /run/lock
+# (Ubuntu layout), whose target vanished when we mounted a fresh tmpfs
+# over /run above. `mkdir -p /var/lock` is a silent NO-OP against a
+# dangling symlink (mkdir sees the link and stops), which is how the
+# "fix" for metal boot #6 shipped verified-in-cpio and still failed on
+# boot #7. Create the TARGET, not the symlink's name.
+mkdir -p /var/run/xen /var/log/xen /var/lib/xen /run/lock
 # xen-gntdev/xen-gntalloc are LOAD-BEARING for xenstored: it maps the
 # xenstore ring through the grant table, so without /dev/xen/gntdev the
 # daemon dies on startup with "FATAL: Failed to open connection to gnttab:
@@ -1825,6 +1827,23 @@ mod tests {
                  opens /dev/xen/evtchn too): {modprobe_line:?}");
         assert!(cmd_pos < xenstored_pos,
                 "gntdev must load BEFORE xenstored starts");
+    }
+
+    #[test]
+    fn init_script_creates_run_lock_not_var_lock() {
+        // xenconsole takes /var/lock/xenconsole.<domid>, and /var/lock is a
+        // SYMLINK to /run/lock whose target dies when /init mounts a fresh
+        // tmpfs over /run. `mkdir -p /var/lock` no-ops against the dangling
+        // symlink — the boot-#6 "fix" that shipped and still failed boot #7.
+        // The mkdir must name the TARGET.
+        let s = render_init_script();
+        let mkdir_line = s.lines()
+            .find(|l| l.trim_start().starts_with("mkdir") && l.contains("/var/lib/xen"))
+            .expect("init must create the xen runtime dirs");
+        assert!(mkdir_line.contains("/run/lock"),
+                "init must mkdir /run/lock (the symlink target), got: {mkdir_line}");
+        assert!(!mkdir_line.contains("/var/lock"),
+                "mkdir /var/lock is a no-op against the dangling symlink: {mkdir_line}");
     }
 
     #[test]

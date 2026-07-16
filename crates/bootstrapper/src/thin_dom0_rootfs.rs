@@ -1058,6 +1058,10 @@ else
     COCKPIT_ERRLOG=/var/log/cockpit-stderr.log
 fi
 stage "cockpit stderr -> $COCKPIT_ERRLOG (libxl detail lands there)"
+# The log appends across respawns AND reboots with no timestamps of its
+# own — a boot marker keeps a forensic read from chasing another boot's
+# fossils (2026-07-16: three-day-old create failures read as live bugs).
+echo "===== boot $(date '+%Y%m%d-%H%M%S') — cockpit stderr =====" >> "$COCKPIT_ERRLOG"
 
 # Cockpit on tty1 in a respawn loop. If the cockpit binary itself is
 # broken (missing libs, etc.), respawning helps nothing — fall through
@@ -1300,18 +1304,69 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
             PathBuf::from(format!("{}.xz", base.display())),
             PathBuf::from(format!("{}.gz", base.display())),
         ];
-        let Some(src) = candidates.into_iter().find(|p| p.exists()) else { continue };
-        let dst_rel = src.strip_prefix(fw_root).unwrap_or_else(|_| Path::new(rel));
-        let dst = dst_root.join(dst_rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| RootfsError::Step {
-                step: "mkdir /lib/firmware subdir", detail: e.to_string(),
-            })?;
+        let mut sources: Vec<PathBuf> =
+            candidates.into_iter().filter(|p| p.exists()).take(1).collect();
+        if sources.is_empty() {
+            // modinfo declares the NEWEST firmware API the driver supports
+            // (iwlwifi-so-a0-gf-a0-100.ucode), but the distro often ships
+            // only older revisions (-72..-89) — and the driver probes DOWN
+            // the family at load time until a file exists. Bundle every
+            // revision the host has. Cost a metal boot (2026-07-16): the
+            // exact-name miss bundled the family's .pnvm but zero .ucode,
+            // so dom0 had no wlan0 and guests NATed nowhere.
+            sources = firmware_family_variants(&base);
         }
-        if Command::new("cp").arg("-a").arg(&src).arg(&dst).output()
-            .map(|o| o.status.success()).unwrap_or(false) { copied += 1; }
+        for src in sources {
+            let dst_rel = src.strip_prefix(fw_root).unwrap_or_else(|_| Path::new(rel));
+            let dst = dst_root.join(dst_rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| RootfsError::Step {
+                    step: "mkdir /lib/firmware subdir", detail: e.to_string(),
+                })?;
+            }
+            if Command::new("cp").arg("-a").arg(&src).arg(&dst).output()
+                .map(|o| o.status.success()).unwrap_or(false) { copied += 1; }
+        }
     }
     Ok((referenced.len(), copied))
+}
+
+/// All on-disk members of a versioned firmware family, for when the exact
+/// blob modinfo names is absent. `/lib/firmware/iwlwifi-so-a0-gf-a0-100.ucode`
+/// (not shipped) → every `iwlwifi-so-a0-gf-a0-<N>.ucode[.zst|.xz|.gz]` that
+/// is. Empty when the name has no trailing `-<digits>` version to generalize
+/// or the family has no on-disk members.
+fn firmware_family_variants(missing: &Path) -> Vec<PathBuf> {
+    let Some(dir) = missing.parent() else { return Vec::new() };
+    let Some(name) = missing.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let Some((before_ext, ext)) = name.rsplit_once('.') else { return Vec::new() };
+    let Some((stem, ver)) = before_ext.rsplit_once('-') else { return Vec::new() };
+    if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let f = e.file_name();
+            let f = f.to_str()?;
+            let rest = f.strip_prefix(stem)?.strip_prefix('-')?;
+            let (v, tail) = rest.split_once('.')?;
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let plain = tail == ext;
+            let compressed = tail
+                .strip_prefix(ext)
+                .and_then(|t| t.strip_prefix('.'))
+                .is_some_and(|c| matches!(c, "zst" | "xz" | "gz"));
+            (plain || compressed).then(|| e.path())
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Bundle firmware for the WiFi uplink driver (harvested at plan time from
@@ -1319,9 +1374,10 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
 /// primary path: modinfo enumerates WiFi drivers like iwlwifi accurately
 /// (the under-reporting problem that forces i915 onto the whole-directory
 /// copy doesn't apply here), so the referenced-blob copy is the right —
-/// and only — path. Missing blobs (iwlwifi lists many ucode generations
-/// most hosts don't have installed) are skipped silently; dom0 still
-/// boots, association just tries whatever ucode IS on disk.
+/// and only — path. A referenced blob that isn't on disk falls back to
+/// its whole on-disk version family (see `firmware_family_variants`);
+/// families with no members at all are skipped — dom0 still boots,
+/// association just tries whatever ucode IS on disk.
 fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
     let log = |msg: String| eprintln!("    [rootfs/firmware] {msg}");
     let driver = match spec.wifi_driver.as_deref() {
@@ -1341,7 +1397,8 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
         log(format!("{driver}: modinfo lists no firmware — nothing to bundle"));
         return Ok(());
     }
-    log(format!("→ /lib/firmware for {driver}: {copied}/{referenced_n} referenced blobs"));
+    log(format!(
+        "→ /lib/firmware for {driver}: {copied} blobs for {referenced_n} referenced names"));
     Ok(())
 }
 
@@ -2780,5 +2837,36 @@ mod tests {
         assert!(found.iter().all(|p| p.extension().and_then(|e| e.to_str()) == Some("ko")));
         assert!(found.iter().any(|p| p.ends_with("iwlwifi.ko")));
         assert!(found.iter().any(|p| p.ends_with("e1000e.ko")));
+    }
+
+    #[test]
+    fn firmware_family_fallback_finds_shipped_revisions() {
+        // modinfo declares the newest API the driver supports; the distro
+        // ships older ones. The exact-name miss must widen to the family —
+        // and ONLY the family (so-a0-hr-b0 is a different radio).
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path();
+        for f in [
+            "iwlwifi-so-a0-gf-a0-72.ucode.zst",
+            "iwlwifi-so-a0-gf-a0-89.ucode.zst",
+            "iwlwifi-so-a0-gf-a0.pnvm.zst",      // unversioned sibling: not a member
+            "iwlwifi-so-a0-hr-b0-64.ucode.zst",  // different family
+            "iwlwifi-so-a0-gf-a0-89.txt",        // wrong extension
+        ] {
+            std::fs::write(fw.join(f), b"blob").unwrap();
+        }
+
+        let got = firmware_family_variants(&fw.join("iwlwifi-so-a0-gf-a0-100.ucode"));
+        let names: Vec<_> = got.iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["iwlwifi-so-a0-gf-a0-72.ucode.zst".to_string(),
+                 "iwlwifi-so-a0-gf-a0-89.ucode.zst".to_string()],
+            "family widen must return exactly the shipped revisions: {names:?}");
+
+        // A name with no trailing -<digits> version has nothing to widen to.
+        assert!(firmware_family_variants(&fw.join("iwlwifi-so-a0-gf-a0.pnvm")).is_empty());
     }
 }

@@ -469,6 +469,11 @@ fn execute_attach_console_after_teardown(
     }
     println!("    (a prompt that scrolled past is still LIVE — answer it,");
     println!("     or press Enter once to make it repaint)");
+    // Last line before the console takes the screen: the way OUT. The
+    // banner's first line says it too, but that one has scrolled away by
+    // the time anyone goes looking for the exit (metal, 2026-07-16: the
+    // operator could not find their way back to the cockpit).
+    println!("    Ctrl-] returns to this cockpit.");
     println!();
     let status = std::process::Command::new("xl")
         .args(["console", &domid.to_string()])
@@ -2792,7 +2797,12 @@ impl State {
             // else on this screen is optional.
             KeyCode::Enter => match primary_action(self) {
                 Some(PrimaryAction::AttachConsole(domid)) => {
+                    // pending_console_attach is only read AFTER the UI loop
+                    // exits — without should_quit the request sits ignored
+                    // and Enter looks dead (metal, 2026-07-16). [t] below
+                    // sets both; these must stay in lockstep.
                     self.pending_console_attach = Some(domid);
+                    self.should_quit = true;
                     None
                 }
                 Some(PrimaryAction::StartGuest(handle)) => Some(Cmd::Start(handle)),
@@ -4513,6 +4523,25 @@ mod tests {
         s.autostart_deadline = None;
         s.snapshot = Some(Snapshot { domains, host: None });
         s
+    }
+
+    #[test]
+    fn enter_attach_exits_the_ui_loop_like_t() {
+        // pending_console_attach is only honored AFTER the UI loop exits;
+        // a keypress that queues it without should_quit does nothing the
+        // operator can see. Metal 2026-07-16: Enter on "press ENTER to put
+        // it on this screen" was dead while [t] worked — the only
+        // difference was this flag.
+        let mut s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "3", GuestState::Running),
+        ]);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(cmd.is_none(), "attach rides the post-loop path, not a Cmd");
+        assert_eq!(s.pending_console_attach, Some(3));
+        assert!(s.should_quit,
+                "Enter must exit the UI loop so the attach can actually run");
     }
 
     #[test]

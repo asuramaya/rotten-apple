@@ -1,0 +1,74 @@
+# Canonical sim replica of the metal user-desktop manifest — same shape,
+# sim disks. Version-controlled (was previously ephemeral in a /tmp job
+# dir and got wiped on reboot). Consumed by build-fixtures.sh, which bakes
+# it into the fake-ESP state volume the guest-create sim reads.
+[profile]
+name = "user-desktop"
+schema_version = "1"
+description = "Sim replica for desk-side guest-create verification."
+type = "desktop"
+
+[meta]
+license = "personal"
+attestation_required = false
+
+[resources]
+memory_active   = "1024M"
+memory_idle     = "1024M"
+memory_minimum  = "512M"
+vcpus_active    = 4
+vcpus_idle      = 4
+vcpus_minimum   = 1
+prefer_p_cores  = true
+idle_on_e_cores = false
+
+[storage]
+root = { kind = "block", source = "/dev/vdc", mode = "rw-exclusive" }
+
+[[storage.extra_disks]]
+kind   = "block"
+source = "/dev/vdd"
+mode   = "rw-exclusive"
+
+[[storage.extra_disks]]
+kind   = "block"
+source = "/dev/loop7"
+mode   = "rw-exclusive"
+
+[boot]
+mode    = "direct"
+kernel  = "/run/rotten-apple/guest/vmlinuz"
+initrd  = "/run/rotten-apple/guest/initrd.img"
+cmdline = "root=/dev/mapper/ubuntu--vg-ubuntu--lv ro console=hvc0 plymouth.enable=0 rd.luks.options=timeout=0"
+
+[network]
+mode = "bridge"
+
+[[network.interfaces]]
+name   = "primary"
+mac    = "auto"
+egress = "any"
+
+[gpu]
+mode = "none"
+
+[input]
+keyboard = "follow_focus"
+mouse    = "follow_focus"
+
+[audio]
+mode = "none"
+
+[usb]
+mode          = "policy"
+default_route = "follow_focus"
+
+[tpm]
+mode = "none"
+
+[autostart]
+enabled            = true
+delay_after_boot   = "5s"
+
+[orchestration]
+priority = "primary"

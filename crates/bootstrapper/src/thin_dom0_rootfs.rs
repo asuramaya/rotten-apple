@@ -595,11 +595,27 @@ if mount_host_boot; then
     # root; /boot-on-root keeps them under /boot.
     GUEST_STAGE=/run/rotten-apple/guest
     mkdir -p "$GUEST_STAGE"
+    # Stage the kernel matching dom0's OWN running release, NOT the bare
+    # vmlinuz/initrd.img symlinks. The lift bundled dom0 from a kernel that
+    # was running on the host, so /lib/modules/<that release> is guaranteed
+    # present on the guest root. The bare symlinks, by contrast, can dangle
+    # at a HALF-REMOVED kernel — image kept in /boot, modules purged (e.g. a
+    # throwaway kernel the operator built to chase a bug, then uninstalled).
+    # cp -L would then stage a kernel the guest root has no modules for, and
+    # the guest dies in early boot with root/module errors. Fall back to the
+    # symlink only when the versioned file is genuinely absent.
+    _gkver=$(uname -r)
     for _pfx in /boot-host /boot-host/boot; do
-        if [ -f "$_pfx/vmlinuz" ]; then
-            try "stage guest kernel from $_pfx" \
+        if [ -f "$_pfx/vmlinuz-$_gkver" ]; then
+            try "stage guest kernel $_gkver from $_pfx" \
+                cp -L "$_pfx/vmlinuz-$_gkver" "$GUEST_STAGE/vmlinuz"
+            try "stage guest initrd $_gkver from $_pfx" \
+                cp -L "$_pfx/initrd.img-$_gkver" "$GUEST_STAGE/initrd.img"
+            break
+        elif [ -f "$_pfx/vmlinuz" ]; then
+            try "stage guest kernel (vmlinuz symlink fallback) from $_pfx" \
                 cp -L "$_pfx/vmlinuz" "$GUEST_STAGE/vmlinuz"
-            try "stage guest initrd from $_pfx" \
+            try "stage guest initrd (initrd.img symlink fallback) from $_pfx" \
                 cp -L "$_pfx/initrd.img" "$GUEST_STAGE/initrd.img"
             break
         fi
@@ -1984,6 +2000,17 @@ mod tests {
         let release = s.find("releasing host").expect("boot disk release");
         assert!(stage_kernel < release,
                 "guest kernel must be staged before /boot-host is released");
+        // The guest kernel must be selected by dom0's OWN running release
+        // (guaranteed module-backed on the guest root), preferred over the
+        // bare vmlinuz symlink which can dangle at a half-removed kernel
+        // (image kept, modules purged) → guest boots with no modules.
+        assert!(s.contains("_gkver=$(uname -r)"),
+                "guest kernel release must derive from dom0's running kernel");
+        let versioned = s.find("vmlinuz-$_gkver").expect("versioned guest kernel staging");
+        let symlink_fallback = s.find("vmlinuz symlink fallback")
+            .expect("symlink fallback for guest kernel");
+        assert!(versioned < symlink_fallback,
+                "versioned kernel must be preferred; symlink is only the fallback");
         assert!(s.contains("/boot-host/*)"),
                 "release must clear PERSIST_LOG only when it lives on /boot-host");
     }

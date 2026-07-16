@@ -1,0 +1,21 @@
+# rotten-apple release/stage signing — pinned public keys (the trust root).
+#
+# This file is the ONLY trust anchor for verifying rotten-apple releases and
+# operator-authorized dom0 boot-asset stages. It is committed to the repo,
+# baked into dom0's cpio, and shipped in the installer. The private keys live
+# on the operator's YubiKeys (FIDO2, non-extractable) and NEVER appear here.
+#
+# EMPTY = signing is inert: verifiers degrade to SHA256-only with a warning.
+# The moment a real line lands, verification becomes MANDATORY and fail-closed.
+#
+# Format (one line per enrolled key), per ssh-keygen allowed_signers(5):
+#   rotten-apple namespaces="rotten-apple-release,rotten-apple-stage,rotten-apple-enroll" sk-ssh-ed25519@openssh.com AAAA...<key>... ra-master-<n>
+#
+# The principal is always `rotten-apple`; the four keys (3x 5C + 1x 5 USB-A)
+# each get one line. Provision with:
+#   ssh-keygen -t ed25519-sk -O resident -O verify-required \
+#     -f release-signing/id_ra_master -C "ra-master-<n>"
+# then append the resulting id_ra_master.pub content with the namespaces prefix.
+# See docs/RELEASE-SIGNING.md and docs/TRUST.md §5.
+#
+# --- enrolled keys below this line (none yet) ---

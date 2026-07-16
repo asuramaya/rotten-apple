@@ -1,0 +1,11 @@
+[package]
+name = "rotten-apple-signing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Release & stage signature verification (SSHSIG / FIDO2) for rotten-apple."
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3"

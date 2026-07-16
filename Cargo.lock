@@ -961,6 +961,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rotten-apple-signing"
+version = "0.0.1"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

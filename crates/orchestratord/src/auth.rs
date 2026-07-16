@@ -176,13 +176,32 @@ pub fn sign_request(
 pub struct AuthSession {
     nonce: [u8; NONCE_BYTES],
     last_seq: Option<u64>,
+    /// Whether the connection's TRANSPORT is trusted (the local Unix socket,
+    /// 0660 group-gated). When true, [`authorize`](Self::authorize) permits
+    /// every method without a signature — cockpit/CLI on the same host do not
+    /// sign. Untrusted transports (vsock, reachable by every guest) require a
+    /// signed request. This is the connection-trust split (docs/TRUST.md §6):
+    /// enforce by HOW the connection arrived, not a global flag. It is what
+    /// lets vsock enforcement land — and vsock then be safely enabled —
+    /// without the local cockpit path having to sign anything.
+    trusted_transport: bool,
 }
 
 impl AuthSession {
-    /// Construct with an explicit nonce (tests, and the wire layer once
-    /// it has drawn one from [`fresh_nonce`]).
+    /// A session on an UNTRUSTED transport (vsock): privileged methods require
+    /// a signed request from a trusted node. The nonce is the per-connection
+    /// challenge. (Tests, and the wire layer once it has drawn one from
+    /// [`fresh_nonce`].)
     pub fn new(nonce: [u8; NONCE_BYTES]) -> Self {
-        Self { nonce, last_seq: None }
+        Self { nonce, last_seq: None, trusted_transport: false }
+    }
+
+    /// A session on a TRUSTED transport (the local Unix socket, 0660
+    /// group-gated). [`authorize`](Self::authorize) permits everything, so a
+    /// local cockpit/CLI caller need not sign. The nonce is still issued in the
+    /// hello reply, harmlessly unused on this path.
+    pub fn trusted(nonce: [u8; NONCE_BYTES]) -> Self {
+        Self { nonce, last_seq: None, trusted_transport: true }
     }
 
     /// The challenge to hand the client in the hello reply.
@@ -205,6 +224,12 @@ impl AuthSession {
         auth: Option<&AuthRequest>,
         trust: &TrustStore,
     ) -> Result<Option<NodeId>, DenyReason> {
+        // Trusted transport (local Unix socket) is authorized by file
+        // permission, not signature — permit everything without auth. Only
+        // untrusted transports fall through to signature enforcement.
+        if self.trusted_transport {
+            return Ok(None);
+        }
         if !method_is_privileged(method) {
             return Ok(None);
         }
@@ -325,6 +350,34 @@ mod tests {
             *b = i as u8;
         }
         n
+    }
+
+    #[test]
+    fn trusted_transport_permits_privileged_without_auth() {
+        // The connection-trust split: a session on the local Unix socket is
+        // authorized by file permission, so cockpit's privileged calls go
+        // through unsigned. Without this, enabling enforcement would deny
+        // cockpit itself (which doesn't sign).
+        let (_, _, trust) = trusted_pair();
+        let mut s = AuthSession::trusted(nonce());
+        for m in ["domain.kill", "domain.create", "domain.balloon", "engine.set_policy"] {
+            assert_eq!(
+                s.authorize(m, &json!({"domid": 1}), None, &trust),
+                Ok(None),
+                "trusted transport must permit {m} with no auth");
+        }
+    }
+
+    #[test]
+    fn untrusted_transport_still_denies_unsigned_privileged() {
+        // Guard against the trusted short-circuit leaking to vsock sessions:
+        // the SAME unsigned privileged call on an untrusted transport is
+        // denied. This is the guest→host escalation defense.
+        let (_, _, trust) = trusted_pair();
+        let mut s = AuthSession::new(nonce());
+        assert_eq!(
+            s.authorize("domain.kill", &json!({"domid": 1}), None, &trust),
+            Err(DenyReason::MissingAuth));
     }
 
     #[test]

@@ -32,12 +32,13 @@ use crate::actor::ActorHandle;
 use crate::dispatch::dispatch as dispatch_method;
 use crate::engine::EngineHandle;
 use crate::protocol::{
-    PARSE_ERROR, PROTOCOL_MISMATCH, PROTOCOL_VERSION, Response, SERVER_NAME,
-    SERVER_VERSION,
+    PARSE_ERROR, PERMISSION_DENIED, PROTOCOL_MISMATCH, PROTOCOL_VERSION, Response,
+    SERVER_NAME, SERVER_VERSION,
 };
 use crate::transport::{
     bind_vsock_listener, read_request, write_response,
 };
+use rotten_apple_fabric::chain::TrustStore;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/rotten-apple.sock";
 
@@ -104,6 +105,19 @@ pub fn install_signal_handlers(flag: Arc<ShutdownFlag>) {
     }
 }
 
+/// Build the daemon's `TrustStore` — the Ed25519 node keys whose SIGNED
+/// requests are honored on UNTRUSTED transports (vsock). The local Unix socket
+/// is authorized by file permission and never consults this.
+///
+/// Today this is EMPTY: no mesh peer is enrolled and no guest is a trusted
+/// node, so every privileged vsock call is denied by construction — exactly
+/// the guest→host escalation defense we want on a single box. Mesh-peer keys
+/// load here once node identity is provisioned (TPM2-sealed, task #12/#16) and
+/// a mesh trust config exists. This is the single place to extend.
+fn build_trust_store() -> TrustStore {
+    TrustStore::new()
+}
+
 /// Bind the socket, install signal handlers, run the accept loop until
 /// shutdown. On clean shutdown the socket file is removed.
 pub fn run(config: DaemonConfig) -> std::io::Result<()> {
@@ -153,6 +167,10 @@ pub fn run_with_shutdown(
     // before the actor (so in-flight engine calls don't see crashed).
     let engine = engine::start(actor.clone());
 
+    // Shared, read-only across all connection threads. Consulted only by
+    // untrusted (vsock) sessions; the local Unix socket is trusted by perms.
+    let trust = Arc::new(build_trust_store());
+
     let conn_id = AtomicU64::new(0);
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
@@ -167,6 +185,8 @@ pub fn run_with_shutdown(
                     engine.clone(),
                     shutdown.clone(),
                     stream,
+                    true, // local Unix socket = trusted transport
+                    trust.clone(),
                 )?;
                 accepted = true;
             }
@@ -183,6 +203,8 @@ pub fn run_with_shutdown(
                         engine.clone(),
                         shutdown.clone(),
                         stream,
+                        false, // vsock = untrusted, reachable by every guest
+                        trust.clone(),
                     )?;
                     accepted = true;
                 }
@@ -217,6 +239,7 @@ pub fn run_with_shutdown(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_connection(
     workers: &mut Vec<thread::JoinHandle<()>>,
     conn_id: &AtomicU64,
@@ -224,13 +247,15 @@ fn spawn_connection(
     engine: EngineHandle,
     shutdown: Arc<ShutdownFlag>,
     stream: UnixStream,
+    trusted: bool,
+    trust: Arc<TrustStore>,
 ) -> std::io::Result<()> {
     let n = conn_id.fetch_add(1, Ordering::Relaxed);
     let name = format!("orchestratord-conn-{n}");
     let handle = thread::Builder::new()
         .name(name)
         .spawn(move || {
-            if let Err(e) = handle_connection(stream, actor, engine, shutdown) {
+            if let Err(e) = handle_connection(stream, actor, engine, shutdown, trusted, trust) {
                 eprintln!("[orchestratord] connection error: {e}");
             }
         })?;
@@ -245,6 +270,8 @@ fn handle_connection(
     actor: ActorHandle,
     engine: EngineHandle,
     shutdown: Arc<ShutdownFlag>,
+    trusted: bool,
+    trust: Arc<TrustStore>,
 ) -> std::io::Result<()> {
     // Bound the handshake so a stuck client can't pin a worker forever.
     // Read timeout applies to the BufReader's underlying recv().
@@ -296,12 +323,17 @@ fn handle_connection(
         let _ = write_response(&mut writer, &resp);
         return Ok(());
     }
-    // Per-connection authorization state. The challenge nonce is handed
-    // to the client now so that, once clients sign (task: client-side
-    // request signing), each privileged call binds to THIS connection —
-    // a captured request can't be replayed on another connection.
-    // `mut` arrives with the enforcement seam below (authorize takes &mut).
-    let auth_session = auth::AuthSession::new(auth::fresh_nonce());
+    // Per-connection authorization state. The challenge nonce is handed to the
+    // client in the hello reply so a signed call binds to THIS connection
+    // (cross-connection replay defense). The transport's trust is baked in
+    // here: a local Unix socket is `trusted` (authorize permits all); vsock is
+    // untrusted (privileged methods require a signed request from a trusted
+    // node).
+    let mut auth_session = if trusted {
+        auth::AuthSession::trusted(auth::fresh_nonce())
+    } else {
+        auth::AuthSession::new(auth::fresh_nonce())
+    };
     let resp = Response::ok(
         json!({
             "protocol_version": PROTOCOL_VERSION,
@@ -324,21 +356,23 @@ fn handle_connection(
         }
         match read_request(&mut reader) {
             Ok(Some(Ok(req))) => {
-                // INTEGRATION SEAM (task #12): once (a) run() builds a
-                // TrustStore from mesh.toml + self-trust and (b) clients
-                // sign requests, enforce here BEFORE dispatch:
-                //
-                //   let auth = req.auth.as_ref();  // parsed off the wire
-                //   match auth_session.authorize(&req.method, &req.params, auth, &trust) {
-                //       Ok(_) => { /* read-only or authenticated */ }
-                //       Err(_) => { write_response(PERMISSION_DENIED); continue; }
-                //   }
-                //
-                // The authorize() core is fully unit-tested in auth.rs;
-                // it's held out of the live path only until the client
-                // side signs (turning it on now would deny cockpit's
-                // own privileged calls, which don't sign yet).
-                let _ = &auth_session;
+                // CONNECTION-TRUST SPLIT (task #11, docs/TRUST.md §6): the
+                // trust decision lives in AuthSession (unit-tested in
+                // auth.rs), so this seam is uniform. A trusted transport
+                // (local Unix socket) permits everything; an untrusted one
+                // (vsock) requires a signed request from a trusted node for
+                // privileged methods — read-only methods stay open.
+                if auth_session
+                    .authorize(&req.method, &req.params, req.auth.as_ref(), &trust)
+                    .is_err()
+                {
+                    // Coarse on the wire: a probing caller learns only
+                    // "denied", never which check failed.
+                    let resp = Response::err(
+                        PERMISSION_DENIED, "permission denied", None, req.id.clone());
+                    write_response(&mut writer, &resp)?;
+                    continue;
+                }
                 let resp = dispatch_method(&actor, &engine, &req);
                 write_response(&mut writer, &resp)?;
             }

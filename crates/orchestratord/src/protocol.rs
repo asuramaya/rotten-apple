@@ -33,6 +33,12 @@ pub struct Request {
     #[serde(default)]
     pub params:  serde_json::Value,
     pub id:      serde_json::Value,
+    /// Authorization material for a privileged call over an UNTRUSTED
+    /// transport (vsock). Absent on local (trusted) calls and on read-only
+    /// calls. Parsed always; ENFORCED only for untrusted transports — see
+    /// `auth::AuthSession` and `lib::handle_connection`.
+    #[serde(default)]
+    pub auth: Option<crate::auth::AuthRequest>,
 }
 
 #[derive(Debug, Serialize)]

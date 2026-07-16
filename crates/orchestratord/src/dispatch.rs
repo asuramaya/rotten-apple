@@ -269,6 +269,7 @@ mod tests {
             method: method.into(),
             params,
             id: json!(id),
+            auth: None,
         }
     }
 

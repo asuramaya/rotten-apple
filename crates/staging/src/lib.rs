@@ -9,8 +9,9 @@
 //! path.
 //!
 //! This crate is the reusable CORE, deliberately narrow:
-//! - **Transport-agnostic** — HOW the candidate arrives (an outbox vdisk the
-//!   guest writes, a shared artifact, …) and the panel UX live above this.
+//! - **Transport-thin** — the outbox is just a directory tree by the time it
+//!   reaches [`Staging::scan_outbox`]; attaching the vdisk to the guest and
+//!   mounting it read-only in dom0 live above this crate. The panel UX too.
 //! - **Mechanism-agnostic about the signature** — it calls
 //!   `rotten-apple-signing`'s pure-Rust Phase 2 verifier ([`verify_file_pure`]),
 //!   which runs in dom0 (dropbear-only, no ssh-keygen) and everywhere else.
@@ -19,9 +20,24 @@
 //!   stage-from-inside path is simply unavailable until a key is enrolled; boot
 //!   assets are updated with the bare-metal `lift` until then.
 //!
-//! Same promote a future `lift` refactor can call, so bare-metal and
-//! build-from-inside share one pending→live code path (follow-up, not done
-//! here).
+//! ## The outbox protocol (guest side)
+//! The guest mounts its outbox vdisk and writes each candidate as
+//! `candidates/<label>/` containing the assets, `SHA256SUMS`, `KIND`, and —
+//! written LAST, after an fsync — an empty `COMMIT` marker. dom0 mounts the
+//! same filesystem read-only and [`Staging::scan_outbox`] considers ONLY
+//! committed candidates; anything half-written either lacks `COMMIT` or fails
+//! its own `SHA256SUMS` at [`Staging::stage`] and is refused. dom0 never
+//! writes to the outbox — the guest cleans up its own submissions. Staging is
+//! idempotent (the id is content-derived), so rescanning is always safe.
+//!
+//! ## Two promote paths, one implementation
+//! - [`Staging::authorize`] — the guest-submitted path: operator signature
+//!   under `rotten-apple-stage`, fail-closed.
+//! - [`Staging::promote_local`] — the bare-metal `lift`'s path: the operator
+//!   running lift on their own machine IS the trusted local context (#11's
+//!   unix-socket trust, same doctrine), so no signature is demanded. Nothing
+//!   guest-reachable calls this: it exists so both paths share the same
+//!   hash-reverify + temp+rename promote.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,6 +48,10 @@ use sha2::{Digest, Sha256};
 const SUMS: &str = "SHA256SUMS";
 const SIG: &str = "SHA256SUMS.sig";
 const KIND: &str = "KIND";
+/// Subdirectory of the outbox filesystem holding candidate dirs.
+pub const OUTBOX_CANDIDATES: &str = "candidates";
+/// Empty marker the guest writes LAST; dom0 ignores candidate dirs without it.
+pub const COMMIT: &str = "COMMIT";
 
 /// A staged candidate: its assets, their hashes, and what kind of update it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +106,10 @@ impl From<VerifyError> for StageError {
         }
     }
 }
+
+/// One outbox scan's outcome: `(candidate dir label, stage result)` per
+/// committed candidate found.
+pub type OutboxScan = Vec<(String, Result<Candidate, StageError>)>;
 
 /// Staging rooted at a `pending` area and a `live` root (the ESP mount in
 /// production; any dir in tests).
@@ -205,6 +229,54 @@ impl Staging {
         Ok(())
     }
 
+    /// The bare-metal `lift`'s promote: hash-reverified temp+rename copy to
+    /// the live root with NO signature demand. The operator running lift on
+    /// their own machine is the trusted local context (docs/TRUST.md §6) —
+    /// this is the same trust that lets the cockpit's unix socket call
+    /// privileged verbs unsigned. Nothing guest-reachable calls this; the
+    /// guest-submitted path is [`Staging::authorize`], always.
+    pub fn promote_local(&self, id: &str) -> Result<Candidate, StageError> {
+        let cand = self.get(id)?;
+        self.promote(&cand)?;
+        Ok(cand)
+    }
+
+    /// Scan a read-only mount of the guest's outbox and [`Staging::stage`]
+    /// every COMMITTED candidate found under `candidates/`. Returns one
+    /// `(label, result)` per committed candidate dir — a bad candidate is
+    /// reported, not fatal to the scan, and never blocks its siblings.
+    /// Uncommitted dirs (no `COMMIT` marker: still being written, or torn)
+    /// are skipped silently; a rescan picks them up once committed.
+    pub fn scan_outbox(&self, outbox_root: &Path) -> Result<OutboxScan, StageError> {
+        let candidates = outbox_root.join(OUTBOX_CANDIDATES);
+        let rd = match std::fs::read_dir(&candidates) {
+            Ok(rd) => rd,
+            // No candidates dir = an empty (or freshly formatted) outbox.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(StageError::Io(e)),
+        };
+        let mut out = Vec::new();
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            if !dir.is_dir() || !dir.join(COMMIT).is_file() {
+                continue;
+            }
+            let label = ent.file_name().to_string_lossy().into_owned();
+            // KIND is part of the candidate; a committed candidate without one
+            // is malformed (the guest's submit tool always writes it).
+            let kind = match std::fs::read_to_string(dir.join(KIND)) {
+                Ok(k) if !k.trim().is_empty() => k.trim().to_string(),
+                Ok(_) | Err(_) => {
+                    out.push((label, Err(StageError::BadManifest("missing KIND".into()))));
+                    continue;
+                }
+            };
+            let staged = self.stage(&dir, &kind);
+            out.push((label, staged));
+        }
+        Ok(out)
+    }
+
     /// Drop a pending candidate (operator rejected it, or it expired).
     pub fn reject(&self, id: &str) -> Result<(), StageError> {
         let dir = self.pending_root.join(id);
@@ -253,6 +325,19 @@ fn parse_sums(s: &str) -> Result<Vec<(String, String)>, StageError> {
         let name = name.strip_prefix('*').unwrap_or(name); // binary-mode marker
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StageError::BadManifest(format!("bad hash: {hash}")));
+        }
+        // The manifest is guest-authored once the outbox exists, and asset
+        // names are joined onto dom0 paths (pending AND the live ESP root).
+        // Constrain to a flat namespace: no separators (no escape from the
+        // roots), no leading dot (reserved for promote's temp files), and
+        // none of the staging bookkeeping names.
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.starts_with('.')
+            || [SUMS, SIG, KIND, COMMIT].contains(&name)
+        {
+            return Err(StageError::BadManifest(format!("asset name not allowed: {name}")));
         }
         out.push((name.to_string(), hash.to_ascii_lowercase()));
     }
@@ -406,6 +491,112 @@ mod tests {
         let r = st.authorize(&c.id, &sig, &signers);
         assert!(matches!(r, Err(StageError::Rejected(_))), "got {r:?}");
         assert!(!live.join("thin-dom0.cpio.gz").exists(), "rejected sig must promote nothing");
+    }
+
+    /// Write a guest-style outbox candidate: assets + SHA256SUMS + KIND, and
+    /// COMMIT last when `committed`.
+    fn make_outbox_candidate(
+        outbox: &Path,
+        label: &str,
+        kind: &str,
+        assets: &[(&str, &[u8])],
+        committed: bool,
+    ) {
+        let dir = outbox.join(OUTBOX_CANDIDATES).join(label);
+        make_src(&dir, assets);
+        std::fs::write(dir.join(KIND), kind).unwrap();
+        if committed {
+            std::fs::write(dir.join(COMMIT), b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn scan_outbox_stages_committed_skips_uncommitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("outbox");
+        make_outbox_candidate(&outbox, "good", "dom0-core", &[("vmlinuz", b"k")], true);
+        make_outbox_candidate(&outbox, "torn", "dom0-core", &[("vmlinuz", b"half-writ")], false);
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let results = st.scan_outbox(&outbox).unwrap();
+        // Only the committed candidate is even reported.
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "good");
+        let cand = results[0].1.as_ref().unwrap();
+        assert_eq!(cand.kind, "dom0-core");
+        assert_eq!(st.list().unwrap().len(), 1);
+        // Rescan is idempotent: same content, same slot.
+        let again = st.scan_outbox(&outbox).unwrap();
+        assert_eq!(again[0].1.as_ref().unwrap().id, cand.id);
+        assert_eq!(st.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scan_outbox_reports_bad_candidate_without_blocking_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = tmp.path().join("outbox");
+        make_outbox_candidate(&outbox, "good", "dom0-core", &[("vmlinuz", b"k")], true);
+        // Committed but self-inconsistent: bytes tampered after the manifest.
+        make_outbox_candidate(&outbox, "bad", "dom0-core", &[("vmlinuz", b"orig")], true);
+        std::fs::write(
+            outbox.join(OUTBOX_CANDIDATES).join("bad").join("vmlinuz"),
+            b"tampered",
+        )
+        .unwrap();
+        // Committed but no KIND.
+        make_outbox_candidate(&outbox, "unkinded", "x", &[("a", b"x")], true);
+        std::fs::remove_file(outbox.join(OUTBOX_CANDIDATES).join("unkinded").join(KIND)).unwrap();
+
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let mut results = st.scan_outbox(&outbox).unwrap();
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0, "bad");
+        assert!(matches!(&results[0].1, Err(StageError::HashMismatch { .. })));
+        assert!(results[1].1.is_ok(), "good must stage despite bad siblings");
+        assert!(matches!(&results[2].1, Err(StageError::BadManifest(_))));
+        assert_eq!(st.list().unwrap().len(), 1, "only the good candidate lands in pending");
+    }
+
+    #[test]
+    fn scan_outbox_empty_or_missing_is_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        assert!(st.scan_outbox(&tmp.path().join("nonexistent")).unwrap().is_empty());
+        let empty = tmp.path().join("outbox");
+        std::fs::create_dir_all(empty.join(OUTBOX_CANDIDATES)).unwrap();
+        assert!(st.scan_outbox(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn promote_local_promotes_without_signature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("thin-dom0.cpio.gz", b"lift-built dom0")]);
+        let live = tmp.path().join("live");
+        let st = Staging::new(tmp.path().join("pending"), &live);
+        let c = st.stage(&src, "dom0-core").unwrap();
+        st.promote_local(&c.id).unwrap();
+        assert_eq!(std::fs::read(live.join("thin-dom0.cpio.gz")).unwrap(), b"lift-built dom0");
+        // Unknown id still fails loudly.
+        assert!(matches!(st.promote_local("ffffff000000"), Err(StageError::NotFound(_))));
+    }
+
+    #[test]
+    fn guest_authored_asset_names_are_constrained() {
+        // The manifest is guest-authored via the outbox: separator/dot/reserved
+        // names must be refused before any path is joined.
+        let tmp = tempfile::tempdir().unwrap();
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let h = "0".repeat(64);
+        for bad in ["../escape", "a/b", "a\\b", ".hidden", "..", "SHA256SUMS", "KIND", "COMMIT",
+                    "SHA256SUMS.sig"] {
+            let src = tmp.path().join("src");
+            let _ = std::fs::remove_dir_all(&src);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join(SUMS), format!("{h}  {bad}\n")).unwrap();
+            let r = st.stage(&src, "dom0-core");
+            assert!(matches!(r, Err(StageError::BadManifest(_))), "{bad:?} accepted: {r:?}");
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+pub mod net_panel;
 pub mod staging_panel;
 pub mod widgets;
 
@@ -2278,6 +2279,15 @@ enum Mode {
         notes: Vec<String>,
         selected: usize,
     },
+    /// `[N]`etwork — dom0 WiFi: scan, join (on-screen PSK entry), renew
+    /// lease, wpa.log tail. Joins persist via wpa_cli save_config to the
+    /// STATE-VOLUME conf /init started wpa_supplicant with — no re-lift.
+    NetworkPanel {
+        nets: Vec<net_panel::ScanNet>,
+        notes: Vec<String>,
+        selected: usize,
+        psk: Option<net_panel::PskEntry>,
+    },
     /// `[n]ew` wizard. Collects id, base image (cycled via Tab through
     /// the images catalog), memory_mb, vcpus. Submit creates the
     /// instance and starts it via the daemon.
@@ -2651,9 +2661,18 @@ impl State {
     }
 
     fn handle_key(&mut self, k: KeyEvent) -> Option<Cmd> {
-        // Esc cancels overlay/prompt regardless of mode.
+        // Esc cancels overlay/prompt regardless of mode. One nuance: in the
+        // network panel's PSK entry, Esc cancels the ENTRY (back to the scan
+        // list), not the panel — a mistyped passphrase shouldn't eject the
+        // whole flow.
         if k.code == KeyCode::Esc {
-            self.mode = Mode::Normal;
+            if let Mode::NetworkPanel { psk, .. } = &mut self.mode
+                && psk.is_some()
+            {
+                *psk = None;
+            } else {
+                self.mode = Mode::Normal;
+            }
             return None;
         }
 
@@ -2731,6 +2750,83 @@ impl State {
                         None
                     }
                     _ => None,
+                }
+            }
+            Mode::NetworkPanel { nets, notes, selected, psk } => {
+                if let Some(entry) = psk.as_mut() {
+                    // PSK entry sub-mode: typing goes into the passphrase.
+                    match k.code {
+                        KeyCode::Enter => {
+                            let target = net_panel::ScanNet {
+                                ssid_display: entry.ssid_display.clone(),
+                                ssid_hex: entry.ssid_hex.clone(),
+                                signal: 0,
+                                secured: true,
+                                flags: String::new(),
+                            };
+                            let input = entry.input.clone();
+                            notes.extend(net_panel::join(&target, Some(&input)));
+                            *psk = None;
+                        }
+                        KeyCode::Backspace => { entry.input.pop(); }
+                        KeyCode::Char(c) => entry.input.push(c),
+                        _ => {}
+                    }
+                    None
+                } else {
+                    match k.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if *selected > 0 { *selected -= 1; }
+                            None
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *selected + 1 < nets.len() { *selected += 1; }
+                            None
+                        }
+                        KeyCode::PageUp => {
+                            *selected = selected.saturating_sub(10);
+                            None
+                        }
+                        KeyCode::PageDown => {
+                            if !nets.is_empty() {
+                                *selected = (*selected + 10).min(nets.len() - 1);
+                            }
+                            None
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('N') => {
+                            let (nets, mut fresh) = net_panel::scan();
+                            let mut kept = std::mem::take(notes);
+                            kept.append(&mut fresh);
+                            self.mode = Mode::NetworkPanel {
+                                nets, notes: kept, selected: 0, psk: None,
+                            };
+                            None
+                        }
+                        KeyCode::Char('l') => {
+                            notes.extend(net_panel::renew_lease());
+                            None
+                        }
+                        KeyCode::Enter => {
+                            if let Some(n) = nets.get(*selected) {
+                                if n.secured {
+                                    *psk = Some(net_panel::PskEntry {
+                                        ssid_display: n.ssid_display.clone(),
+                                        ssid_hex: n.ssid_hex.clone(),
+                                        input: String::new(),
+                                    });
+                                } else {
+                                    let n = n.clone();
+                                    notes.extend(net_panel::join(&n, None));
+                                }
+                            }
+                            None
+                        }
+                        KeyCode::Char('q') => {
+                            self.mode = Mode::Normal;
+                            None
+                        }
+                        _ => None,
+                    }
                 }
             }
             Mode::ConfirmQuit => {
@@ -3112,6 +3208,13 @@ impl State {
                 self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
                 None
             }
+            KeyCode::Char('N') => {
+                // dom0 WiFi panel: kick a scan on open; results fill in
+                // over a few seconds ([r] refreshes).
+                let (nets, notes) = net_panel::scan();
+                self.mode = Mode::NetworkPanel { nets, notes, selected: 0, psk: None };
+                None
+            }
             KeyCode::Char('M') => {
                 if let Some(d) = self.selected_domain() {
                     let domid = match handle_to_domid(&d.handle) {
@@ -3313,6 +3416,9 @@ fn render(f: &mut Frame, state: &mut State) {
         ),
         Mode::StagingPanel { entries, notes, selected } =>
             staging_panel::render(f, area, entries, notes, *selected),
+        Mode::NetworkPanel { nets, notes, selected, psk } =>
+            net_panel::render(f, area, nets, notes, *selected, psk.as_ref(),
+                              net_line(state)),
         Mode::Normal => {}
     }
 }
@@ -4171,6 +4277,18 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "S", " rescan outbox");
             push(&mut primary, "Esc", " close");
         }
+        Mode::NetworkPanel { psk, .. } => {
+            if psk.is_some() {
+                push(&mut primary, "Enter", " join");
+                push(&mut primary, "Esc", " cancel entry");
+            } else {
+                push(&mut primary, "↑/↓", " select");
+                push(&mut primary, "Enter", " join");
+                push(&mut primary, "r", "escan");
+                push(&mut primary, "l", " renew lease");
+                push(&mut primary, "Esc", " close");
+            }
+        }
         // Normal mode. The old footer laid thirteen keys out flat, which meant
         // [X]Kill sat next to [s]tart looking exactly as harmless — and left
         // a person with no idea which one they were supposed to want. Rank
@@ -4409,6 +4527,7 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
         key("b", "give it more or less memory"),
         key("n", "create a new guest"),
         key("H", "what hardware this host has, and who's using it"),
+        key("N", "WiFi — scan, join a network, renew the lease (dom0 radio)"),
         key("r", "refresh"),
         key("q", "quit the cockpit (it comes straight back)"),
         Line::raw(""),

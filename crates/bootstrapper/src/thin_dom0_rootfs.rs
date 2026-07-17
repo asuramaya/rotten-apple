@@ -160,7 +160,10 @@ impl RootfsSpec {
 /// interim exposure (operator ruling); the state-volume LUKS container is
 /// the eventual closer. See the mode-0600 write site in `build_rootfs`.
 pub fn render_wpa_supplicant_conf(networks: &[WifiNetwork]) -> String {
-    let mut out = String::from("ctrl_interface=/var/run/wpa_supplicant\n");
+    // update_config=1: the cockpit's [N] panel persists joins via
+    // `wpa_cli save_config`, which wpa_supplicant refuses without it.
+    let mut out = String::from(
+        "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n");
     for net in networks {
         if !psk_is_representable(&net.psk) {
             out.push_str("# skipped unrepresentable network\n");
@@ -882,7 +885,21 @@ fi
 # time after the PCI coldplug earlier in this script) — when credentials
 # are baked, give the netdev a bounded window to appear before falling
 # back to wired; a genuinely absent radio costs at most 5s, once.
-if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+# WiFi config precedence: the baked conf is the LIFT-TIME SEED; the state
+# volume carries the runtime truth the cockpit's [N] panel edits (wpa_cli
+# save_config writes back to the file wpa_supplicant was started with).
+# Seed once, then always prefer the state copy — a network joined at the
+# cockpit survives reboots without a re-lift.
+WPA_CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+if [ -f "$WPA_CONF" ] && [ -d /var/lib/rotten-apple ]; then
+    if [ ! -f /var/lib/rotten-apple/wpa_supplicant.conf ]; then
+        try "seed wifi config to state volume" \
+            cp /etc/wpa_supplicant/wpa_supplicant.conf /var/lib/rotten-apple/wpa_supplicant.conf
+    fi
+    [ -f /var/lib/rotten-apple/wpa_supplicant.conf ] && \
+        WPA_CONF=/var/lib/rotten-apple/wpa_supplicant.conf
+fi
+if [ -f "$WPA_CONF" ]; then
     _wlan_wait=0
     while [ "$_wlan_wait" -lt 5 ] && [ ! -e /sys/class/net/wlan0 ]; do
         sleep 1
@@ -890,12 +907,12 @@ if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
     done
 fi
 UPLINK=""
-if [ -e /sys/class/net/wlan0 ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+if [ -e /sys/class/net/wlan0 ] && [ -f "$WPA_CONF" ]; then
     UPLINK=wlan0
     _wpa_log=/var/log/wpa.log
     [ -d /var/lib/rotten-apple/log ] && _wpa_log=/var/lib/rotten-apple/log/wpa.log
-    stage "uplink: wlan0 (starting wpa_supplicant, background)"
-    (wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf \
+    stage "uplink: wlan0 (starting wpa_supplicant, conf $WPA_CONF, background)"
+    (wpa_supplicant -B -i wlan0 -c "$WPA_CONF" \
         </dev/null >"$_wpa_log" 2>&1) &
 else
     for _eth in /sys/class/net/eth*; do
@@ -2415,8 +2432,19 @@ mod tests {
         // sim's virtio-net, which surfaces as eth0 in this udev-less
         // dom0) — pin the conditional structure, not one host's outcome.
         let s = render_init_script();
-        assert!(s.contains("[ -e /sys/class/net/wlan0 ] && [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]"),
-                "uplink pick must require BOTH wlan0 AND a baked wpa_supplicant.conf: {s}");
+        assert!(s.contains("[ -e /sys/class/net/wlan0 ] && [ -f \"$WPA_CONF\" ]"),
+                "uplink pick must require BOTH wlan0 AND a wpa conf: {s}");
+        // State-volume persistence (cockpit [N] panel): the baked conf is
+        // seeded to the state volume ONCE, and the state copy — the file
+        // wpa_cli save_config writes back to — takes precedence forever
+        // after, so joins made at the cockpit survive reboots.
+        assert!(s.contains("seed wifi config to state volume"),
+                "baked conf must seed the state volume on first boot: {s}");
+        assert!(s.contains("WPA_CONF=/var/lib/rotten-apple/wpa_supplicant.conf"),
+                "state-volume copy must take precedence once present: {s}");
+        assert!(s.contains("-c \"$WPA_CONF\""),
+                "wpa_supplicant must start against $WPA_CONF (the state copy \
+                 when present), or save_config persists to the wrong file: {s}");
         assert!(s.contains("UPLINK=wlan0"), "wlan0 branch must set UPLINK=wlan0: {s}");
         assert!(s.contains("for _eth in /sys/class/net/eth*"),
                 "wired fallback must scan /sys/class/net/eth*: {s}");
@@ -2513,6 +2541,8 @@ mod tests {
 
         assert!(conf.starts_with("ctrl_interface=/var/run/wpa_supplicant\n"),
                 "conf must set ctrl_interface: {conf}");
+        assert!(conf.contains("update_config=1\n"),
+                "conf must allow wpa_cli save_config (cockpit [N] persistence): {conf}");
     }
 
     #[test]

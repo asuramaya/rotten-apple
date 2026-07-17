@@ -527,6 +527,42 @@ pub struct Profile {
     /// they may issue. Empty = permissive defaults (single-user laptop).
     #[serde(default, rename = "lease_policy")]
     pub lease_policy: LeasePolicy,
+    /// `[run]` — WHAT the guest runs once it boots (tenant requirement #1,
+    /// thread 9240b731). Absent = a plain domain, no command injected; the
+    /// pre-existing behaviour. Present = a cloud-init NoCloud seed is built
+    /// and attached at create so `instance_create` goes from "domain exists"
+    /// to "experiment running" with no manual step inside the guest.
+    #[serde(default)]
+    pub run: Option<Run>,
+}
+
+/// `[run]` — a command the guest executes on first boot, delivered via a
+/// cloud-init NoCloud seed disk (see `rotten-apple-cloudinit`). The guest
+/// must ship cloud-init (every Ubuntu cloud image does); a guest without it
+/// simply ignores the seed — the create still succeeds.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Run {
+    /// The command line, as an argv list (`["python", "train.py", "--fp16"]`).
+    /// A list, not a shell string, so arguments with spaces are unambiguous
+    /// and nothing is re-parsed by a shell unless the command itself is one.
+    pub command: Vec<String>,
+    /// Working directory for the command. Defaults to the run user's `$HOME`
+    /// when absent.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Environment variables set for the command. Deterministic order on the
+    /// wire (BTreeMap) so an identical `[run]` renders an identical seed —
+    /// which matters for Anubis's byte-identical co-witness re-runs.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// User to run the command as. Defaults to the cloud image's default
+    /// login (`ubuntu`) when absent.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Whether a non-zero exit should be surfaced. Reserved for the exit-event
+    /// wiring (tenant #5); recorded now so the manifest is forward-stable.
+    #[serde(default = "default_true")]
+    pub report_exit: bool,
 }
 
 impl Profile {

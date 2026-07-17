@@ -855,6 +855,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rotten-apple-cloudinit"
+version = "0.0.1"
+dependencies = [
+ "rotten-apple-manifest",
+ "tempfile",
+]
+
+[[package]]
 name = "rotten-apple-cockpit"
 version = "0.0.1"
 dependencies = [

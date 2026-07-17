@@ -365,6 +365,26 @@ fn is_readonly_mode(mode: &str) -> bool {
     mode == "ro" || mode == "read-only" || mode.starts_with("ro-")
 }
 
+/// The read-only DiskPlan for a cloud-init NoCloud seed (run-manifest-at-
+/// create, tenant #1), appended AFTER `existing_disk_count` disks so its
+/// vdev letter doesn't collide (device letters are positional). `seed_source`
+/// must be a BLOCK device on ThinDom0 — dom0 ships no qemu, so a raw *file*
+/// can't ride the Qdisk backend and must be loop-mounted first; the create
+/// path does that (metal). Kept pure + separate so the plan shape is tested
+/// even though the loop-mount is metal-verified.
+pub fn run_seed_disk_plan(seed_source: &str, existing_disk_count: usize) -> DiskPlan {
+    // Root is index 0 (xvda); extras are xvdb.. — so the next free letter is
+    // 'a' + existing_disk_count.
+    let letter = (b'a' + existing_disk_count as u8) as char;
+    DiskPlan {
+        source: seed_source.to_string(),
+        vdev: format!("xvd{letter}"),
+        readwrite: false, // cloud-init only reads the seed
+        format: DiskFormat::Raw,
+        backend: DiskBackend::Phy, // block device (loop-mounted file) — no qemu
+    }
+}
+
 fn default_bridge_name() -> String {
     default_bridge_name_from(std::path::Path::new("/sys/class/net"))
 }
@@ -1217,6 +1237,20 @@ mod tests {
         "#);
         let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
         assert_eq!(plan.display, DisplayPlan::None);
+    }
+
+    #[test]
+    fn run_seed_disk_plan_appends_readonly_after_existing() {
+        // Root only (1 disk): the seed becomes xvdb, read-only, raw block.
+        let d = run_seed_disk_plan("/dev/loop8", 1);
+        assert_eq!(d.vdev, "xvdb");
+        assert!(!d.readwrite, "cloud-init seed is read-only");
+        assert_eq!(d.format, DiskFormat::Raw);
+        assert_eq!(d.backend, DiskBackend::Phy);
+        assert_eq!(d.source, "/dev/loop8");
+        // Root + 2 extras (3 disks, xvda..xvdc): the seed lands at xvdd,
+        // never colliding with the outbox/guest-esp that precede it.
+        assert_eq!(run_seed_disk_plan("/dev/loop8", 3).vdev, "xvdd");
     }
 
     #[test]

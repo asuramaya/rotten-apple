@@ -19,6 +19,7 @@ members = [
     "crates/signing",
     "crates/staging",
     "crates/presenter",
+    "crates/cloudinit",
 ]
 
 [workspace.package]

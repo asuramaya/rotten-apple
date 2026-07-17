@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod enroll;
+mod submit;
 
 use rotten_apple_backend::HypervisorBackend;
 use rotten_apple_backend_xen::XenBackend;
@@ -116,6 +117,35 @@ enum Commands {
         /// Skip confirmations (the PIN/touch prompts still happen).
         #[arg(long)]
         yes: bool,
+    },
+
+    /// Submit boot assets from INSIDE the guest to dom0's staging outbox
+    /// (build-from-inside, #20). Writes the candidate with the torn-proof
+    /// protocol (assets + SHA256SUMS + KIND fsynced, COMMIT last); dom0's
+    /// cockpit scans it with [S] and the operator authorizes the promote
+    /// with a master-key signature. Needs sudo (mounts the outbox disk).
+    Submit {
+        /// Asset files (flat basenames become the candidate's asset names —
+        /// for a dom0-core update: vmlinuz, initrd.cpio.gz, …).
+        assets: Vec<PathBuf>,
+        /// Candidate kind label, e.g. "dom0-core" or "daemon:orchestratord".
+        #[arg(long, default_value = "dom0-core")]
+        kind: String,
+        /// Candidate directory name in the outbox. Default: the kind.
+        /// Resubmitting a label REPLACES that candidate wholesale.
+        #[arg(long)]
+        label: Option<String>,
+        /// Outbox block device. Default: /dev/disk/by-label/ra-outbox.
+        #[arg(long)]
+        device: Option<PathBuf>,
+        /// A pre-made SHA256SUMS.sig to ride along (the guest is a courier,
+        /// never a signer — verification is dom0's).
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Remove all prior submissions from the outbox first (the guest
+        /// cleans its own outbox; dom0 never writes here).
+        #[arg(long)]
+        clean: bool,
     },
 
     /// Operate on profile manifests.
@@ -408,6 +438,8 @@ fn main() -> ExitCode {
         },
         Commands::Enroll { dir, tier, number, application, yes } =>
             enroll::cmd_enroll(dir, tier, number, application, yes),
+        Commands::Submit { assets, kind, label, device, sig, clean } =>
+            submit::cmd_submit(assets, kind, label, device, sig, clean),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

@@ -13,6 +13,7 @@ pub mod actor;
 pub mod auth;
 pub mod dispatch;
 pub mod engine;
+pub mod lease;
 pub mod oneshot;
 pub mod platform;
 pub mod protocol;

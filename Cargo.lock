@@ -827,6 +827,7 @@ dependencies = [
  "libc",
  "rotten-apple-detect",
  "rotten-apple-manifest",
+ "rotten-apple-staging",
  "serde_json",
  "tempfile",
 ]
@@ -849,6 +850,7 @@ dependencies = [
  "rotten-apple-manifest",
  "rotten-apple-orchestratord",
  "rotten-apple-signing",
+ "rotten-apple-staging",
 ]
 
 [[package]]

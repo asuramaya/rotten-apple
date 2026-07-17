@@ -147,9 +147,15 @@ impl std::fmt::Display for EspStageError {
 }
 impl std::error::Error for EspStageError {}
 
-/// Copy xen.efi + dom0 kernel + dom0 rootfs onto the ESP and write the
-/// rendered xen.cfg beside them. Idempotent — plain overwrites; FAT has
-/// no atomic rename worth chasing and the files are only read at boot.
+/// Stage xen.efi + dom0 kernel + dom0 rootfs + the rendered xen.cfg onto
+/// the ESP via `rotten-apple-staging`'s promote path — the SAME
+/// hash-reverified temp+rename write build-from-inside uses, so there is
+/// exactly one code path that writes live boot assets (operator ruling,
+/// 2026-07-17). The candidate is assembled in a host temp dir, hashed into
+/// SHA256SUMS, staged (every asset verified against its own manifest), and
+/// promoted with a re-verify immediately before each write. Idempotent;
+/// vfat's rename is not guaranteed atomic, but verify-then-rename still
+/// strictly dominates the old blind `fs::copy`.
 pub fn stage_esp(
     inputs: &EspStageInputs,
     xen_cfg: &str,
@@ -163,25 +169,46 @@ pub fn stage_esp(
     ];
     if dry_run {
         for (src, name) in copies {
-            eprintln!("    [esp] would copy {} -> {}",
+            eprintln!("    [esp] would stage {} -> {} (hash-verified promote)",
                       src.display(), dir.join(name).display());
         }
         eprintln!("    [esp] would write {} ({} bytes)",
                   dir.join("xen.cfg").display(), xen_cfg.len());
         return Ok(());
     }
-    std::fs::create_dir_all(&dir).map_err(|e|
-        EspStageError(format!("mkdir {}: {e}", dir.display())))?;
+
+    let err = |step: &str, e: &dyn std::fmt::Display| EspStageError(format!("{step}: {e}"));
+
+    // Assemble the candidate under the ESP names. Unique per call, not
+    // just per process — parallel tests share one process.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work =
+        std::env::temp_dir().join(format!("ra-esp-stage-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let src_dir = work.join("candidate");
+    std::fs::create_dir_all(&src_dir).map_err(|e| err("mkdir candidate", &e))?;
     for (src, name) in copies {
-        let dst = dir.join(name);
-        std::fs::copy(src, &dst).map_err(|e| EspStageError(format!(
-            "copy {} -> {}: {e}", src.display(), dst.display())))?;
-        eprintln!("    [esp] {} -> {}", src.display(), dst.display());
+        std::fs::copy(src, src_dir.join(name))
+            .map_err(|e| err(&format!("copy {} into candidate", src.display()), &e))?;
     }
-    let cfg_path = dir.join("xen.cfg");
-    std::fs::write(&cfg_path, xen_cfg).map_err(|e|
-        EspStageError(format!("write {}: {e}", cfg_path.display())))?;
-    eprintln!("    [esp] xen.cfg -> {}", cfg_path.display());
+    std::fs::write(src_dir.join("xen.cfg"), xen_cfg)
+        .map_err(|e| err("write xen.cfg", &e))?;
+    rotten_apple_staging::write_sums(&src_dir).map_err(|e| err("hash candidate", &e))?;
+
+    // Stage → promote_local: the bare-metal lift is the trusted local
+    // context (docs/TRUST.md §6), so no signature is demanded here — the
+    // signature gate is the GUEST-submitted path's (staging::authorize).
+    let staging = rotten_apple_staging::Staging::new(work.join("pending"), &dir);
+    let cand = staging.stage(&src_dir, "dom0-core").map_err(|e| err("stage", &e))?;
+    staging.promote_local(&cand.id).map_err(|e| err("promote", &e))?;
+    let _ = std::fs::remove_dir_all(&work);
+
+    for (_, name) in copies {
+        eprintln!("    [esp] {} -> {} (verified)", name, dir.join(name).display());
+    }
+    eprintln!("    [esp] xen.cfg -> {} (verified)", dir.join("xen.cfg").display());
+    eprintln!("    [esp] candidate {} promoted via staging::promote_local", cand.id);
     Ok(())
 }
 

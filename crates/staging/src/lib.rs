@@ -303,6 +303,43 @@ impl Staging {
     }
 }
 
+/// Generate `SHA256SUMS` for every regular file in `dir` (excluding the
+/// staging bookkeeping names), write it into the dir, and return the
+/// content. Shared by everything that ASSEMBLES a candidate — the lift's
+/// ESP staging and the guest's `submit` tool — so the manifest format has
+/// exactly one producer. Names are the flat basenames `parse_sums` will
+/// re-validate on ingest.
+pub fn write_sums(dir: &Path) -> Result<String, StageError> {
+    let mut names = Vec::new();
+    for ent in std::fs::read_dir(dir).map_err(StageError::Io)?.flatten() {
+        if !ent.path().is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if [SUMS, SIG, KIND, COMMIT].contains(&name.as_str()) || name.starts_with('.') {
+            continue;
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(StageError::BadManifest("no assets to sum".into()));
+    }
+    names.sort();
+    let mut sums = String::new();
+    for name in &names {
+        sums.push_str(&format!("{}  {name}\n", sha256_file(&dir.join(name))?));
+    }
+    std::fs::write(dir.join(SUMS), &sums).map_err(StageError::Io)?;
+    Ok(sums)
+}
+
+/// The candidate id a given `SHA256SUMS` content maps to — what the
+/// cockpit's pending list will show. Exposed so the guest's `submit` tool
+/// can print the id the operator should expect (and sign for).
+pub fn candidate_id(sums: &str) -> String {
+    short_id(sums)
+}
+
 /// Short deterministic id: first 6 bytes of `sha256(SHA256SUMS)`, hex.
 fn short_id(sums: &str) -> String {
     let mut h = Sha256::new();
@@ -621,6 +658,26 @@ mod tests {
             let r = st.stage(&src, "dom0-core");
             assert!(matches!(r, Err(StageError::BadManifest(_))), "{bad:?} accepted: {r:?}");
         }
+    }
+
+    #[test]
+    fn write_sums_produces_stageable_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("vmlinuz"), b"kernel").unwrap();
+        std::fs::write(src.join("initrd.cpio.gz"), b"rootfs").unwrap();
+        std::fs::write(src.join(".hidden"), b"skip me").unwrap();
+        let sums = write_sums(&src).unwrap();
+        assert_eq!(sums.lines().count(), 2, "bookkeeping/dot names excluded");
+        // The manifest it writes must round-trip through stage() unchanged.
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let c = st.stage(&src, "dom0-core").unwrap();
+        assert_eq!(c.assets.len(), 2);
+        // Empty dir refuses.
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(matches!(write_sums(&empty), Err(StageError::BadManifest(_))));
     }
 
     #[test]

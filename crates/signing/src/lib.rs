@@ -20,12 +20,17 @@
 //! than none (false confidence), so Phase 1 does not reimplement the crypto.
 //! This is correct on the installer / build box, which ship OpenSSH.
 //!
-//! ## Phase 2 (later): dom0 has no ssh-keygen
+//! ## Phase 2 (shipped): [`verify_pure`] — dom0 has no ssh-keygen
 //! ThinDom0 ships dropbear, not OpenSSH, so the stage-verification path in dom0
-//! cannot shell here. That gets a pure-Rust SSHSIG verifier (`ed25519-dalek`
-//! is already a workspace dep) or a bundled binary, tested against the real
-//! enrolled `sk` key. The public API below is intended to stay stable across
-//! that swap — callers depend on [`verify`]/[`Verdict`], not on the mechanism.
+//! cannot shell here. [`sshsig`] is the pure-Rust SSHSIG verifier with the
+//! same contract ([`verify_pure`]/[`verify_file_pure`]), proven against a
+//! real YubiKey-produced sk signature (committed fixture) and cross-checked
+//! against OpenSSH as an oracle in both directions. dom0-side callers
+//! (the stage gate) use it; the shell path below remains for build-box /
+//! installer contexts where leaning on OpenSSH's own verifier is preferable.
+
+pub mod sshsig;
+pub use sshsig::{verify_file_pure, verify_pure};
 
 use std::io::Write;
 use std::path::Path;

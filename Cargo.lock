@@ -964,6 +964,8 @@ dependencies = [
 name = "rotten-apple-signing"
 version = "0.0.1"
 dependencies = [
+ "ed25519-dalek",
+ "sha2",
  "tempfile",
 ]
 

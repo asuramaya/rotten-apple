@@ -6,6 +6,10 @@ license.workspace = true
 description = "Release & stage signature verification (SSHSIG / FIDO2) for rotten-apple."
 
 [dependencies]
+# Phase 2 (src/sshsig.rs): pure-Rust SSHSIG verification for dom0. Both are
+# already in the workspace for the fabric chain — no new dependency surface.
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -12,7 +12,8 @@
 //! - **Transport-agnostic** — HOW the candidate arrives (an outbox vdisk the
 //!   guest writes, a shared artifact, …) and the panel UX live above this.
 //! - **Mechanism-agnostic about the signature** — it calls
-//!   `rotten-apple-signing`, whose dom0 verifier is Phase 2.
+//!   `rotten-apple-signing`'s pure-Rust Phase 2 verifier ([`verify_file_pure`]),
+//!   which runs in dom0 (dropbear-only, no ssh-keygen) and everywhere else.
 //! - **Inert until enrolled** — with no key pinned, [`Staging::authorize`]
 //!   returns [`Verdict::NoSignersPinned`] and promotes NOTHING. The
 //!   stage-from-inside path is simply unavailable until a key is enrolled; boot
@@ -25,7 +26,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rotten_apple_signing::{verify_file, Verdict, VerifyError, NS_STAGE};
+use rotten_apple_signing::{verify_file_pure, Verdict, VerifyError, NS_STAGE};
 use sha2::{Digest, Sha256};
 
 const SUMS: &str = "SHA256SUMS";
@@ -176,7 +177,7 @@ impl Staging {
     ) -> Result<Verdict, StageError> {
         let cand = self.get(id)?;
         let sums_path = self.pending_root.join(id).join(SUMS);
-        let verdict = verify_file(&sums_path, signature, allowed_signers, NS_STAGE)?;
+        let verdict = verify_file_pure(&sums_path, signature, allowed_signers, NS_STAGE)?;
         if let Verdict::Verified { .. } = verdict {
             self.promote(&cand)?;
             // Archive the signature next to the candidate (audit trail). Best

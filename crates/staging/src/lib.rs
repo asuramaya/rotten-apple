@@ -42,12 +42,15 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rotten_apple_signing::{verify_file_pure, Verdict, VerifyError, NS_STAGE};
+use rotten_apple_signing::{verify_file_pure, VerifyError, NS_STAGE};
+// Re-exported: callers (the cockpit panel) match on the authorize() verdict
+// without needing the signing crate as a direct dependency.
+pub use rotten_apple_signing::Verdict;
 use sha2::{Digest, Sha256};
 
-const SUMS: &str = "SHA256SUMS";
-const SIG: &str = "SHA256SUMS.sig";
-const KIND: &str = "KIND";
+pub const SUMS: &str = "SHA256SUMS";
+pub const SIG: &str = "SHA256SUMS.sig";
+pub const KIND: &str = "KIND";
 /// Subdirectory of the outbox filesystem holding candidate dirs.
 pub const OUTBOX_CANDIDATES: &str = "candidates";
 /// Empty marker the guest writes LAST; dom0 ignores candidate dirs without it.
@@ -149,6 +152,14 @@ impl Staging {
         for (name, _) in &assets {
             std::fs::copy(src_dir.join(name), dst.join(name)).map_err(StageError::Io)?;
         }
+        // Sidecar: a signature submitted WITH the candidate rides along. The
+        // guest is a courier, never a signer — carrying the signature is safe
+        // because verification (authorize) is what gates, and a signature is
+        // public data. Its presence saves the operator a manual file drop.
+        let sig_src = src_dir.join(SIG);
+        if sig_src.is_file() {
+            std::fs::copy(&sig_src, dst.join(SIG)).map_err(StageError::Io)?;
+        }
         Ok(Candidate { id, kind: kind.to_string(), assets })
     }
 
@@ -205,8 +216,13 @@ impl Staging {
         if let Verdict::Verified { .. } = verdict {
             self.promote(&cand)?;
             // Archive the signature next to the candidate (audit trail). Best
-            // effort — a failed archive must not undo a good promote.
-            let _ = std::fs::copy(signature, self.pending_root.join(id).join(SIG));
+            // effort — a failed archive must not undo a good promote. Skipped
+            // when the signature already IS the archive path (the courier'd
+            // sidecar): fs::copy onto itself truncates the file mid-read.
+            let archive = self.pending_root.join(id).join(SIG);
+            if signature != archive {
+                let _ = std::fs::copy(signature, &archive);
+            }
         }
         Ok(verdict)
     }
@@ -565,6 +581,38 @@ mod tests {
         let empty = tmp.path().join("outbox");
         std::fs::create_dir_all(empty.join(OUTBOX_CANDIDATES)).unwrap();
         assert!(st.scan_outbox(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn courier_signature_rides_with_the_candidate_and_authorizes() {
+        // The guest submits SHA256SUMS.sig WITH the candidate; stage()
+        // carries it into pending, and authorize() can consume it from
+        // there — including the same-path archive case, which must not
+        // corrupt the signature file.
+        if !have_ssh_keygen() { return; }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("thin-dom0.cpio.gz", b"guest-built dom0")]);
+        let (key, publine) = gen_key(tmp.path());
+        let signers = signers(tmp.path(), &publine, NS_STAGE);
+        // Sign the candidate's own SHA256SUMS and leave the .sig beside it,
+        // exactly as the guest's submit step would.
+        let sig = sign(&key, &src.join(SUMS), NS_STAGE);
+        assert_eq!(sig, src.join("SHA256SUMS.sig"));
+
+        let live = tmp.path().join("live");
+        let st = Staging::new(tmp.path().join("pending"), &live);
+        let c = st.stage(&src, "dom0-core").unwrap();
+        let carried = tmp.path().join("pending").join(&c.id).join(SIG);
+        assert!(carried.is_file(), "sidecar signature must ride into pending");
+
+        let sig_bytes = std::fs::read(&carried).unwrap();
+        let v = st.authorize(&c.id, &carried, &signers).unwrap();
+        assert!(matches!(v, Verdict::Verified { .. }));
+        assert_eq!(std::fs::read(live.join("thin-dom0.cpio.gz")).unwrap(), b"guest-built dom0");
+        // Same-path archive must leave the signature intact (audit trail).
+        assert_eq!(std::fs::read(&carried).unwrap(), sig_bytes,
+                   "archive-onto-itself must not corrupt the signature");
     }
 
     #[test]

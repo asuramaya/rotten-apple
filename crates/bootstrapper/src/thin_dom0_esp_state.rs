@@ -57,6 +57,7 @@ use std::process::Command;
 pub const ESP_RA_DIR: &str = "rotten-apple";
 pub const STATE_IMG_NAME: &str = "state.img";
 pub const GUEST_ESP_IMG_NAME: &str = "guest-esp.img";
+pub const OUTBOX_IMG_NAME: &str = "outbox.img";
 
 /// dom0's persistent state image. 384 MiB: logs are small, swtpm NVRAM is
 /// a few MiB per guest, the node key is 32 bytes. Sized to leave the ESP
@@ -65,11 +66,20 @@ pub const STATE_IMG_MB: u64 = 384;
 /// The guest's synthetic ESP. 128 MiB — FAT32 needs ~33 MiB minimum, and
 /// the real ESP's `\EFI\ubuntu\` + `\EFI\BOOT\` are ~22 MiB together.
 pub const GUEST_ESP_IMG_MB: u64 = 128;
+/// The build-from-inside outbox (#20): the guest writes candidate boot
+/// assets here; dom0 scans it read-only and stages committed candidates.
+/// 192 MiB holds one full dom0-core candidate (cpio ~105 MB + kernel
+/// ~15 MB + slack) while leaving the ESP (395 MiB free as of 2026-07-16)
+/// enough headroom for promote's temp+rename transient on the live copy.
+pub const OUTBOX_IMG_MB: u64 = 192;
 
 /// Marker file at the root of `state.img`. `/init` proves it mounted the
 /// right filesystem by testing for this — the same contract the removable
 /// debug volume uses, so one code path serves both.
 pub const STATE_MARKER: &str = ".rotten-apple-state";
+/// Marker at the root of `outbox.img` — same prove-the-mount contract, for
+/// both the guest (before submitting) and dom0's scan.
+pub const OUTBOX_MARKER: &str = ".rotten-apple-outbox";
 
 /// Loop devices `/init` binds the two images to. Fixed numbers rather than
 /// `losetup -f`: the guest manifest is rendered at *install* time and must
@@ -79,6 +89,8 @@ pub const STATE_MARKER: &str = ".rotten-apple-state";
 /// for the guest ESP (high, out of the way).
 pub const STATE_LOOP_DEV: &str = "/dev/loop0";
 pub const GUEST_ESP_LOOP_DEV: &str = "/dev/loop7";
+/// `loop6` for the outbox — beside the guest ESP at the top of the range.
+pub const OUTBOX_LOOP_DEV: &str = "/dev/loop6";
 
 #[derive(Debug)]
 pub struct EspStateError(pub String);
@@ -112,6 +124,11 @@ pub fn guest_esp_img_path(esp_mount: &Path) -> PathBuf {
     esp_mount.join(ESP_RA_DIR).join(GUEST_ESP_IMG_NAME)
 }
 
+/// Path of the build-from-inside outbox image on the ESP.
+pub fn outbox_img_path(esp_mount: &Path) -> PathBuf {
+    esp_mount.join(ESP_RA_DIR).join(OUTBOX_IMG_NAME)
+}
+
 /// vfat volume-id argument for `mkfs.vfat -i`: the fstab UUID with its
 /// dash removed. blkid renders a vfat volume id `0xB6D52FF2` back as
 /// "B6D5-2FF2", so this round-trips to the UUID the guest expects.
@@ -128,6 +145,7 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
     let dir = inputs.esp_mount.join(ESP_RA_DIR);
     let state = state_img_path(&inputs.esp_mount);
     let guest_esp = guest_esp_img_path(&inputs.esp_mount);
+    let outbox = outbox_img_path(&inputs.esp_mount);
 
     if dry_run {
         println!("    [esp-state] mkdir {}", dir.display());
@@ -144,6 +162,13 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
         } else {
             println!("    [esp-state] create {} ({} MiB vfat, uuid {})",
                      guest_esp.display(), GUEST_ESP_IMG_MB, inputs.esp_fs_uuid);
+        }
+        if outbox.exists() {
+            println!("    [esp-state] {} exists — KEPT (guest submissions)",
+                     outbox.display());
+        } else {
+            println!("    [esp-state] create {} ({} MiB ext4, marker {})",
+                     outbox.display(), OUTBOX_IMG_MB, OUTBOX_MARKER);
         }
         return Ok(());
     }
@@ -165,6 +190,14 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
         create_guest_esp_img(&guest_esp, inputs)?;
         println!("    [esp-state] created {} ({} MiB vfat, uuid {})",
                  guest_esp.display(), GUEST_ESP_IMG_MB, inputs.esp_fs_uuid);
+    }
+
+    if outbox.exists() {
+        println!("    [esp-state] {} already present — kept", outbox.display());
+    } else {
+        create_outbox_img(&outbox)?;
+        println!("    [esp-state] created {} ({} MiB ext4)",
+                 outbox.display(), OUTBOX_IMG_MB);
     }
     Ok(())
 }
@@ -204,6 +237,42 @@ fn create_state_img(path: &Path) -> Result<()> {
     let umounted = run("umount", &[&mnt.to_string_lossy()]);
     let _ = std::fs::remove_dir(&mnt);
     seeded.map_err(|e| EspStateError(format!("seed state.img: {e}")))?;
+    umounted?;
+    Ok(())
+}
+
+/// Preallocate + mkfs.ext4 + seed `candidates/` and the marker. Same
+/// preallocation rationale as `state.img`: the ESP's FAT entries for this
+/// file are written once, at creation, never at runtime.
+fn create_outbox_img(path: &Path) -> Result<()> {
+    run("fallocate", &["-l", &format!("{OUTBOX_IMG_MB}M"),
+                       &path.to_string_lossy()])
+        .or_else(|_| run("dd", &["if=/dev/zero",
+                                 &format!("of={}", path.display()),
+                                 "bs=1M",
+                                 &format!("count={OUTBOX_IMG_MB}"),
+                                 "status=none"]))?;
+    run("mkfs.ext4", &["-q", "-F", "-L", "ra-outbox", &path.to_string_lossy()])?;
+
+    let mnt = tempdir("ra-outbox")?;
+    run("mount", &["-o", "loop", &path.to_string_lossy(),
+                   &mnt.to_string_lossy()])?;
+    let seed = || -> std::io::Result<()> {
+        std::fs::create_dir_all(mnt.join("candidates"))?;
+        std::fs::write(mnt.join(OUTBOX_MARKER),
+            "rotten-apple build-from-inside outbox (#20).\n\
+             The guest writes candidate boot-asset sets under candidates/\n\
+             (<label>/{assets, SHA256SUMS, KIND, COMMIT} — COMMIT last,\n\
+             after fsync). dom0 scans read-only and stages committed\n\
+             candidates; promotion to the live ESP requires the operator's\n\
+             signature (rotten-apple-stage namespace). dom0 never writes\n\
+             here; the guest cleans up its own submissions.\n")?;
+        Ok(())
+    };
+    let seeded = seed();
+    let umounted = run("umount", &[&mnt.to_string_lossy()]);
+    let _ = std::fs::remove_dir(&mnt);
+    seeded.map_err(|e| EspStateError(format!("seed outbox.img: {e}")))?;
     umounted?;
     Ok(())
 }

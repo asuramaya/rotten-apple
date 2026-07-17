@@ -260,6 +260,22 @@ mode   = \"rw-exclusive\"
         crate::thin_dom0_esp_state::GUEST_ESP_IMG_NAME,
         crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV,
         crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV));
+
+    s.push_str(&format!(
+"\n# The build-from-inside OUTBOX (#20). /init loop-binds
+# <esp>/{}/{} to {}. The guest writes candidate boot-asset
+# sets under candidates/<label>/ (COMMIT marker last); dom0's cockpit scans
+# it read-only and stages committed candidates for operator authorization.
+# Appended LAST deliberately: extra-disk device letters are positional.
+[[storage.extra_disks]]
+kind   = \"block\"
+source = \"{}\"
+mode   = \"rw-exclusive\"
+",
+        crate::thin_dom0_esp_state::ESP_RA_DIR,
+        crate::thin_dom0_esp_state::OUTBOX_IMG_NAME,
+        crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV,
+        crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV));
     s
 }
 
@@ -479,6 +495,11 @@ mod tests {
         assert!(extras.iter().any(|s| s == crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV),
                 "guest needs the synthetic ESP loop device or it boots to an \
                  emergency shell: {extras:?}");
+        // The outbox must be LAST: extra-disk device letters are positional,
+        // and appending elsewhere silently shifts the guest's existing disks.
+        assert_eq!(extras.last().map(String::as_str),
+                   Some(crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV),
+                   "outbox disk must be appended last: {extras:?}");
     }
 
     #[test]
@@ -497,8 +518,10 @@ mod tests {
         let extras: Vec<String> = parsed.storage.extra_disks.iter()
             .filter_map(|d| d.source.clone())
             .collect();
-        assert_eq!(extras, vec![crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV.to_string()],
-                   "only the synthetic ESP when /boot is on root: {extras:?}");
+        assert_eq!(extras,
+                   vec![crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV.to_string(),
+                        crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV.to_string()],
+                   "only the synthetic ESP + outbox when /boot is on root: {extras:?}");
     }
 
     #[test]

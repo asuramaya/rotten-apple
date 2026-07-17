@@ -242,10 +242,11 @@ TMP_LOG=/tmp/init.log
 # `losetup -f`: the guest manifest is rendered at INSTALL time and must name
 # a device that will exist at BOOT time. ThinDom0 is a closed world — dom0
 # creates every loop device on this system — so fixed numbers cannot collide.
-# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
-# a test pins the pair together.
+# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV,
+# OUTBOX_LOOP_DEV}; a test pins the set together.
 STATE_LOOP=/dev/loop0
 GUEST_ESP_LOOP=/dev/loop7
+OUTBOX_LOOP=/dev/loop6
 
 stage() {
     msg="[init] $*"
@@ -443,6 +444,22 @@ mount_esp_state() {
         fi
     else
         stage "ESP has no rotten-apple/guest-esp.img (guest will not create)"
+    fi
+
+    # The build-from-inside outbox (#20). Same degrade-quietly contract as
+    # the guest ESP: no outbox means the guest can't SUBMIT candidates, but
+    # dom0 boots and the guest runs — the manifest names this device, so an
+    # unbound loop6 fails only the outbox disk's attach, loudly, in
+    # cockpit-stderr.log.
+    if [ -f /esp/rotten-apple/outbox.img ]; then
+        ensure_loop_node "$OUTBOX_LOOP" 6
+        if losetup "$OUTBOX_LOOP" /esp/rotten-apple/outbox.img 2>/dev/null; then
+            stage "outbox bound: $OUTBOX_LOOP -> outbox.img"
+        else
+            stage "FAIL  losetup $OUTBOX_LOOP (guest cannot submit candidates)"
+        fi
+    else
+        stage "ESP has no rotten-apple/outbox.img (guest cannot submit candidates)"
     fi
     return 0
 }
@@ -1862,6 +1879,22 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
     ));
 
+    // 5b. The signing trust root. Embedded at COMPILE time from the repo's
+    // release-signing/allowed_signers, so the pinned keys travel inside the
+    // lift binary itself — tampering with the trust root means rebuilding
+    // the binary, not editing a file the lift happens to read. dom0's stage
+    // gate (staging::authorize → signing::verify_file_pure) verifies against
+    // this copy. Empty/comment-only = verification stays inert (see
+    // crates/signing docs).
+    std::fs::write(
+        etc_dir.join("allowed_signers"),
+        include_str!("../../../release-signing/allowed_signers"),
+    )
+    .map_err(|e| RootfsError::Step {
+        step: "write allowed_signers", detail: e.to_string(),
+    })?;
+    log("bake", format!("→ {}/allowed_signers (stage-gate trust root)", etc_dir.display()));
+
     // 5d. wpa_supplicant.conf — only when the host harvested at least one
     // known WiFi network at plan time. Absent file = /init's uplink picker
     // falls through to the first wired interface (see render_init_script).
@@ -2125,13 +2158,16 @@ mod tests {
         // device that /init binds at BOOT time. If these two ever drift,
         // libxl fails the domain create with a bare "does not exist" and
         // nothing in the codebase explains why. Pin them together.
-        use crate::thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
+        use crate::thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV, OUTBOX_LOOP_DEV};
         let s = render_init_script();
         assert!(s.contains(&format!("STATE_LOOP={STATE_LOOP_DEV}")),
                 "/init's STATE_LOOP must equal thin_dom0_esp_state::STATE_LOOP_DEV");
         assert!(s.contains(&format!("GUEST_ESP_LOOP={GUEST_ESP_LOOP_DEV}")),
                 "/init's GUEST_ESP_LOOP must equal \
                  thin_dom0_esp_state::GUEST_ESP_LOOP_DEV — the manifest names it");
+        assert!(s.contains(&format!("OUTBOX_LOOP={OUTBOX_LOOP_DEV}")),
+                "/init's OUTBOX_LOOP must equal \
+                 thin_dom0_esp_state::OUTBOX_LOOP_DEV — the manifest names it");
     }
 
     #[test]

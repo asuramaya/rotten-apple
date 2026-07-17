@@ -865,6 +865,7 @@ dependencies = [
  "rotten-apple-instances",
  "rotten-apple-manifest",
  "rotten-apple-orchestratord",
+ "rotten-apple-staging",
  "serde_json",
 ]
 

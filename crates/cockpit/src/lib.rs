@@ -24,6 +24,7 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+pub mod staging_panel;
 pub mod widgets;
 
 use daemon_client::{DaemonClient, DaemonError, DaemonTransport};
@@ -2156,6 +2157,14 @@ enum Mode {
     /// the user confirms — i.e. the opposite of `state.boot_mode`.
     #[allow(clippy::enum_variant_names)]
     ConfirmBootMode { target: BootMode },
+    /// `[S]taging — pending guest-built boot-asset candidates (#20).
+    /// Opened with a fresh outbox scan; [a] authorizes the selected
+    /// candidate (signature-gated promote), [r] rejects, [S] rescans.
+    StagingPanel {
+        entries: Vec<staging_panel::Entry>,
+        notes: Vec<String>,
+        selected: usize,
+    },
     /// `[n]ew` wizard. Collects id, base image (cycled via Tab through
     /// the images catalog), memory_mb, vcpus. Submit creates the
     /// instance and starts it via the daemon.
@@ -2404,6 +2413,12 @@ impl State {
     fn new(config: CockpitConfig) -> Self {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
+        // Build-from-inside (#20): ingest whatever the guest left in the
+        // outbox before the first frame. Gated on the dom0 marker inside —
+        // a no-op on a dev box; ~ms on a real ThinDom0. Results land in
+        // staging.log (what the sim's STAGING-VERIFY greps) and the [S]
+        // panel shows them on demand.
+        staging_panel::startup_scan();
         // First-run welcome: shown once per user account. The marker file
         // is checked here so a fresh launch on a new login lands on the
         // welcome overlay; subsequent launches skip straight to Normal.
@@ -2549,6 +2564,50 @@ impl State {
                         Some(Cmd::Stop { handle: h, force: true })
                     }
                     _ => { self.mode = Mode::Normal; None }
+                }
+            }
+            Mode::StagingPanel { entries, notes, selected } => {
+                match k.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if *selected > 0 { *selected -= 1; }
+                        None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < entries.len() { *selected += 1; }
+                        None
+                    }
+                    KeyCode::Char('S') | KeyCode::Char('s') => {
+                        // Rescan the outbox (blocking; mount+scan+umount is
+                        // fast, and this is an explicit operator act).
+                        let (entries, notes) = staging_panel::scan_and_list();
+                        self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
+                        None
+                    }
+                    KeyCode::Char('a') => {
+                        // Authorize: verify the candidate's signature against
+                        // the baked trust root, promote on success. All the
+                        // trust logic lives in staging_panel/rotten-apple-
+                        // staging; this arm only refreshes the view.
+                        if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
+                            let mut notes = std::mem::take(notes);
+                            notes.push(staging_panel::authorize_entry(&id));
+                            let entries = staging_panel::list_pending();
+                            let selected = (*selected).min(entries.len().saturating_sub(1));
+                            self.mode = Mode::StagingPanel { entries, notes, selected };
+                        }
+                        None
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
+                            let mut notes = std::mem::take(notes);
+                            notes.push(staging_panel::reject_entry(&id));
+                            let entries = staging_panel::list_pending();
+                            let selected = (*selected).min(entries.len().saturating_sub(1));
+                            self.mode = Mode::StagingPanel { entries, notes, selected };
+                        }
+                        None
+                    }
+                    _ => None,
                 }
             }
             Mode::ConfirmQuit => {
@@ -2918,6 +2977,13 @@ impl State {
                 self.mode = Mode::ConfirmPromote;
                 None
             }
+            KeyCode::Char('S') => {
+                // Boot-asset staging (#20): scan the guest's outbox, then
+                // open the panel over whatever pending candidates exist.
+                let (entries, notes) = staging_panel::scan_and_list();
+                self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
+                None
+            }
             KeyCode::Char('M') => {
                 if let Some(d) = self.selected_domain() {
                     let domid = match handle_to_domid(&d.handle) {
@@ -3117,6 +3183,8 @@ fn render(f: &mut Frame, state: &mut State) {
             f, area, id_input, known_bases, *base_idx,
             memory_options, *memory_idx, vcpu_options, *vcpu_idx, *focus,
         ),
+        Mode::StagingPanel { entries, notes, selected } =>
+            staging_panel::render(f, area, entries, notes, *selected),
         Mode::Normal => {}
     }
 }
@@ -3928,6 +3996,13 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Enter", " create + start");
             push(&mut primary, "Esc", " cancel");
         }
+        Mode::StagingPanel { .. } => {
+            push(&mut primary, "↑/↓", " select");
+            push(&mut primary, "a", "uthorize (verify + promote)");
+            push(&mut primary, "r", "eject");
+            push(&mut primary, "S", " rescan outbox");
+            push(&mut primary, "Esc", " close");
+        }
         // Normal mode. The old footer laid thirteen keys out flat, which meant
         // [X]Kill sat next to [s]tart looking exactly as harmless — and left
         // a person with no idea which one they were supposed to want. Rank
@@ -3974,6 +4049,7 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             dim_push(&mut secondary, "↑/↓", " select");
             dim_push(&mut secondary, "n", "ew guest");
             dim_push(&mut secondary, "H", "ost info");
+            dim_push(&mut secondary, "S", "taging");
             dim_push(&mut secondary, "r", "efresh");
             dim_push(&mut secondary, "q", "uit");
             if !secondary.is_empty() { secondary.push(Span::raw("  ")); }

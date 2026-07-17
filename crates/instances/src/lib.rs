@@ -129,6 +129,12 @@ pub struct InstanceEntry {
     /// fresh instance off a base image.
     #[serde(default)]
     pub parent:     Option<String>,
+    /// The osiris agent id that created this instance (owner attribution,
+    /// tenant #7). Makes `instance list` a who-holds-what ledger and gives an
+    /// abandoned domain a name. `None` for instances created before the field
+    /// existed, or by a caller that supplied no identity.
+    #[serde(default)]
+    pub owner:      Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -250,6 +256,9 @@ pub struct NewInstanceParams {
     pub memory_mb:  u64,
     pub vcpus:      u32,
     pub ephemeral:  bool,
+    /// Creating agent's osiris id, stamped onto the instance (tenant #7).
+    /// None = anonymous (a hand-run CLI with no identity supplied).
+    pub owner:      Option<String>,
 }
 
 impl NewInstanceParams {
@@ -262,7 +271,14 @@ impl NewInstanceParams {
             memory_mb: DEFAULT_MEMORY_MB,
             vcpus: DEFAULT_VCPUS,
             ephemeral: false,
+            owner: None,
         }
+    }
+
+    /// Stamp the creating agent's identity onto the instance.
+    pub fn with_owner(mut self, owner: Option<String>) -> Self {
+        self.owner = owner;
+        self
     }
 }
 
@@ -331,6 +347,7 @@ pub fn create_instance_in(
         created_at: now_rfc3339(),
         ephemeral:  p.ephemeral,
         parent:     None,
+        owner:      p.owner.clone(),
     };
 
     if dry_run {
@@ -375,6 +392,9 @@ pub fn fork_instance_in(
         created_at: now_rfc3339(),
         ephemeral:  false,
         parent:     Some(parent_id.into()),
+        // A fork inherits its parent's owner — a co-witness clone belongs to
+        // whoever spawned the lineage until re-attributed.
+        owner:      parent.owner.clone(),
     };
 
     if dry_run {
@@ -701,6 +721,7 @@ mod tests {
             created_at: "2026-05-05T16:00:00Z".into(),
             ephemeral: false,
             parent: None,
+            owner: None,
         }
     }
 
@@ -715,6 +736,28 @@ mod tests {
         assert_eq!(back.instances[0].id, "alpha");
         assert_eq!(back.instances[1].id, "beta");
         assert_eq!(back.instances[0].memory_mb, 4096);
+    }
+
+    #[test]
+    fn owner_attribution_builds_and_round_trips() {
+        // The builder stamps the creating agent id (tenant #7).
+        let p = NewInstanceParams::new("sw-eval", "ubuntu-24.04")
+            .with_owner(Some("agent:soundwave".into()));
+        assert_eq!(p.owner.as_deref(), Some("agent:soundwave"));
+        // And it survives the registry's TOML round-trip so `instance list`
+        // reads as a who-holds-what ledger across restarts.
+        let mut e = sample_entry("sw-eval");
+        e.owner = Some("agent:soundwave".into());
+        let mut reg = InstanceRegistry::default();
+        reg.upsert(e);
+        let back: InstanceRegistry =
+            toml::from_str(&toml::to_string(&reg).unwrap()).unwrap();
+        assert_eq!(back.instances[0].owner.as_deref(), Some("agent:soundwave"));
+        // A pre-owner registry entry (no owner key) still loads — None.
+        let legacy = "[[instance]]\nid=\"x\"\nbase_image=\"b\"\noverlay=\"o\"\n\
+                      memory_mb=1024\nvcpus=1\ncreated_at=\"t\"\n";
+        let r: InstanceRegistry = toml::from_str(legacy).unwrap();
+        assert_eq!(r.instances[0].owner, None);
     }
 
     #[test]

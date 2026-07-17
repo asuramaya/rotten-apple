@@ -1321,6 +1321,9 @@ fn cmd_instance_new(
         memory_mb: memory.unwrap_or(rotten_apple_instances::DEFAULT_MEMORY_MB),
         vcpus:     vcpus .unwrap_or(rotten_apple_instances::DEFAULT_VCPUS),
         ephemeral,
+        // A hand-run CLI create carries the OSIRIS_AGENT_ID if the shell has
+        // one (the fleet sets it), else anonymous — owner attribution #7.
+        owner: std::env::var("OSIRIS_AGENT_ID").ok().filter(|s| !s.is_empty()),
     };
 
     let entry = match create_instance(p, dry_run) {

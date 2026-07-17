@@ -1601,6 +1601,7 @@ fn create_instance_then_start(
         memory_mb,
         vcpus,
         ephemeral: false,
+        owner: None,
     };
     let entry = match create_instance(p, false) {
         Ok(e) => e,
@@ -1616,6 +1617,7 @@ fn create_instance_then_start(
                         memory_mb,
                         vcpus,
                         ephemeral: false,
+                        owner: None,
                     };
                     match create_instance(retry, false) {
                         Ok(e) => e,

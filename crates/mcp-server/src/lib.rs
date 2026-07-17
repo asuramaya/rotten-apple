@@ -361,12 +361,18 @@ fn handle_instance_create<U: UpstreamClient>(
         Err(msg) => return McpResponse::err(INVALID_PARAMS, msg, None, id),
     };
 
+    // Owner attribution (tenant #7): the creating osiris agent stamps its id
+    // so `instance list` reads as a who-holds-what ledger. Optional — a bare
+    // client that omits it creates an anonymous instance.
+    let owner = args.get("owner").and_then(|v| v.as_str()).map(str::to_string);
+
     let params = NewInstanceParams {
         id: instance_id.clone(),
         base_image: base_image.clone(),
         memory_mb,
         vcpus,
         ephemeral,
+        owner: owner.clone(),
     };
 
     let entry = match create_instance(params, false) {
@@ -383,6 +389,7 @@ fn handle_instance_create<U: UpstreamClient>(
                 memory_mb,
                 vcpus,
                 ephemeral,
+                owner: owner.clone(),
             }, false) {
                 Ok(entry) => entry,
                 Err(e) => return McpResponse::ok(tool_error_text(format!(
@@ -522,6 +529,10 @@ pub fn tool_list() -> Vec<Tool> {
                         "type": "boolean",
                         "default": false,
                         "description": "Whether the instance should be marked ephemeral in the registry.",
+                    },
+                    "owner": {
+                        "type": "string",
+                        "description": "Your osiris agent id, stamped as the instance owner so `instance_list` reads as a who-holds-what ledger and an abandoned domain has a name. Omit for an anonymous instance.",
                     }
                 },
                 "required": ["id", "base_image"],

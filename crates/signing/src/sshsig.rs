@@ -316,6 +316,14 @@ fn parse_signers(content: &str) -> Vec<SignerEntry> {
     content.lines().filter_map(parse_signer_line).collect()
 }
 
+/// Test hook for the enroll module: how many lines of `content` this
+/// verifier actually keeps. The enrollment rebuild asserts none of its
+/// output is dropped by the fail-closed parsing rules.
+#[cfg(test)]
+pub(crate) fn parse_signers_for_test(content: &str) -> usize {
+    parse_signers(content).len()
+}
+
 fn parse_signer_line(line: &str) -> Option<SignerEntry> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {

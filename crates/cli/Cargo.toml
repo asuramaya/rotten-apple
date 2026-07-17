@@ -23,3 +23,4 @@ rotten-apple-instances     = { path = "../instances" }
 rotten-apple-orchestratord = { path = "../orchestratord" }
 rotten-apple-fabric        = { path = "../fabric" }
 rotten-apple-dom0-memd     = { path = "../dom0-memd" }
+rotten-apple-signing       = { path = "../signing" }

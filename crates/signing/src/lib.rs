@@ -29,6 +29,7 @@
 //! (the stage gate) use it; the shell path below remains for build-box /
 //! installer contexts where leaning on OpenSSH's own verifier is preferable.
 
+pub mod enroll;
 pub mod sshsig;
 pub use sshsig::{verify_file_pure, verify_pure};
 

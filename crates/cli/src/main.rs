@@ -9,6 +9,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod enroll;
+
 use rotten_apple_backend::HypervisorBackend;
 use rotten_apple_backend_xen::XenBackend;
 use rotten_apple_bootstrapper::boot_mode;
@@ -86,6 +88,34 @@ enum Commands {
         /// fixed /init into a previously-staged cpio without a rebuild.
         #[arg(long, value_name = "PATH")]
         emit_init: Option<PathBuf>,
+    },
+
+    /// Enroll a signing identity into the release/stage trust root
+    /// (release-signing/allowed_signers). Walks tier choice (hardware
+    /// FIDO2 / software ed25519 / none), generates the key, REBUILDS the
+    /// trust root from every on-disk .pub (never appends), and closes
+    /// with a sign→verify round-trip through both verifiers. The key is
+    /// an AUTHORING credential: no tier ever gates booting.
+    Enroll {
+        /// Signing directory holding the key handles + allowed_signers.
+        #[arg(long, default_value = "release-signing")]
+        dir: PathBuf,
+        /// Trust posture. Prompted interactively when omitted.
+        #[arg(long, value_enum)]
+        tier: Option<enroll::Tier>,
+        /// Identity number to enroll. Default: max existing + 1 (numbers
+        /// are identity history — gaps from revoked keys are never
+        /// reused). Re-using an existing number REPLACES that pin.
+        #[arg(long)]
+        number: Option<u32>,
+        /// FIDO2 application (RP ID) for the hardware tier. Default:
+        /// ssh:<user>-master-<n> — numbered so credentials read
+        /// distinctly when browsing the device.
+        #[arg(long)]
+        application: Option<String>,
+        /// Skip confirmations (the PIN/touch prompts still happen).
+        #[arg(long)]
+        yes: bool,
     },
 
     /// Operate on profile manifests.
@@ -376,6 +406,8 @@ fn main() -> ExitCode {
             Some(path) => cmd_emit_init(&path),
             None => cmd_lift(!execute && !grub_only, grub_only),
         },
+        Commands::Enroll { dir, tier, number, application, yes } =>
+            enroll::cmd_enroll(dir, tier, number, application, yes),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

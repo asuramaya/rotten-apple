@@ -968,6 +968,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rotten-apple-staging"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "rotten-apple-signing",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

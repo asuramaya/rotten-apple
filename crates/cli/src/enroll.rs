@@ -48,6 +48,7 @@ pub enum Tier {
 
 pub fn cmd_enroll(
     dir: PathBuf,
+    signers_out: PathBuf,
     tier: Option<Tier>,
     number: Option<u32>,
     application: Option<String>,
@@ -55,6 +56,9 @@ pub fn cmd_enroll(
 ) -> ExitCode {
     println!("rotten-apple enroll — signing-identity enrollment");
     println!("--------------------------------------------------");
+    println!("key home:   {} (handles + .pub, outside every repo)", dir.display());
+    println!("trust root: {} (the repo's only signing artifact)", signers_out.display());
+    println!();
     println!("The key you enroll here is an AUTHORING credential: it signs");
     println!("releases (-release) and authorizes dom0 boot-asset promotions");
     println!("(-stage). It never gates booting or running — with no key the");
@@ -94,10 +98,18 @@ pub fn cmd_enroll(
         eprintln!("enroll: create {}: {e}", dir.display());
         return ExitCode::from(2);
     }
-    // The never-commit-handles rule travels with the directory.
+    // The never-commit-key-material rule travels with the directory —
+    // defensive only (the key home lives outside git by doctrine).
     let gi = dir.join(".gitignore");
     if !gi.exists() {
         let _ = std::fs::write(&gi, core::gitignore_content());
+    }
+    if let Some(parent) = signers_out.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("enroll: create {}: {e}", parent.display());
+        return ExitCode::from(2);
     }
 
     let n = number.unwrap_or_else(|| core::next_free_number(&dir));
@@ -166,9 +178,9 @@ pub fn cmd_enroll(
         return ExitCode::from(1);
     }
 
-    // REBUILD the trust root from every .pub on disk (never append).
-    let signers_path = dir.join(core::SIGNERS_FILE);
-    match core::rebuild_allowed_signers(&dir) {
+    // REBUILD the trust root from every .pub in the key home (never append).
+    let signers_path = signers_out;
+    match core::rebuild_allowed_signers(&dir, &signers_path) {
         Ok(content) => {
             if let Err(e) = std::fs::write(&signers_path, content) {
                 eprintln!("enroll: write {}: {e}", signers_path.display());
@@ -219,8 +231,11 @@ pub fn cmd_enroll(
     println!("  1. DEPLOY: the dom0 trust root is embedded at BUILD time —");
     println!("     rebuild the binaries and re-run the lift so dom0's baked");
     println!("     /etc/rotten-apple/allowed_signers carries this pin.");
-    println!("  2. COMMIT: allowed_signers is meant to be committed; the");
-    println!("     id_ra_master_* handles are gitignored and never committed.");
+    println!("  2. COMMIT: allowed_signers is meant to be committed — it is the");
+    println!("     ONLY signing artifact a repo carries. The key home (handles +");
+    println!("     .pub) stays outside every repo; never copy key files into a");
+    println!("     working tree. Other repos re-derive their own allowed_signers");
+    println!("     from the same key home (namespaces do role separation).");
     if tier == Tier::Hardware {
         println!("  3. BACKUPS: enroll every physical backup key the same way");
         println!("     (multi-enrollment — any one signs, revoke one by removing");

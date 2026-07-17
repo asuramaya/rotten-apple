@@ -98,9 +98,14 @@ enum Commands {
     /// with a sign→verify round-trip through both verifiers. The key is
     /// an AUTHORING credential: no tier ever gates booting.
     Enroll {
-        /// Signing directory holding the key handles + allowed_signers.
-        #[arg(long, default_value = "release-signing")]
-        dir: PathBuf,
+        /// Fleet key home holding the handles + .pub files — OUTSIDE every
+        /// repo. Default: ~/.ssh/asuramaya-master.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The trust-root file to (re)write — the ONLY signing artifact a
+        /// repo carries; each pin line embeds the full public key.
+        #[arg(long, default_value = "release-signing/allowed_signers")]
+        signers_out: PathBuf,
         /// Trust posture. Prompted interactively when omitted.
         #[arg(long, value_enum)]
         tier: Option<enroll::Tier>,
@@ -442,8 +447,11 @@ fn main() -> ExitCode {
             Some(path) => cmd_emit_init(&path),
             None => cmd_lift(!execute && !grub_only, grub_only),
         },
-        Commands::Enroll { dir, tier, number, application, yes } =>
-            enroll::cmd_enroll(dir, tier, number, application, yes),
+        Commands::Enroll { dir, signers_out, tier, number, application, yes } =>
+            enroll::cmd_enroll(
+                dir.unwrap_or_else(rotten_apple_signing::enroll::default_key_home),
+                signers_out, tier, number, application, yes,
+            ),
         Commands::Submit { assets, kind, label, device, sig, clean } =>
             submit::cmd_submit(assets, kind, label, device, sig, clean),
         Commands::Manifest { action } => match action {

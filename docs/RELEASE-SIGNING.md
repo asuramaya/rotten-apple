@@ -16,19 +16,34 @@ Four keys, each enrolled as a distinct FIDO2 credential (they cannot be cloned;
 multi-enrollment is the backup model — see TRUST.md §5). For each key, plugged
 in:
 
+Prefer the wizard — it numbers identities, rebuilds the trust root from every
+`.pub`, and round-trips each key through both verifiers:
+
 ```sh
-# n = 1..4, one per physical key
+rotten-apple enroll --tier hardware        # per key, n auto-assigned
+```
+
+By hand, the equivalent (n = 1..4, one per physical key):
+
+```sh
 ssh-keygen -t ed25519-sk -O resident -O verify-required \
-  -f release-signing/id_ra_master -C "ra-master-<n>"   # touch when it blinks
+  -O "application=ssh:asuramaya-master-<n>" \
+  -f ~/.ssh/asuramaya-master/id_asuramaya_master_<n> \
+  -C "ra-master-<n>"                       # touch when it blinks
 ```
 
 - `-O resident` — the credential lives on the key; regenerate the local handle
   on any machine with `ssh-keygen -K`. The key is the secret, not the file.
 - `-O verify-required` — every signature needs a physical touch.
 
-Collect each key's `.pub` into `release-signing/allowed_signers`, one line per
-key (see that file's header for the exact format). Commit it. It gets baked into
-dom0's cpio and shipped in the installer — that is the pinned trust root.
+**Key home doctrine (2026-07-17):** the identity — handles AND `.pub` files —
+lives ONLY in `~/.ssh/asuramaya-master/`, outside every repo (it is the
+fleet-shared master identity; per-repo namespaces do role separation). A repo
+commits nothing but its own `allowed_signers`: each pin line embeds the full
+public key, so no `.pub` copies are needed, and no working tree ever holds a
+key file that `git clean -fdx` could destroy. The trust root is rebuilt from
+the key home by `rotten-apple enroll` (never appended by hand), committed, and
+baked into dom0's cpio at lift time — that is the pinned trust root.
 
 Keep backup discipline: enroll all four, store per-service recovery codes
 offline. Losing every key = losing signing authority permanently.
@@ -39,7 +54,7 @@ For the installer (#14), the lift binary, or an update artifact:
 
 ```sh
 sha256sum dist/* > dist/SHA256SUMS
-ssh-keygen -Y sign -f release-signing/id_ra_master \
+ssh-keygen -Y sign -f ~/.ssh/asuramaya-master/id_asuramaya_master_1 \
   -n rotten-apple-release dist/SHA256SUMS          # touch
 gh release upload vX.Y.Z dist/SHA256SUMS dist/SHA256SUMS.sig dist/*
 ```
@@ -61,19 +76,22 @@ mandatory the moment a key is enrolled and a release ships a `.sig`.
 
 ## 4. Authorize a dom0 boot-asset stage (namespace: `rotten-apple-stage`)
 
-The build-from-inside path (TRUST.md §7, task #20). Signing happens **on dom0**,
-reviewed on the cockpit panel — the key never enters a guest:
+The build-from-inside path (TRUST.md §7, task #20), as built. dom0 ships
+dropbear — no ssh-keygen there; verification is the pure-Rust verifier against
+the baked trust root (`/etc/rotten-apple/allowed_signers`), and the signature
+travels as a courier sidecar. The key never enters a guest:
 
 ```sh
-# dom0 side, after the guest pushes {cpio, SHA256SUMS} via RestageBootAssets:
-#   1. dom0 stages to a pending area, recomputes + confirms the hash
-#   2. dom0 shows the digest on the cockpit panel
-#   3. operator touches the dom0-owned key; dom0 runs:
-ssh-keygen -Y sign -f /etc/rotten-apple/release-signing/id_ra_master \
-  -n rotten-apple-stage /var/lib/rotten-apple/pending/SHA256SUMS
-ssh-keygen -Y verify -f /etc/rotten-apple/release-signing/allowed_signers \
-  -I rotten-apple -n rotten-apple-stage \
-  -s .../SHA256SUMS.sig < .../SHA256SUMS      # gate the promote pending→live
+# 1. guest: write the candidate to the outbox vdisk (torn-proof, COMMIT last)
+rotten-apple submit --kind boot-assets --label mybuild dist/*
+#    it prints the candidate id + the SHA256SUMS content
+# 2. operator, on any machine holding a master key: sign that SHA256SUMS
+ssh-keygen -Y sign -f ~/.ssh/asuramaya-master/id_asuramaya_master_1 \
+  -n rotten-apple-stage SHA256SUMS             # touch
+#    then resubmit with the sidecar: rotten-apple submit ... --sig SHA256SUMS.sig
+# 3. dom0 cockpit: [S] panel scans the outbox, stages to pending;
+#    [a]uthorize verifies the sig against the baked root and promotes
+#    pending → live ESP. Fail-closed: no valid sig, no promote.
 ```
 
 ## 5. Enroll a mesh node (namespace: `rotten-apple-enroll`) — endgame
@@ -91,6 +109,9 @@ when the mesh expansion lands.
 - Namespaces are enforced at verify time (`-n`) — a `rotten-apple-release`
   signature will not verify as a `rotten-apple-stage` authorization, and vice
   versa. This is what stops cross-role replay.
-- The private key is never in the repo. Only `release-signing/allowed_signers`
-  (public keys) is committed. `id_ra_master` is a handle to an on-key resident
-  credential; treat it as non-secret but there is no reason to commit it.
+- No key file is ever in any repo. Only `release-signing/allowed_signers`
+  (public pins) is committed. The `id_asuramaya_master_<n>` handles in the key
+  home reference on-key resident credentials — non-secret in themselves (the
+  key is the secret), regenerable from any enrolled hardware key with
+  `ssh-keygen -K`, and kept out of working trees so no git operation can
+  touch them.

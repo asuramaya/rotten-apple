@@ -1,9 +1,6 @@
-# Key handles / private references produced by `ssh-keygen -t ed25519-sk`.
-# These reference the on-key resident credential; the SIGNING key material
-# never leaves the YubiKey, so these are low-sensitivity — but there is no
-# reason to commit them. Only allowed_signers (public keys) is tracked.
-id_ra_master*
-# Public halves ARE committed — they are the source of truth the enroll
-# tool rebuilds allowed_signers from, and the canonical upstream other
-# repos (the pills) sync their pins from.
-!id_ra_master_*.pub
+# No key material of any kind lives in this repo. The master identity —
+# handles AND .pub files — lives in the fleet key home, ~/.ssh/asuramaya-master
+# (outside every working tree; see docs/TRUST.md). This repo tracks ONLY
+# allowed_signers: each pin line embeds the full public key, so nothing else
+# is needed. Defensive catch-all in case a key file ever lands here:
+id_*

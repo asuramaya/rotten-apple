@@ -301,6 +301,12 @@ enum Commands {
         dead_band_mb: u64,
         #[arg(long, default_value_t = 2)]
         tick_secs: u64,
+        /// Directory of create-in-flight reservation files (#17). The
+        /// governor sums active reservations into its floor and suppresses
+        /// shrink while any is held, so a guest create can't race a dom0
+        /// balloon-down. Empty string disables the channel.
+        #[arg(long, default_value = rotten_apple_dom0_memd::DEFAULT_RESERVATIONS_DIR)]
+        reservations_dir: String,
     },
 }
 
@@ -477,11 +483,11 @@ fn main() -> ExitCode {
         Commands::Dom0Memd {
             steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
             shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
-            tick_secs,
+            tick_secs, reservations_dir,
         } => cmd_dom0_memd(
             steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
             shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
-            tick_secs),
+            tick_secs, reservations_dir),
     }
 }
 
@@ -492,12 +498,18 @@ fn main() -> ExitCode {
 fn cmd_dom0_memd(
     steady_mb: u64, max_mb: u64, per_guest_mb: u64, grow_below_avail_mb: u64,
     shrink_above_avail_mb: u64, headroom_mb: u64, step_mb: u64,
-    dead_band_mb: u64, tick_secs: u64,
+    dead_band_mb: u64, tick_secs: u64, reservations_dir: String,
 ) -> ExitCode {
     let cfg = rotten_apple_dom0_memd::GovernorConfig {
         steady_mb, max_mb, per_guest_mb, grow_below_avail_mb,
         shrink_above_avail_mb, headroom_mb, step_mb, dead_band_mb,
         tick: std::time::Duration::from_secs(tick_secs),
+        // Empty string → disable the reservation channel.
+        reservations_dir: if reservations_dir.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(reservations_dir))
+        },
     };
     match rotten_apple_dom0_memd::run(cfg) {
         Ok(()) => ExitCode::SUCCESS,

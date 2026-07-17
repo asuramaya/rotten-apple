@@ -6,8 +6,9 @@ license.workspace = true
 description = "Xen backend for rotten-apple — implements HypervisorBackend via libxl FFI."
 
 [dependencies]
-rotten-apple-backend  = { path = "../backend" }
-rotten-apple-manifest = { path = "../manifest" }
+rotten-apple-backend   = { path = "../backend" }
+rotten-apple-manifest  = { path = "../manifest" }
+rotten-apple-dom0-memd = { path = "../dom0-memd" }
 libc = "0.2"
 
 [build-dependencies]

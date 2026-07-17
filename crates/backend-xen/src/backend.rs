@@ -150,6 +150,14 @@ impl HypervisorBackend for XenBackend {
         };
 
         eprintln!("create_guest {}: calling libxl_domain_create_new", plan.name);
+        // Reserve dom0 headroom for the duration of the create (#17): the
+        // libxl call allocates grant tables + xenstore nodes in dom0 before
+        // the new domain is countable in `xl list`, and dom0-memd's 2s poll
+        // could otherwise be mid-shrink. The guard is held across the call
+        // and released (file removed) when it drops at the end of this scope;
+        // a TTL backstops a crash. Best-effort — never gates the create.
+        let _mem_reservation =
+            rotten_apple_dom0_memd::reserve_for_create(&plan.name);
         let mut domid: u32 = 0;
         // SAFETY: raw_ctx is live; owned.raw_mut() is a fully-populated
         // libxl_domain_config we just built; ao_how/aop_console_how NULL
@@ -165,7 +173,8 @@ impl HypervisorBackend for XenBackend {
             )
         };
         eprintln!("create_guest {}: libxl_domain_create_new rc={rc}", plan.name);
-        // owned drops here regardless — dispose is required.
+        // owned + _mem_reservation drop here regardless — dispose is required,
+        // and the reservation is released once the create has returned.
         if rc != 0 {
             crate::forensics::dump_create_failure(
                 &plan.name, rc, &plan, config_json.as_deref());

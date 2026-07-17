@@ -37,9 +37,26 @@
 //! past the `dom0_mem=...,max:` ceiling the hypervisor was booted with.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Default directory for create-in-flight reservation files. On the state
+/// volume so it shares dom0's persistent home; a tmpfs fallback is fine too
+/// (reservations are transient by nature).
+pub const DEFAULT_RESERVATIONS_DIR: &str = "/var/lib/rotten-apple/reservations";
+
+/// dom0-side RAM a guest CREATE transiently needs before it appears in
+/// `xl list` (grant tables + xenstore + an HVM qemu device model). The
+/// create path reserves this so the governor holds — and never shrinks —
+/// dom0 across the libxl call, closing the race the 2s poll otherwise loses.
+pub const CREATE_RESERVATION_MB: u64 = 256;
+
+/// Backstop lifetime for a create reservation: if the creating process dies
+/// between reserving and releasing, the file expires rather than pinning
+/// dom0's floor forever. Comfortably longer than any real create.
+pub const CREATE_RESERVATION_TTL: Duration = Duration::from_secs(90);
 
 /// Tunable governor policy. All memory values are MiB.
 ///
@@ -48,7 +65,7 @@ use std::time::Duration;
 /// cmdline by `bootstrapper::thin_dom0` (keep them in sync — the governor
 /// clamps to `max_mb`, but if it exceeds the hypervisor's ceiling the balloon
 /// grow simply fails and is logged).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GovernorConfig {
     /// Resting target; dom0 is never ballooned below this (plus reservation).
     pub steady_mb: u64,
@@ -79,6 +96,12 @@ pub struct GovernorConfig {
     pub dead_band_mb: u64,
     /// Poll/adjust interval.
     pub tick: Duration,
+    /// Where guest-create reservations are dropped. The governor sums the
+    /// active (non-expired) ones into its floor each tick, so a create in
+    /// flight lifts — and pins — dom0's size before the new domain shows up
+    /// in `xl list`. `None` disables the channel (creates then race the
+    /// poll, the pre-#17 behaviour).
+    pub reservations_dir: Option<PathBuf>,
 }
 
 impl Default for GovernorConfig {
@@ -93,6 +116,7 @@ impl Default for GovernorConfig {
             step_mb: 256,
             dead_band_mb: 128,
             tick: Duration::from_secs(2),
+            reservations_dir: Some(PathBuf::from(DEFAULT_RESERVATIONS_DIR)),
         }
     }
 }
@@ -143,33 +167,45 @@ impl MemSample {
     }
 }
 
+/// dom0's minimum safe size (UNCLAMPED by the ceiling) given the live guest
+/// census and any create-in-flight reservation. The higher of the configured
+/// resting size and dom0's actual unreclaimable footprint (used memory plus
+/// phantom CMA plus headroom), then `per_guest_mb` per running guest and the
+/// transient create reservation added on top. The used-based term is what
+/// makes a RAM-rooted dom0 (initramfs tmpfs is the root filesystem) safe to
+/// govern: a floor that undercuts `used` is a suicide order the balloon driver
+/// executes (OOM deadlock, sim 2026-07-14). Returned unclamped so
+/// [`audit_headroom`] can see when the true floor exceeds the ceiling.
+pub fn raw_floor(
+    cfg: &GovernorConfig,
+    sample: MemSample,
+    guests: u64,
+    reservation_mb: u64,
+) -> u64 {
+    let used = sample.total_mb.saturating_sub(sample.available_mb);
+    cfg.steady_mb
+        .max(used
+            .saturating_add(sample.cma_total_mb)
+            .saturating_add(cfg.headroom_mb))
+        .saturating_add(guests.saturating_mul(cfg.per_guest_mb))
+        .saturating_add(reservation_mb)
+}
+
 /// The entire policy, as a pure function so it can be exhaustively tested
 /// without touching `/proc` or `xl`. Returns the next dom0 memory target in
 /// MiB, or `None` to hold (the move would be within the dead-band).
+///
+/// `reservation_mb` is the summed create-in-flight reservation (see
+/// [`read_active_reservations`]). It lifts the floor AND suppresses any
+/// shrink while non-zero: a create must never race a dom0 balloon-down.
 pub fn decide_target(
     cfg: &GovernorConfig,
     sample: MemSample,
     guests: u64,
     current_mb: u64,
+    reservation_mb: u64,
 ) -> Option<u64> {
-    let reserve = guests.saturating_mul(cfg.per_guest_mb);
-    // The floor is the configured resting size OR dom0's actual unreclaimable
-    // footprint plus headroom — whichever is HIGHER — plus the per-guest
-    // reservation, capped at the ceiling. The used-based term is what makes a
-    // RAM-rooted dom0 (initramfs tmpfs is the root filesystem) safe to
-    // govern: a floor that undercuts `used` is a suicide order, and the sim
-    // proved the balloon driver executes it (OOM deadlock, 2026-07-14).
-    let used = sample.total_mb.saturating_sub(sample.available_mb);
-    // CMA is a phantom: free to meminfo, forbidden to unmovable kernel
-    // allocations, and skipped by the balloon driver. dom0's real minimum
-    // is what it uses + what CMA hoards + headroom — undercut that and
-    // order-0 allocations OOM while MemAvailable reads a gigabyte.
-    let floor = cfg.steady_mb
-        .max(used
-            .saturating_add(sample.cma_total_mb)
-            .saturating_add(cfg.headroom_mb))
-        .saturating_add(reserve)
-        .min(cfg.max_mb);
+    let floor = raw_floor(cfg, sample, guests, reservation_mb).min(cfg.max_mb);
 
     // Watermark nudge around the current size — absolute MiB thresholds,
     // never percentages (a percent of a shrinking denominator approves its
@@ -177,7 +213,11 @@ pub fn decide_target(
     let mut desired = current_mb;
     if sample.available_mb < cfg.grow_below_avail_mb {
         desired = current_mb.saturating_add(cfg.step_mb);
-    } else if sample.available_mb > cfg.shrink_above_avail_mb {
+    } else if sample.available_mb > cfg.shrink_above_avail_mb && reservation_mb == 0 {
+        // Shrink only when NO create is in flight. Reclaiming dom0's memory
+        // out from under a domain create is the exact race #17 closes — the
+        // libxl call needs grant-table + xenstore headroom that a concurrent
+        // balloon-down would strip mid-flight.
         desired = current_mb.saturating_sub(cfg.step_mb);
     }
 
@@ -191,6 +231,131 @@ pub fn decide_target(
     } else {
         Some(desired)
     }
+}
+
+/// The settled-floor headroom audit (#17): a warning ONLY when dom0 has done
+/// everything the policy permits and is still short — a state the governor
+/// cannot fix, only the operator can. Call once dom0's size has settled.
+/// Returns `None` when healthy. Two failure modes:
+///   * **Pinned at the ceiling under pressure** — grown to `max_mb` and still
+///     below the grow watermark. Raise `max_mb`, shed a guest, or give dom0
+///     more of the machine.
+///   * **Reservation unsatisfiable** — a create's required floor exceeds the
+///     ceiling, so the create runs with less dom0 headroom than intended.
+pub fn audit_headroom(
+    cfg: &GovernorConfig,
+    sample: MemSample,
+    guests: u64,
+    current_mb: u64,
+    reservation_mb: u64,
+) -> Option<String> {
+    let required = raw_floor(cfg, sample, guests, reservation_mb);
+    if reservation_mb > 0 && required > cfg.max_mb {
+        return Some(format!(
+            "create reservation {reservation_mb}M needs dom0 at {required}M but the \
+             ceiling is {}M — the create runs {}M short of its intended headroom",
+            cfg.max_mb,
+            required - cfg.max_mb,
+        ));
+    }
+    let pinned_at_ceiling = current_mb.saturating_add(cfg.step_mb) > cfg.max_mb;
+    if pinned_at_ceiling && sample.available_mb < cfg.grow_below_avail_mb {
+        return Some(format!(
+            "dom0 pinned at the {}M ceiling with only {}M available (grow watermark \
+             {}M) — memory-starved at its limit; raise max_mb or shed guests",
+            cfg.max_mb, sample.available_mb, cfg.grow_below_avail_mb,
+        ));
+    }
+    None
+}
+
+/// One create-in-flight reservation, released when dropped. Hold it across
+/// the libxl create call; its removal (or TTL expiry, if the process dies)
+/// lets the governor reclaim.
+#[must_use = "the reservation is released as soon as this guard is dropped"]
+pub struct Reservation {
+    path: PathBuf,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write a reservation of `mb` MiB into `dir`, valid for `ttl`. Best-effort:
+/// on any I/O failure returns the error and the caller proceeds unreserved
+/// (a reservation is protection, never a create gate). `id` names the file so
+/// a caller can make it recognisable in the dir; it is sanitised to a flat
+/// name.
+pub fn reserve(dir: &Path, id: &str, mb: u64, ttl: Duration) -> io::Result<Reservation> {
+    std::fs::create_dir_all(dir)?;
+    let expires = now_epoch().saturating_add(ttl.as_secs());
+    let safe: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{safe}.res"));
+    // Content: "<mb> <expires_epoch>". Trivial, greppable, forward-safe.
+    std::fs::write(&path, format!("{mb} {expires}\n"))?;
+    Ok(Reservation { path })
+}
+
+/// Reserve dom0 headroom for a guest create using the well-known dir and
+/// defaults. Best-effort — returns `None` (unprotected, create proceeds) if
+/// the reservation can't be written. Hold the returned guard across the
+/// create call.
+pub fn reserve_for_create(name: &str) -> Option<Reservation> {
+    reserve(
+        Path::new(DEFAULT_RESERVATIONS_DIR),
+        &format!("create-{name}"),
+        CREATE_RESERVATION_MB,
+        CREATE_RESERVATION_TTL,
+    )
+    .ok()
+}
+
+/// Sum the active (non-expired) reservations in `dir`, in MiB, and sweep away
+/// any expired files. Malformed/expired entries contribute 0. A missing dir
+/// is 0 (the channel is simply unused). `now` is unix-epoch seconds.
+pub fn read_active_reservations(dir: &Path, now: u64) -> u64 {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return 0,
+    };
+    let mut total = 0u64;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("res") {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            match parse_reservation(&content) {
+                Some((mb, expires)) if expires > now => total = total.saturating_add(mb),
+                // Expired or malformed → reclaim the file so a crashed writer
+                // can't leak a permanent floor bump.
+                _ => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Parse a reservation file body `"<mb> <expires_epoch>"`.
+fn parse_reservation(s: &str) -> Option<(u64, u64)> {
+    let mut it = s.split_whitespace();
+    let mb = it.next()?.parse::<u64>().ok()?;
+    let expires = it.next()?.parse::<u64>().ok()?;
+    Some((mb, expires))
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Parse `/proc/meminfo` text into a [`MemSample`] (kB fields → MiB). Returns
@@ -307,11 +472,22 @@ pub fn run(cfg: GovernorConfig) -> io::Result<()> {
         cfg.grow_below_avail_mb, cfg.shrink_above_avail_mb, cfg.headroom_mb,
         cfg.step_mb, cfg.tick,
     );
+    if let Some(dir) = &cfg.reservations_dir {
+        eprintln!("[dom0-memd] create-in-flight reservations: {}", dir.display());
+    }
     let mut prev_total: Option<u64> = None;
+    let mut last_audit: Option<String> = None;
     loop {
         let sample = read_sample()?;
         let guests = read_guest_count();
         let current = sample.total_mb;
+        // Create-in-flight reservations lift (and pin) the floor before the
+        // new domain is countable in `xl list`.
+        let reservation_mb = cfg
+            .reservations_dir
+            .as_deref()
+            .map(|d| read_active_reservations(d, now_epoch()))
+            .unwrap_or(0);
         // Never command a moving actuator. The balloon takes time to reach a
         // target and `xl mem-set N` lands MemTotal ~200 MiB below N (the
         // target counts kernel reservations, MemTotal doesn't) — stepping
@@ -339,11 +515,29 @@ pub fn run(cfg: GovernorConfig) -> io::Result<()> {
             sleep(cfg.tick);
             continue;
         }
-        if let Some(target) = decide_target(&cfg, sample, guests, current) {
+
+        // Settled-floor headroom audit: warn (once per distinct message) when
+        // the governor has run out of room to help.
+        let audit = audit_headroom(&cfg, sample, guests, current, reservation_mb);
+        if audit != last_audit {
+            if let Some(msg) = &audit {
+                eprintln!("[dom0-memd] AUDIT: {msg}");
+            } else if last_audit.is_some() {
+                eprintln!("[dom0-memd] AUDIT: cleared — dom0 has adequate headroom again");
+            }
+            last_audit = audit;
+        }
+
+        if let Some(target) = decide_target(&cfg, sample, guests, current, reservation_mb) {
             let dir = if target > current { "grow" } else { "shrink" };
+            let held = if reservation_mb > 0 {
+                format!(", {reservation_mb}M reserved")
+            } else {
+                String::new()
+            };
             match set_dom0_target(target) {
                 Ok(()) => eprintln!(
-                    "[dom0-memd] {dir} {current}->{target} MiB (avail {}M, cma {}M, {guests} guest(s))",
+                    "[dom0-memd] {dir} {current}->{target} MiB (avail {}M, cma {}M, {guests} guest(s){held})",
                     sample.available_mb, sample.cma_total_mb,
                 ),
                 Err(e) => eprintln!("[dom0-memd] set target {target} failed: {e}"),
@@ -392,10 +586,10 @@ mod tests {
         // used(470) + cma(1100) + headroom(512) = 2082.
         let s = MemSample { available_mb: 2000, total_mb: 2470, cma_total_mb: 1100, cma_free_mb: 900 };
         // Slack (2000 > 768) wants a shrink to 2214, but the floor wins:
-        assert_eq!(decide_target(&c, s, 0, 2470), Some(2214));
+        assert_eq!(decide_target(&c, s, 0, 2470, 0), Some(2214));
         // ...and once at the floor, no further shrink is issued.
         let s2 = MemSample { available_mb: 1700, total_mb: 2170, cma_total_mb: 1100, cma_free_mb: 900 };
-        assert_eq!(decide_target(&c, s2, 0, 2170), None);
+        assert_eq!(decide_target(&c, s2, 0, 2170, 0), None);
     }
 
     #[test]
@@ -415,7 +609,7 @@ mod tests {
         // dom0 booted at 1536 with tons free (>30% avail) → shrink a step.
         let c = cfg();
         let s = sample(1400, 1536); // ~91% available
-        assert_eq!(decide_target(&c, s, 0, 1536), Some(1536 - c.step_mb));
+        assert_eq!(decide_target(&c, s, 0, 1536, 0), Some(1536 - c.step_mb));
     }
 
     #[test]
@@ -423,10 +617,10 @@ mod tests {
         let c = cfg();
         // At 1152 with slack, one step down would be 896 but the floor is 1024.
         let s = sample(1000, 1152);
-        assert_eq!(decide_target(&c, s, 0, 1152), Some(1024));
+        assert_eq!(decide_target(&c, s, 0, 1152, 0), Some(1024));
         // Already at the floor with slack → nothing to do.
         let s2 = sample(950, 1024);
-        assert_eq!(decide_target(&c, s2, 0, 1024), None);
+        assert_eq!(decide_target(&c, s2, 0, 1024, 0), None);
     }
 
     #[test]
@@ -437,16 +631,16 @@ mod tests {
         // 973+512 = 1485 — pressure relief jumps straight to safe headroom
         // instead of trickling 256 MiB per tick while the OOM killer works.
         let s = sample(51, 1024);
-        assert_eq!(decide_target(&c, s, 0, 1024), Some(1485));
+        assert_eq!(decide_target(&c, s, 0, 1024, 0), Some(1485));
     }
 
     #[test]
     fn pressure_growth_capped_at_max() {
         let c = cfg();
         let s = sample(100, 4096); // low avail at the ceiling
-        assert_eq!(decide_target(&c, s, 0, 4096), None); // already max, can't grow
+        assert_eq!(decide_target(&c, s, 0, 4096, 0), None); // already max, can't grow
         let s2 = sample(100, 3968);
-        assert_eq!(decide_target(&c, s2, 0, 3968), Some(4096)); // grow clamps to max
+        assert_eq!(decide_target(&c, s2, 0, 3968, 0), Some(4096)); // grow clamps to max
     }
 
     #[test]
@@ -457,7 +651,7 @@ mod tests {
         // 1024 steady), floor = 1448 + 2*256 = 1960 → forced grow with no
         // watermark pressure at all (600 sits mid-band).
         let s = sample(600, 1536);
-        assert_eq!(decide_target(&c, s, 2, 1536), Some(1960));
+        assert_eq!(decide_target(&c, s, 2, 1536, 0), Some(1960));
     }
 
     #[test]
@@ -465,7 +659,7 @@ mod tests {
         let c = cfg();
         // 20 guests would want 1024 + 20*256, but the ceiling is 4096.
         let s = sample(100, 1024);
-        assert_eq!(decide_target(&c, s, 20, 1024), Some(4096));
+        assert_eq!(decide_target(&c, s, 20, 1024, 0), Some(4096));
     }
 
     #[test]
@@ -473,7 +667,7 @@ mod tests {
         let mut c = cfg();
         c.step_mb = 64; // smaller than the 128 dead-band
         let s = sample(1000, 1152); // slack → would shrink 64, below dead-band
-        assert_eq!(decide_target(&c, s, 0, 1152), None);
+        assert_eq!(decide_target(&c, s, 0, 1152, 0), None);
     }
 
     #[test]
@@ -484,7 +678,7 @@ mod tests {
         // floor (1036+512 = 1548) sits within the dead-band of current, so
         // no move is issued.
         let s = sample(500, 1536);
-        assert_eq!(decide_target(&c, s, 0, 1536), None);
+        assert_eq!(decide_target(&c, s, 0, 1536, 0), None);
     }
 
     #[test]
@@ -496,13 +690,13 @@ mod tests {
         // Heavy working set, slack watermark: used = 2048-800 = 1248 →
         // floor = 1760; the 256-step shrink to 1792 stays above it.
         let heavy = sample(800, 2048);
-        assert_eq!(decide_target(&c, heavy, 0, 2048), Some(1792));
+        assert_eq!(decide_target(&c, heavy, 0, 2048, 0), Some(1792));
         // At 1792 the same working set leaves 544 available (mid-band → no
         // nudge) and the floor (1760) sits within the dead-band of current →
         // HOLD. The old percent policy read this exact shape as "21% free,
         // keep waiting" while forks starved.
         let heavy2 = sample(544, 1792);
-        assert_eq!(decide_target(&c, heavy2, 0, 1792), None);
+        assert_eq!(decide_target(&c, heavy2, 0, 1792, 0), None);
     }
 
     #[test]
@@ -536,5 +730,120 @@ scratch                                      7   512     1     -b----       0.1
     #[test]
     fn available_pct_zero_total_is_slack() {
         assert_eq!(sample(0, 0).available_pct(), 100);
+    }
+
+    // --- #17: create-in-flight reservation + settled-floor audit -----------
+
+    #[test]
+    fn reservation_lifts_the_floor_and_forces_grow() {
+        let c = cfg();
+        // Comfortable dom0, mid-band availability, no guests yet — but a
+        // create is in flight reserving 256M. used = 1536-600 = 936,
+        // used+headroom = 1448 (beats steady 1024), +256 reserve = 1704 →
+        // forced grow with no watermark pressure, exactly like a new guest.
+        let s = sample(600, 1536);
+        assert_eq!(decide_target(&c, s, 0, 1536, 256), Some(1704));
+    }
+
+    #[test]
+    fn reservation_suppresses_shrink() {
+        let c = cfg();
+        // Slack availability (> 768) would normally reclaim a step. With a
+        // create in flight the shrink is SUPPRESSED — reclaiming dom0 out
+        // from under a libxl create is the race #17 closes.
+        let s = sample(1000, 1400);
+        // Without a reservation: shrink toward floor.
+        assert!(matches!(decide_target(&c, s, 0, 1400, 0), Some(t) if t < 1400));
+        // With one: hold (floor 512+... < current, watermark shrink gated off).
+        assert_eq!(decide_target(&c, s, 0, 1400, 256), None);
+    }
+
+    #[test]
+    fn reservation_reclaimed_after_release_allows_shrink_again() {
+        // The reservation only holds while active; once summed to 0 the
+        // governor reclaims normally. (Covered structurally by the pair
+        // above; this documents the intended lifecycle.)
+        let c = cfg();
+        let s = sample(1000, 1400);
+        assert_eq!(decide_target(&c, s, 0, 1400, 0), Some(1400 - c.step_mb));
+    }
+
+    #[test]
+    fn audit_flags_pinned_at_ceiling_under_pressure() {
+        let c = cfg();
+        // At the ceiling with availability below the grow watermark: the
+        // governor has grown as far as it can and dom0 is still starved.
+        let s = sample(100, 4096);
+        let msg = audit_headroom(&c, s, 0, 4096, 0).expect("should warn");
+        assert!(msg.contains("ceiling"), "{msg}");
+        // Same pressure but room to grow → no audit (the governor will act).
+        assert_eq!(audit_headroom(&c, sample(100, 3200), 0, 3200, 0), None);
+        // At the ceiling but NOT under pressure → healthy.
+        assert_eq!(audit_headroom(&c, sample(900, 4096), 0, 4096, 0), None);
+    }
+
+    #[test]
+    fn audit_flags_unsatisfiable_reservation() {
+        let c = cfg();
+        // A create reserves 256M but dom0's real floor (used-heavy) already
+        // needs more than the ceiling: used = 3900-100 = 3800, +headroom 512
+        // = 4312, +256 = 4568 > 4096. The create runs short of headroom.
+        let s = sample(100, 3900);
+        let msg = audit_headroom(&c, s, 0, 3900, 256).expect("should warn");
+        assert!(msg.contains("reservation"), "{msg}");
+        assert!(msg.contains("short"), "{msg}");
+    }
+
+    #[test]
+    fn reservation_file_roundtrip_and_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Nothing pinned yet.
+        assert_eq!(read_active_reservations(dir, 1000), 0);
+        // Write one valid 300s from now.
+        let r = reserve(dir, "create-user-desktop", 256, Duration::from_secs(300)).unwrap();
+        // now=100 → active (expires ~ now_epoch()+300, well ahead); use a
+        // now in the past relative to write time so it's certainly active.
+        assert_eq!(read_active_reservations(dir, 1), 256);
+        // A far-future `now` treats it as expired AND sweeps the file.
+        assert_eq!(read_active_reservations(dir, u64::MAX), 0);
+        assert!(read_active_reservations(dir, 1) == 0, "expired file was swept");
+        // Dropping the guard is a no-op now (file already gone) and safe.
+        drop(r);
+    }
+
+    #[test]
+    fn reservation_guard_releases_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        {
+            let _r = reserve(dir, "create-x", 128, Duration::from_secs(300)).unwrap();
+            assert_eq!(read_active_reservations(dir, 1), 128);
+        } // guard dropped here
+        assert_eq!(read_active_reservations(dir, 1), 0, "drop removed the file");
+    }
+
+    #[test]
+    fn reservations_sum_and_ignore_malformed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _a = reserve(dir, "a", 100, Duration::from_secs(300)).unwrap();
+        let _b = reserve(dir, "b", 200, Duration::from_secs(300)).unwrap();
+        std::fs::write(dir.join("junk.res"), "not a reservation").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "300 99999999999").unwrap();
+        assert_eq!(read_active_reservations(dir, 1), 300, "sum a+b, skip junk + non-.res");
+    }
+
+    #[test]
+    fn reservation_id_is_sanitised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // A hostile id with path separators must not escape the dir.
+        let _r = reserve(dir, "../../etc/create", 64, Duration::from_secs(300)).unwrap();
+        // The only file lands inside dir, flat-named.
+        let entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].file_name().to_string_lossy().ends_with(".res"));
+        assert_eq!(read_active_reservations(dir, 1), 64);
     }
 }

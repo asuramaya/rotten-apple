@@ -6,7 +6,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-# No deps on purpose: the governor is pure std (parse /proc/meminfo, shell
-# out to `xl`, sleep). It compiles into the single `rotten-apple` binary the
-# ThinDom0 cpio ships and runs as its own process, spawned from /init.
+# No runtime deps on purpose: the governor is pure std (parse /proc/meminfo,
+# shell out to `xl`, sleep, and read/write reservation files). It compiles
+# into the single `rotten-apple` binary the ThinDom0 cpio ships and runs as
+# its own process, spawned from /init.
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3"

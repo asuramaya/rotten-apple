@@ -153,11 +153,11 @@ fn submit_mounted(
         eprintln!("submit: write KIND: {e}");
         return ExitCode::from(2);
     }
-    if let Some(s) = &sig {
-        if let Err(e) = std::fs::copy(s, dir.join(SIG)) {
-            eprintln!("submit: copy signature {}: {e}", s.display());
-            return ExitCode::from(2);
-        }
+    if let Some(s) = &sig
+        && let Err(e) = std::fs::copy(s, dir.join(SIG))
+    {
+        eprintln!("submit: copy signature {}: {e}", s.display());
+        return ExitCode::from(2);
     }
 
     // The ordering that makes torn submissions unreadable: every byte on

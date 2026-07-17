@@ -99,9 +99,20 @@ pub fn dispatch(actor: &ActorHandle, engine: &EngineHandle, req: &Request) -> Re
         // when they're a remote MCP client.
         "domain.create" => match load_profile(&req.params) {
             Err(e) => invalid_resp(e, id),
-            Ok(profile) => match actor.domain_create(profile) {
-                Ok(domid) => Response::ok(json!({"domid": domid}), id),
-                Err(e) => err_resp(&e, id),
+            // Platform power gate (#12): refuse a passthrough-GPU create on
+            // battery BEFORE it reaches libxl — a passthrough GPU can't be
+            // runtime-suspended from dom0. Prefer phanspeed's oracle, fall
+            // back to /sys/class/power_supply so the gate holds even before
+            // phanspeed runs in dom0. Fails open on an unknown power state.
+            Ok(profile) => match crate::platform::gpu_create_refusal(
+                &profile.gpu.mode,
+                &crate::platform::PowerView::probe(),
+            ) {
+                Some(reason) => invalid_resp(reason, id),
+                None => match actor.domain_create(profile) {
+                    Ok(domid) => Response::ok(json!({"domid": domid}), id),
+                    Err(e) => err_resp(&e, id),
+                },
             },
         },
 

@@ -21,3 +21,7 @@ rotten-apple-manifest    = { path = "../manifest" }
 rotten-apple-backend     = { path = "../backend" }
 rotten-apple-backend-xen = { path = "../backend-xen" }
 rotten-apple-fabric      = { path = "../fabric" }
+rotten-apple-detect      = { path = "../detect" }
+
+[dev-dependencies]
+tempfile = "3"

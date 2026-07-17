@@ -962,10 +962,12 @@ dependencies = [
  "libc",
  "rotten-apple-backend",
  "rotten-apple-backend-xen",
+ "rotten-apple-detect",
  "rotten-apple-fabric",
  "rotten-apple-manifest",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

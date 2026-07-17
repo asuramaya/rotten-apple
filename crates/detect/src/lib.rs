@@ -17,6 +17,7 @@ pub mod host_specs;
 pub mod lift_readiness;
 pub mod planner;
 pub mod power;
+pub mod telemetry;
 pub mod topology;
 pub use gpu::{GpuDevice, GpuRole, GpuVendor, LockReason, enumerate_gpus};
 pub use host_specs::{HostSpecs, MemoryModule, GpuSpec};

@@ -3,3 +3,7 @@
 # never leaves the YubiKey, so these are low-sensitivity — but there is no
 # reason to commit them. Only allowed_signers (public keys) is tracked.
 id_ra_master*
+# Public halves ARE committed — they are the source of truth the enroll
+# tool rebuilds allowed_signers from, and the canonical upstream other
+# repos (the pills) sync their pins from.
+!id_ra_master_*.pub

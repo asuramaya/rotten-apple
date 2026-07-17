@@ -17,7 +17,9 @@
 #     --extra-disk "$RA_SIM_DIR/guest-root.img" \
 #     --extra-disk "$RA_SIM_DIR/guest-bootp.img" \
 #     --dom0-arg rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml \
-#     --dom0-mem 2048 --memory 8192 --expect-network
+#     --dom0-mem 2048 --memory 8192 --expect-network --expect-staging
+# (--expect-staging verifies the #20 ingest path against the pre-committed
+#  candidate this script seeds into outbox.img.)
 #
 # Fixtures are STATIC (fake disks + the baked manifest) — they do NOT depend
 # on the cpio, so a rebuilt dom0 image reuses the same fixtures. Only rerun
@@ -37,7 +39,7 @@ mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
 echo "building sim fixtures in $BUILD_DIR (manifest: $MANIFEST)"
 
-rm -f state.img guest-esp.img fake-esp.img guest-root.img guest-bootp.img
+rm -f state.img guest-esp.img outbox.img fake-esp.img guest-root.img guest-bootp.img
 
 qemu-img create -f raw state.img 96M >/dev/null
 mkfs.ext4 -q -F state.img
@@ -52,6 +54,31 @@ EOF
 qemu-img create -f raw guest-esp.img 8M >/dev/null
 mkfs.vfat guest-esp.img >/dev/null
 
+# outbox.img — the build-from-inside outbox (#20), pre-seeded with one
+# COMMITTED candidate (fake assets, real SHA256SUMS) so the sim exercises
+# the whole dom0 ingest path: /init losetup loop6 → cockpit startup scan
+# mounts ro → scan_outbox stages it into pending → staging.log records it.
+# Small on purpose: the sim proves the PATH, not the payload size.
+qemu-img create -f raw outbox.img 32M >/dev/null
+mkfs.ext4 -q -F -L ra-outbox outbox.img
+cand_dir="$(mktemp -d)"
+printf 'sim fake dom0 cpio\n' > "$cand_dir/initrd.cpio.gz"
+printf 'sim fake kernel\n'    > "$cand_dir/vmlinuz"
+(cd "$cand_dir" && sha256sum initrd.cpio.gz vmlinuz > SHA256SUMS)
+printf 'dom0-core' > "$cand_dir/KIND"
+: > "$cand_dir/COMMIT"
+guestfish -a outbox.img -m /dev/sda >/dev/null <<EOF
+write /.rotten-apple-outbox sim-outbox
+mkdir /candidates
+mkdir /candidates/sim-candidate
+upload $cand_dir/initrd.cpio.gz /candidates/sim-candidate/initrd.cpio.gz
+upload $cand_dir/vmlinuz /candidates/sim-candidate/vmlinuz
+upload $cand_dir/SHA256SUMS /candidates/sim-candidate/SHA256SUMS
+upload $cand_dir/KIND /candidates/sim-candidate/KIND
+upload $cand_dir/COMMIT /candidates/sim-candidate/COMMIT
+EOF
+rm -rf "$cand_dir"
+
 qemu-img create -f raw fake-esp.img 256M >/dev/null
 guestfish -a fake-esp.img >/dev/null <<'EOF'
 run
@@ -63,6 +90,7 @@ write /EFI/xen/xen.efi marker
 mkdir /rotten-apple
 upload state.img /rotten-apple/state.img
 upload guest-esp.img /rotten-apple/guest-esp.img
+upload outbox.img /rotten-apple/outbox.img
 EOF
 
 qemu-img create -f raw guest-root.img 64M >/dev/null

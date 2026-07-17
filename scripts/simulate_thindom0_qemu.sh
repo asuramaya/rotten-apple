@@ -83,6 +83,15 @@ Options:
       expected to write network.log twice, ~15s apart — keep --timeout at
       its 180s default (or at least 60s) so the run isn't killed before
       the second snapshot lands.
+  --expect-staging
+      after the run, verify the build-from-inside ingest path (#20): /init
+      bound the outbox loop device, cockpit's startup scan ran, and the
+      fixture's committed candidate ('sim-candidate', pre-seeded by
+      build-fixtures.sh) was staged into pending. Greps the extracted
+      staging.log + init log; emits "STAGING-VERIFY: PASS|FAIL <check>"
+      lines plus a summary, exits non-zero if any check failed. Does NOT
+      authorize/promote — that half is signature-gated and covered by the
+      crate tests; the sim proves the guest→dom0 transport.
   --dom0-mem MB
       override Xen dom0_mem for the simulated entry
       default: read /etc/grub.d/41_rotten_apple_thindom0, fallback 2048
@@ -118,6 +127,7 @@ break_stage=""
 dom0_mem_mb=""
 dom0_pin=""
 init_overlay=""
+overlay_dir=""
 extra_disks=()
 dom0_args=()
 autostart=0
@@ -125,6 +135,8 @@ guest_boot=""
 no_uplink=0
 expect_network=0
 network_pass=1
+expect_staging=0
+staging_pass=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -146,6 +158,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --init-overlay)
             init_overlay="${2:?missing value for --init-overlay}"
+            shift 2
+            ;;
+        --overlay-dir)
+            overlay_dir="${2:?missing value for --overlay-dir}"
             shift 2
             ;;
         --extra-disk)
@@ -170,6 +186,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --expect-network)
             expect_network=1
+            shift
+            ;;
+        --expect-staging)
+            expect_staging=1
             shift
             ;;
         --dom0-mem)
@@ -330,6 +350,23 @@ if [[ -n "$init_overlay" ]]; then
     ( cd "$ov" && echo init | cpio --quiet -o -H newc | gzip ) > "$workdir/init-overlay.cpio.gz"
     cat "$workdir/init-overlay.cpio.gz" >> "$workdir/thin-dom0.cpio.gz"
     echo "init-overlay: /init replaced via concatenated cpio ($init_overlay)"
+fi
+
+# --overlay-dir DIR: the general form of --init-overlay — append DIR's whole
+# tree, so a sim run can override arbitrary files (e.g. /init AND the
+# rotten-apple binary AND /etc/rotten-apple/*) against the staged base image
+# WITHOUT re-lifting /boot. Crucial when the staged artifact is being held
+# for a metal boot-retry and must not be replaced (one variable at a time).
+# scripts/sim/build-overlay.sh assembles the standard working-tree overlay.
+if [[ -n "$overlay_dir" ]]; then
+    if [[ ! -d "$overlay_dir" ]]; then
+        echo "--overlay-dir: not a directory: $overlay_dir" >&2
+        exit 2
+    fi
+    ( cd "$overlay_dir" && find . -mindepth 1 | sed 's|^\./||' \
+        | cpio --quiet -o -H newc | gzip ) > "$workdir/dir-overlay.cpio.gz"
+    cat "$workdir/dir-overlay.cpio.gz" >> "$workdir/thin-dom0.cpio.gz"
+    echo "overlay-dir: $(find "$overlay_dir" -type f | wc -l) file(s) appended from $overlay_dir"
 fi
 
 # Build the Xen hypervisor cmdline (-append) and the dom0 kernel cmdline
@@ -651,6 +688,59 @@ if [[ $expect_network -eq 1 ]]; then
     fi
 fi
 
+if [[ $expect_staging -eq 1 ]]; then
+    echo
+    echo "--- staging verification (#20 ingest path) ---"
+    staging_log="$workdir/logs/staging.log"
+
+    staging_check() {
+        local check_name="$1" result="$2"
+        if [[ "$result" -eq 0 ]]; then
+            echo "STAGING-VERIFY: PASS $check_name"
+        else
+            echo "STAGING-VERIFY: FAIL $check_name"
+            staging_pass=0
+        fi
+    }
+
+    # /init bound the outbox image to its fixed loop device. The init log's
+    # home moves (scratch → state volume) across the boot, so grep the
+    # serial transcript AND every extracted log. `|| rc=$?` for errexit.
+    rc=0
+    grep -qs 'outbox bound' "$serial_log" "$workdir"/logs/* || rc=$?
+    staging_check outbox-loop-bound "$rc"
+
+    if [[ ! -r "$staging_log" ]]; then
+        echo "STAGING-VERIFY: FAIL staging-log-present"
+        staging_pass=0
+    else
+        # Cockpit's startup scan ran on the dom0 marker.
+        rc=0
+        grep -q 'startup scan:' "$staging_log" || rc=$?
+        staging_check cockpit-startup-scan "$rc"
+
+        # The fixture's committed candidate was staged into pending —
+        # this line is only written after every asset hash verified.
+        rc=0
+        grep -q "outbox 'sim-candidate': staged" "$staging_log" || rc=$?
+        staging_check fixture-candidate-staged "$rc"
+
+        # Nothing was promoted: the sim never authorizes (signature-gated,
+        # operator-interactive). An AUTHORIZED line here means the gate
+        # opened without a signature — the one thing that must not happen.
+        rc=0
+        if grep -q 'AUTHORIZED' "$staging_log"; then rc=1; fi
+        staging_check no-unauthorized-promote "$rc"
+    fi
+
+    echo
+    if [[ $staging_pass -eq 1 ]]; then
+        echo "STAGING-VERIFY: SUMMARY all checks passed"
+    else
+        echo "STAGING-VERIFY: SUMMARY one or more checks FAILED"
+    fi
+fi
+
 echo
 echo "artifacts:"
 echo "  xen (mb):   $workdir/xen"
@@ -665,6 +755,10 @@ if [[ $qemu_rc -eq 124 ]]; then
 fi
 
 if [[ $expect_network -eq 1 && $network_pass -ne 1 ]]; then
+    exit 1
+fi
+
+if [[ $expect_staging -eq 1 && $staging_pass -ne 1 ]]; then
     exit 1
 fi
 

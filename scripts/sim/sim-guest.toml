@@ -35,6 +35,13 @@ kind   = "block"
 source = "/dev/loop7"
 mode   = "rw-exclusive"
 
+# The build-from-inside outbox (#20) — appended LAST (device letters are
+# positional). /init binds <esp>/rotten-apple/outbox.img to loop6.
+[[storage.extra_disks]]
+kind   = "block"
+source = "/dev/loop6"
+mode   = "rw-exclusive"
+
 [boot]
 mode    = "direct"
 kernel  = "/run/rotten-apple/guest/vmlinuz"

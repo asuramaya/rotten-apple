@@ -1237,6 +1237,107 @@ struct Snapshot {
     /// backend doesn't report (libxl unavailable, or polling hadn't
     /// completed a host.resources call yet on this tick).
     host: Option<HostResourcesView>,
+    /// dom0 network posture (uplink/SSID/lease/bridge) — probed locally,
+    /// independent of the Xen backend.
+    net: NetView,
+}
+
+/// dom0-side network posture for the header line: which uplink carries the
+/// guests' NAT, what it is associated to, and whether any guest has been
+/// seen on the bridge. Every probe is a local file read or a one-shot
+/// command and fails soft — a dead radio must never wedge a poll. Born of
+/// the 2026-07-17 metal boot: the radio was dead (missing ucode) and
+/// nothing on screen said so; the only symptom was a guest with no lease.
+#[derive(Debug, Clone, Default)]
+struct NetView {
+    /// Uplink interface (wlan0, else first eth*/en*). None = no candidate
+    /// interface exists at all.
+    uplink: Option<String>,
+    /// /sys operstate == "up".
+    uplink_up: bool,
+    /// SSID from `wpa_cli status` when wireless + associated.
+    ssid: Option<String>,
+    /// wpa_state when wireless and NOT yet associated (SCANNING, …) — the
+    /// diagnostic a person needs when the radio is stuck.
+    wpa_state: Option<String>,
+    /// First IPv4 lease on the uplink.
+    ip: Option<String>,
+    /// Neighbors seen on xenbr0 (`ip neigh` lladdr entries) ≈ live guests.
+    guests_seen: usize,
+}
+
+/// Probe the local network posture. Mirrors /init's uplink preference:
+/// wlan0 when present, else the first wired interface.
+fn probe_net_view() -> NetView {
+    use std::process::Command;
+    let mut v = NetView::default();
+    let net = Path::new("/sys/class/net");
+    let uplink = if net.join("wlan0").exists() {
+        Some("wlan0".to_string())
+    } else {
+        std::fs::read_dir(net).ok().and_then(|rd| {
+            let mut names: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("eth") || n.starts_with("en"))
+                .collect();
+            names.sort();
+            names.into_iter().next()
+        })
+    };
+    let Some(uplink) = uplink else { return v };
+    v.uplink_up = std::fs::read_to_string(net.join(&uplink).join("operstate"))
+        .map(|s| s.trim() == "up")
+        .unwrap_or(false);
+    if uplink == "wlan0"
+        && let Ok(o) = Command::new("wpa_cli").args(["-i", &uplink, "status"]).output()
+        && o.status.success()
+    {
+        let (ssid, state) = parse_wpa_status(&String::from_utf8_lossy(&o.stdout));
+        v.ssid = ssid;
+        v.wpa_state = state;
+    }
+    if let Ok(o) = Command::new("ip").args(["-4", "-o", "addr", "show", "dev", &uplink]).output()
+        && o.status.success()
+    {
+        v.ip = parse_first_inet4(&String::from_utf8_lossy(&o.stdout));
+    }
+    if let Ok(o) = Command::new("ip").args(["neigh", "show", "dev", "xenbr0"]).output()
+        && o.status.success()
+    {
+        v.guests_seen = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| l.contains("lladdr"))
+            .count();
+    }
+    v.uplink = Some(uplink);
+    v
+}
+
+/// `wpa_cli status` → (ssid, wpa_state). ssid is present only once
+/// associated; wpa_state is always present (COMPLETED/SCANNING/…).
+fn parse_wpa_status(out: &str) -> (Option<String>, Option<String>) {
+    let mut ssid = None;
+    let mut state = None;
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("ssid=") {
+            ssid = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("wpa_state=") {
+            state = Some(v.to_string());
+        }
+    }
+    (ssid, state)
+}
+
+/// First `inet a.b.c.d/nn` from `ip -4 -o addr show`.
+fn parse_first_inet4(out: &str) -> Option<String> {
+    let mut toks = out.split_whitespace();
+    while let Some(t) = toks.next() {
+        if t == "inet" {
+            return toks.next().map(|s| s.to_string());
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -1275,9 +1376,19 @@ fn pick_worker_strategy() -> WorkerStrategy {
     // bind libxl, cockpit waits politely instead of falling straight
     // through to direct-libxl (which usually then also fails).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // …but only when a daemon is plausibly COMING: a daemon that is
+    // starting binds its socket within its first moments. On a host with
+    // no orchestratord at all (ThinDom0 today — /init doesn't ship it),
+    // the socket file never appears, and waiting the full 10s made every
+    // cockpit start — including every post-Ctrl-] re-exec — feel hung
+    // (metal 2026-07-17: "Ctrl-] takes about 10 seconds").
+    let absent_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
         if let Some(c) = ready_daemon_client(socket) {
             return WorkerStrategy::Daemon(c);
+        }
+        if !socket.exists() && std::time::Instant::now() >= absent_deadline {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -1503,7 +1614,7 @@ fn push_snapshot_daemon(client: &mut DaemonClient, msg_tx: &Sender<Msg>) {
             free_memory_mb:  v.get("free_memory_mb") .and_then(|x| x.as_u64()),
             scrub_memory_mb: v.get("scrub_memory_mb").and_then(|x| x.as_u64()),
         });
-    let _ = msg_tx.send(Msg::Snapshot(Snapshot { domains, host }));
+    let _ = msg_tx.send(Msg::Snapshot(Snapshot { domains, host, net: probe_net_view() }));
 }
 
 /// Translate one daemon `DomainInfo` JSON value into a `DomainView`.
@@ -1894,7 +2005,7 @@ fn push_snapshot(backend: &XenBackend, msg_tx: &Sender<Msg>) {
         free_memory_mb: Some(p.free_memory_mb),
         scrub_memory_mb: Some(p.scrub_memory_mb),
     });
-    let _ = msg_tx.send(Msg::Snapshot(Snapshot { domains, host }));
+    let _ = msg_tx.send(Msg::Snapshot(Snapshot { domains, host, net: probe_net_view() }));
 }
 
 fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
@@ -2578,6 +2689,16 @@ impl State {
                         if *selected + 1 < entries.len() { *selected += 1; }
                         None
                     }
+                    KeyCode::PageUp => {
+                        *selected = selected.saturating_sub(10);
+                        None
+                    }
+                    KeyCode::PageDown => {
+                        if !entries.is_empty() {
+                            *selected = (*selected + 10).min(entries.len() - 1);
+                        }
+                        None
+                    }
                     KeyCode::Char('S') | KeyCode::Char('s') => {
                         // Rescan the outbox (blocking; mount+scan+umount is
                         // fast, and this is an explicit operator act).
@@ -2887,6 +3008,11 @@ impl State {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1); None
             }
+            // Compact laptop layouts reach PgUp/PgDn as Fn+arrows (Dell:
+            // the arrow keys carry a small "pg" legend) — honor them as
+            // big jumps so long lists are navigable without dedicated keys.
+            KeyCode::PageDown => { self.move_selection(10); None }
+            KeyCode::PageUp   => { self.move_selection(-10); None }
             KeyCode::Char('s') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
@@ -3126,7 +3252,7 @@ fn render(f: &mut Frame, state: &mut State) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),  // header
+            Constraint::Length(5),  // header (backend, host summary, net)
             Constraint::Length(6),  // status band — "what do I press?"
             Constraint::Min(0),     // body
             Constraint::Length(2),  // footer
@@ -3669,7 +3795,7 @@ fn render_status_band(f: &mut Frame, state: &State, area: Rect) {
 }
 
 fn render_header(f: &mut Frame, state: &State, area: Rect) {
-    let lines = match (&state.backend_name, &state.libxl_version, &state.backend_error) {
+    let mut lines = match (&state.backend_name, &state.libxl_version, &state.backend_error) {
         (Some(b), Some(v), _) => {
             let src = state.backend_source
                 .map(|s| s.label())
@@ -3691,10 +3817,50 @@ fn render_header(f: &mut Frame, state: &State, area: Rect) {
             Line::from(" connecting… "),
         ],
     };
+    lines.push(net_line(state));
     let header = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL))
         .style(Style::default().fg(Color::Cyan));
     f.render_widget(header, area);
+}
+
+/// The dom0 network posture line — uplink, association, lease, bridge.
+/// Green = uplink has a lease (NAT works); yellow = radio present but not
+/// there yet (the SSID/wpa_state names what it's doing); red = no uplink
+/// interface at all. Backend-independent: it renders even when libxl is
+/// down, because "is the radio alive" is exactly the question asked when
+/// everything else is broken.
+fn net_line(state: &State) -> Line<'static> {
+    let Some(net) = state.snapshot.as_ref().map(|s| &s.net) else {
+        return Line::from(Span::styled(
+            " net: probing…", Style::default().fg(Color::DarkGray)));
+    };
+    match &net.uplink {
+        None => Line::from(Span::styled(
+            " net: NO UPLINK — no radio/NIC visible; guests NAT nowhere",
+            Style::default().fg(Color::Red))),
+        Some(u) => {
+            let arrow = if net.uplink_up { "↑" } else { "·" };
+            let mut s = format!(" net: {u} {arrow}");
+            if let Some(ssid) = &net.ssid {
+                s.push_str(&format!("  ssid {ssid}"));
+            } else if let Some(st) = &net.wpa_state {
+                s.push_str(&format!("  {st}"));
+            }
+            let color = match &net.ip {
+                Some(ip) => {
+                    s.push_str(&format!("  {ip}"));
+                    Color::Green
+                }
+                None => {
+                    s.push_str("  no lease");
+                    Color::Yellow
+                }
+            };
+            s.push_str(&format!("  |  guests seen: {}", net.guests_seen));
+            Line::from(Span::styled(s, Style::default().fg(color)))
+        }
+    }
 }
 
 /// One-line CPU + RAM summary for the header. Pulls aggregates from the
@@ -4599,8 +4765,29 @@ mod tests {
         let mut s = State::new(CockpitConfig::default());
         s.primary_guest = Some("user-desktop".into());
         s.autostart_deadline = None;
-        s.snapshot = Some(Snapshot { domains, host: None });
+        s.snapshot = Some(Snapshot { domains, host: None, net: NetView::default() });
         s
+    }
+
+    #[test]
+    fn wpa_status_parse_extracts_ssid_and_state() {
+        let (ssid, state) = parse_wpa_status(
+            "bssid=aa:bb:cc:dd:ee:ff\nfreq=5180\nssid=\u{1f62d}\nid=4\n\
+             mode=station\nwpa_state=COMPLETED\nip_address=192.168.1.7\n");
+        assert_eq!(ssid.as_deref(), Some("\u{1f62d}"));
+        assert_eq!(state.as_deref(), Some("COMPLETED"));
+        // Not associated: no ssid line, state carries the diagnostic.
+        let (ssid, state) = parse_wpa_status("wpa_state=SCANNING\n");
+        assert_eq!(ssid, None);
+        assert_eq!(state.as_deref(), Some("SCANNING"));
+    }
+
+    #[test]
+    fn first_inet4_parse() {
+        assert_eq!(parse_first_inet4(
+            "2: wlan0    inet 192.168.1.7/24 brd 192.168.1.255 scope global dynamic wlan0\\       valid_lft 86391sec preferred_lft 86391sec\n"
+        ).as_deref(), Some("192.168.1.7/24"));
+        assert_eq!(parse_first_inet4(""), None);
     }
 
     #[test]
@@ -5187,6 +5374,7 @@ mod visual_check {
                 status: None,
             }],
             host: None,
+            net: NetView::default(),
         });
         s.push_event(EventEntry::success("backend ready (via libxl): libxl 4.20"));
         s.push_event(EventEntry::error(

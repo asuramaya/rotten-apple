@@ -1341,7 +1341,14 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
                     step: "mkdir /lib/firmware subdir", detail: e.to_string(),
                 })?;
             }
-            if Command::new("cp").arg("-a").arg(&src).arg(&dst).output()
+            // -L, never -a: distro firmware trees are symlink farms into
+            // vendor subdirs (resolute: iwlwifi-*.ucode.zst -> intel/iwlwifi/…)
+            // and an archived link DANGLES inside the cpio — the kernel gets
+            // ENOENT with the name apparently present. Dereferencing lands
+            // the CONTENT at the referenced name, which is the only path the
+            // driver asks for. Cost a metal boot (2026-07-17): AX211 radio
+            // dead, no wlan0, guests NATed nowhere.
+            if Command::new("cp").arg("-L").arg(&src).arg(&dst).output()
                 .map(|o| o.status.success()).unwrap_or(false) { copied += 1; }
         }
     }
@@ -1416,6 +1423,14 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
     }
     log(format!(
         "→ /lib/firmware for {driver}: {copied} blobs for {referenced_n} referenced names"));
+    // cfg80211 wants regulatory.db (+ its .p7s signature) or every radio
+    // runs under the restricted world regdom; the module declares it, so
+    // the same referenced-blob copy harvests it.
+    let (reg_n, reg_copied) =
+        copy_referenced_firmware("cfg80211", &spec.kernel_release, &dst_root)?;
+    if reg_n > 0 {
+        log(format!("→ /lib/firmware for cfg80211: {reg_copied} of {reg_n} (regulatory.db)"));
+    }
     Ok(())
 }
 

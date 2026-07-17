@@ -70,6 +70,7 @@ pub fn method_is_privileged(method: &str) -> bool {
         "ping"
             | "host.info"
             | "host.resources"
+            | "host.telemetry"
             | "domain.list"
             | "domain.get"
             | "engine.status"
@@ -384,7 +385,7 @@ mod tests {
     fn read_only_methods_need_no_auth() {
         let (_, _, trust) = trusted_pair();
         let mut s = AuthSession::new(nonce());
-        for m in ["ping", "host.info", "domain.list", "domain.get", "engine.status", "events.tail"] {
+        for m in ["ping", "host.info", "host.telemetry", "domain.list", "domain.get", "engine.status", "events.tail"] {
             assert_eq!(s.authorize(m, &json!({}), None, &trust), Ok(None), "{m} should be open");
         }
     }

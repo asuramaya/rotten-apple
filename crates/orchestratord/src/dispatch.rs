@@ -38,6 +38,12 @@ pub fn dispatch(actor: &ActorHandle, engine: &EngineHandle, req: &Request) -> Re
             Err(e) => err_resp(&e, id),
         },
 
+        // Live thermal/power/GPU-clock census (tenant #6). Read straight from
+        // sysfs + nvidia-smi — not a libxl call, so it skips the actor. A
+        // census that omits clocks is a lie: a card can be clean, cold, and
+        // 8x slow (EC-pinned to 210 MHz), and `throttled` names exactly that.
+        "host.telemetry" => Response::ok(host_telemetry_json(), id),
+
         "domain.list" => match actor.domain_list() {
             Ok(domains) => Response::ok(json!({ "domains": domains }), id),
             Err(e) => err_resp(&e, id),
@@ -241,6 +247,33 @@ fn err_resp(e: &ActorError, id: Value) -> Response {
         error: ErrorObject::from_actor_error(e),
         id,
     }
+}
+
+/// Probe live host telemetry and shape it for the wire. Built here (not via
+/// serde on `detect`) to keep `detect` dependency-free; the field set is the
+/// stable `host.telemetry` contract.
+fn host_telemetry_json() -> Value {
+    let t = rotten_apple_detect::telemetry::HostTelemetry::probe();
+    let gpus: Vec<Value> = t
+        .gpus
+        .iter()
+        .map(|g| {
+            json!({
+                "bdf": g.bdf,
+                "sm_clock_mhz": g.sm_clock_mhz,
+                "max_sm_clock_mhz": g.max_sm_clock_mhz,
+                "temp_c": g.temp_c,
+                "util_pct": g.util_pct,
+                "throttled": g.looks_throttled(),
+            })
+        })
+        .collect();
+    json!({
+        "platform_profile": t.platform_profile,
+        "platform_profile_choices": t.platform_profile_choices,
+        "package_temp_c": t.package_temp_c,
+        "gpus": gpus,
+    })
 }
 
 impl ErrorObject {

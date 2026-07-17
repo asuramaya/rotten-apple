@@ -1,0 +1,5 @@
+# Key handles / private references produced by `ssh-keygen -t ed25519-sk`.
+# These reference the on-key resident credential; the SIGNING key material
+# never leaves the YubiKey, so these are low-sensitivity — but there is no
+# reason to commit them. Only allowed_signers (public keys) is tracked.
+id_ra_master*

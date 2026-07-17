@@ -614,6 +614,31 @@ mod tests {
         }
     }
 
+    /// THE full-chain test: a signature minted by the operator's CURRENT
+    /// ra-master-1 YubiKey (2026-07-16, post-re-enrollment), verified against
+    /// the repo's LIVE allowed_signers — the exact trust root dom0 ships.
+    /// If this fails, either the verifier or the trust root regressed.
+    #[test]
+    fn golden_fixture_verifies_against_live_trust_root() {
+        let live_signers =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../release-signing/allowed_signers");
+        let msg = std::fs::read(fixture("golden.msg")).unwrap();
+        match verify_pure(&msg, &fixture("golden.sig"), &live_signers, NS_STAGE) {
+            Ok(Verdict::Verified { signer }) => {
+                // ra-master-1's fingerprint, pinned in the enrollment ruling.
+                assert!(
+                    signer.contains("SHA256:F+4VOJAj09g7aB0jrXYVIlAvK5yn5TI9Wkpq4x1vhBo"),
+                    "audit line: {signer}"
+                );
+                assert!(signer.contains("ED25519-SK"), "audit line: {signer}");
+            }
+            other => panic!("expected Verified against live trust root, got {other:?}"),
+        }
+        // The same signature must NOT authorize under another namespace.
+        let r = verify_pure(&msg, &fixture("golden.sig"), &live_signers, NS_RELEASE);
+        assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
+    }
+
     #[test]
     fn real_signature_tampered_message_rejected() {
         let dir = tempfile::tempdir().unwrap();

@@ -364,21 +364,15 @@ fn parse_sums(s: &str) -> Result<Vec<(String, String)>, StageError> {
 }
 
 // ---------------------------------------------------------------------------
-// Tests. Hash/state-machine tests need no external tools. The signature tests
-// shell to ssh-keygen with a SOFTWARE ed25519 key (via crates/signing's Phase 1
-// verifier) and self-skip if ssh-keygen is absent.
+// Tests. Hash/state-machine tests need no external tools; signature tests use
+// crates/signing's testkit (software-emulated sk credentials — the trust root
+// is hardware-mandatory, and the testkit produces the sk wire format the
+// verifier honors). No ssh-keygen dependency: these run everywhere.
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn have_ssh_keygen() -> bool {
-        !matches!(
-            Command::new("ssh-keygen").arg("-Y").output(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-        )
-    }
+    use rotten_apple_signing::testkit::SkTestKey;
 
     /// Write a candidate source dir with the given (name, contents) assets and
     /// a correct SHA256SUMS.
@@ -394,34 +388,19 @@ mod tests {
         std::fs::write(dir.join(SUMS), sums).unwrap();
     }
 
-    fn gen_key(dir: &Path) -> (PathBuf, String) {
-        let key = dir.join("k");
-        let st = Command::new("ssh-keygen")
-            .args(["-t", "ed25519", "-N", "", "-C", "t", "-f"])
-            .arg(&key)
-            .output()
-            .unwrap();
-        assert!(st.status.success());
-        let publine = std::fs::read_to_string(dir.join("k.pub")).unwrap();
-        (key, publine.trim().to_string())
-    }
-
-    fn signers(dir: &Path, publine: &str, namespaces: &str) -> PathBuf {
+    fn signers(dir: &Path, key: &SkTestKey, namespaces: &str) -> PathBuf {
         let p = dir.join("allowed_signers");
-        std::fs::write(&p, format!("rotten-apple namespaces=\"{namespaces}\" {publine}\n")).unwrap();
+        std::fs::write(
+            &p,
+            format!("rotten-apple namespaces=\"{namespaces}\" {}\n", key.publine()),
+        )
+        .unwrap();
         p
     }
 
     /// Sign `path`'s bytes under `namespace`, returning the .sig path.
-    fn sign(key: &Path, path: &Path, namespace: &str) -> PathBuf {
-        let st = Command::new("ssh-keygen")
-            .args(["-Y", "sign", "-n", namespace, "-f"])
-            .arg(key)
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "sign failed: {st:?}");
-        PathBuf::from(format!("{}.sig", path.display()))
+    fn sign(key: &SkTestKey, path: &Path, namespace: &str) -> PathBuf {
+        key.sign_file(namespace, path).expect("testkit sign")
     }
 
     #[test]
@@ -466,7 +445,6 @@ mod tests {
 
     #[test]
     fn authorize_valid_signature_promotes() {
-        if !have_ssh_keygen() { return; }
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         make_src(&src, &[("thin-dom0.cpio.gz", b"the new dom0"), ("vmlinuz", b"the kernel")]);
@@ -474,8 +452,8 @@ mod tests {
         let st = Staging::new(tmp.path().join("pending"), &live);
         let c = st.stage(&src, "dom0-core").unwrap();
 
-        let (key, publine) = gen_key(tmp.path());
-        let signers = signers(tmp.path(), &publine, NS_STAGE);
+        let key = SkTestKey::new(1, "ssh:staging-test");
+        let signers = signers(tmp.path(), &key, NS_STAGE);
         // Operator signs the STAGED SHA256SUMS under the stage namespace.
         let staged_sums = tmp.path().join("pending").join(&c.id).join(SUMS);
         let sig = sign(&key, &staged_sums, NS_STAGE);
@@ -490,7 +468,6 @@ mod tests {
     #[test]
     fn authorize_wrong_namespace_does_not_promote() {
         // A -release signature must NOT authorize a stage. Fail-closed, live empty.
-        if !have_ssh_keygen() { return; }
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         make_src(&src, &[("thin-dom0.cpio.gz", b"payload")]);
@@ -498,9 +475,9 @@ mod tests {
         let st = Staging::new(tmp.path().join("pending"), &live);
         let c = st.stage(&src, "dom0-core").unwrap();
 
-        let (key, publine) = gen_key(tmp.path());
+        let key = SkTestKey::new(1, "ssh:staging-test");
         // Pin for both namespaces so the failure is the signature's binding.
-        let signers = signers(tmp.path(), &publine, "rotten-apple-release,rotten-apple-stage");
+        let signers = signers(tmp.path(), &key, "rotten-apple-release,rotten-apple-stage");
         let staged_sums = tmp.path().join("pending").join(&c.id).join(SUMS);
         let sig = sign(&key, &staged_sums, "rotten-apple-release"); // WRONG namespace
 
@@ -589,12 +566,11 @@ mod tests {
         // carries it into pending, and authorize() can consume it from
         // there — including the same-path archive case, which must not
         // corrupt the signature file.
-        if !have_ssh_keygen() { return; }
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         make_src(&src, &[("thin-dom0.cpio.gz", b"guest-built dom0")]);
-        let (key, publine) = gen_key(tmp.path());
-        let signers = signers(tmp.path(), &publine, NS_STAGE);
+        let key = SkTestKey::new(1, "ssh:staging-test");
+        let signers = signers(tmp.path(), &key, NS_STAGE);
         // Sign the candidate's own SHA256SUMS and leave the .sig beside it,
         // exactly as the guest's submit step would.
         let sig = sign(&key, &src.join(SUMS), NS_STAGE);

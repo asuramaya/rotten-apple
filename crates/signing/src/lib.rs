@@ -6,36 +6,37 @@
 //! (`rotten-apple-release` / `-stage` / `-enroll`). Design of record:
 //! `docs/TRUST.md` §5/§8; runbook: `docs/RELEASE-SIGNING.md`.
 //!
-//! ## Two properties this enforces
+//! ## Three properties this enforces
 //! - **Fail-closed when a key is pinned.** Once `allowed_signers` has ≥1 real
 //!   key, a missing/invalid/untrusted/wrong-namespace signature is a hard
 //!   [`VerifyError::Rejected`] — there is no override path.
-//! - **Inert when empty.** With no key pinned yet (today's state), [`verify`]
-//!   returns [`Verdict::NoSignersPinned`] so a caller can degrade to
-//!   SHA256-only with a warning. It NEVER returns that once a key is enrolled.
+//! - **Inert when empty.** With no key pinned yet, [`verify`] returns
+//!   [`Verdict::NoSignersPinned`] so a caller can degrade to SHA256-only with
+//!   a warning. It NEVER returns that once a key is enrolled.
+//! - **Hardware-mandatory.** Only `sk-ssh-ed25519` (FIDO2 hardware-backed)
+//!   keys are honored — a software key line never widens trust (operator
+//!   ruling, 2026-07-17). See [`sshsig`] for the honest limits of this check.
 //!
-//! ## Phase 1 (this module): shell to OpenSSH
-//! `verify` shells to `ssh-keygen -Y verify`, leaning on OpenSSH's own,
-//! battle-tested SSHSIG verification. A verifier that is subtly wrong is worse
-//! than none (false confidence), so Phase 1 does not reimplement the crypto.
-//! This is correct on the installer / build box, which ship OpenSSH.
+//! ## One verifier, everywhere
+//! [`verify`] IS the pure-Rust verifier in [`sshsig`] — it runs identically
+//! on the build box, in the installer, and inside dropbear-only dom0. The
+//! Phase-1 shell-out to `ssh-keygen -Y verify` was retired when the ruling
+//! landed: ssh-keygen honors any pinned key type, so keeping it as a
+//! runtime path would have let the two verifiers diverge on exactly the
+//! rule that matters. It remains the cross-oracle in tests (a synthetic sk
+//! signature must verify under BOTH; a software-key signature must verify
+//! under ssh-keygen and be REJECTED here — the divergence is intentional
+//! and pinned by a test).
 //!
-//! ## Phase 2 (shipped): [`verify_pure`] — dom0 has no ssh-keygen
-//! ThinDom0 ships dropbear, not OpenSSH, so the stage-verification path in dom0
-//! cannot shell here. [`sshsig`] is the pure-Rust SSHSIG verifier with the
-//! same contract ([`verify_pure`]/[`verify_file_pure`]), proven against a
-//! real YubiKey-produced sk signature (committed fixture) and cross-checked
-//! against OpenSSH as an oracle in both directions. dom0-side callers
-//! (the stage gate) use it; the shell path below remains for build-box /
-//! installer contexts where leaning on OpenSSH's own verifier is preferable.
+//! [`testkit`] provides software-emulated sk credentials for tests across
+//! the workspace — never a production signing path.
 
 pub mod enroll;
 pub mod sshsig;
+pub mod testkit;
 pub use sshsig::{verify_file_pure, verify_pure};
 
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// The principal every rotten-apple signature is issued under (the `-I` /
 /// allowed_signers principal). One principal, N pinned keys.
@@ -52,8 +53,8 @@ pub const NS_ENROLL: &str = "rotten-apple-enroll";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// A trusted signer's signature verified over the exact message, under the
-    /// requested namespace. `signer` is OpenSSH's description of the key
-    /// (fingerprint), for the audit log — not a trust input.
+    /// requested namespace. `signer` is a description of the key (type,
+    /// fingerprint, sk flags/counter), for the audit log — not a trust input.
     Verified { signer: String },
     /// `allowed_signers` pins no keys yet — verification is INERT. The caller
     /// decides whether to degrade (SHA256-only + warn) or refuse. Never
@@ -66,10 +67,10 @@ pub enum Verdict {
 #[derive(Debug)]
 pub enum VerifyError {
     /// A key is pinned but the signature did not verify: absent, malformed,
-    /// untrusted signer, wrong namespace, or tampered message.
+    /// untrusted signer, software-key, wrong namespace, or tampered message.
     Rejected { detail: String },
-    /// `ssh-keygen` is not on PATH — Phase 1 requires OpenSSH on the verifying
-    /// host. (dom0's Phase 2 verifier will not hit this.)
+    /// Retained for API compatibility with the retired Phase-1 shell
+    /// verifier; the pure verifier never produces it.
     ToolMissing,
     /// I/O while setting up verification.
     Io(std::io::Error),
@@ -100,65 +101,23 @@ pub fn signers_present(allowed_signers: &Path) -> bool {
     }
 }
 
-/// Verify `message` against `signature` under `namespace`, trusting only keys
-/// pinned in `allowed_signers` under the [`IDENTITY`] principal.
+/// Verify `message` against `signature` under `namespace`, trusting only
+/// hardware-backed keys pinned in `allowed_signers` under the [`IDENTITY`]
+/// principal.
 ///
 /// Returns [`Verdict::NoSignersPinned`] if nothing is pinned yet (inert),
 /// [`Verdict::Verified`] on a good signature, and [`VerifyError::Rejected`]
 /// (fail-closed) for every other outcome when a key IS pinned.
+///
+/// This is the pure-Rust verifier ([`verify_pure`]) — no external processes;
+/// identical behavior on the build box and in dom0.
 pub fn verify(
     message: &[u8],
     signature: &Path,
     allowed_signers: &Path,
     namespace: &str,
 ) -> Result<Verdict, VerifyError> {
-    if !signers_present(allowed_signers) {
-        return Ok(Verdict::NoSignersPinned);
-    }
-    // A pinned key means verification is mandatory. A missing signature file is
-    // a rejection, not an I/O excuse to fall through.
-    if !signature.is_file() {
-        return Err(VerifyError::Rejected {
-            detail: "no signature file present".into(),
-        });
-    }
-
-    let mut child = match Command::new("ssh-keygen")
-        .arg("-Y").arg("verify")
-        .arg("-f").arg(allowed_signers)
-        .arg("-I").arg(IDENTITY)
-        .arg("-n").arg(namespace)
-        .arg("-s").arg(signature)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(VerifyError::ToolMissing),
-        Err(e) => return Err(VerifyError::Io(e)),
-    };
-
-    // ssh-keygen -Y verify reads the signed message from stdin.
-    child
-        .stdin
-        .take()
-        .expect("stdin piped")
-        .write_all(message)
-        .map_err(VerifyError::Io)?;
-    let out = child.wait_with_output().map_err(VerifyError::Io)?;
-
-    if out.status.success() {
-        // "Good \"<ns>\" signature for rotten-apple with ED25519 key SHA256:..."
-        // lands on stderr; keep it for the audit line. Not a trust input — the
-        // exit status is the verdict.
-        let signer = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Ok(Verdict::Verified { signer })
-    } else {
-        Err(VerifyError::Rejected {
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        })
-    }
+    sshsig::verify_pure(message, signature, allowed_signers, namespace)
 }
 
 /// Convenience: read `message_path` and [`verify`] its bytes. Used by the
@@ -174,59 +133,33 @@ pub fn verify_file(
 }
 
 // ---------------------------------------------------------------------------
-// Tests. These shell to ssh-keygen with a SOFTWARE ed25519 key (not a hardware
-// sk key) to prove the mechanism end to end — the same approach the fleet used
-// for phanspeed. They self-skip if ssh-keygen is absent (e.g. a minimal CI).
+// Tests: the public-API semantics, driven by testkit sk credentials (no
+// hardware, no external tools — these run everywhere, unconditionally).
+// Cross-oracle tests against ssh-keygen live in sshsig.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::SkTestKey;
     use std::path::PathBuf;
 
-    /// True if `ssh-keygen` runs at all. `-Y` with no subcommand exits
-    /// non-zero, but it EXECUTES — only a NotFound spawn means the tool is
-    /// absent and the test should self-skip.
-    fn have_ssh_keygen() -> bool {
-        !matches!(
-            Command::new("ssh-keygen").arg("-Y").output(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
-        )
-    }
-
-    /// Generate a software ed25519 keypair; return (private key path, pubkey line).
-    fn gen_key(dir: &Path, name: &str) -> (PathBuf, String) {
-        let key = dir.join(name);
-        let st = Command::new("ssh-keygen")
-            .args(["-t", "ed25519", "-N", "", "-C", "test", "-f"])
-            .arg(&key)
-            .output()
-            .expect("ssh-keygen keygen");
-        assert!(st.status.success(), "keygen failed: {:?}", st);
-        let publine = std::fs::read_to_string(dir.join(format!("{name}.pub"))).unwrap();
-        (key, publine.trim().to_string())
-    }
-
-    /// Write an allowed_signers pinning `publine` for the given namespaces.
-    fn write_signers(dir: &Path, publine: &str, namespaces: &str) -> PathBuf {
+    fn pin(dir: &Path, keys: &[&SkTestKey], namespaces: &str) -> PathBuf {
         let p = dir.join("allowed_signers");
-        // Format: <principal> namespaces="..." <keytype> <key> [comment]
-        let line = format!("{IDENTITY} namespaces=\"{namespaces}\" {publine}\n");
-        std::fs::write(&p, line).unwrap();
+        let mut content = String::new();
+        for k in keys {
+            content.push_str(&format!(
+                "{IDENTITY} namespaces=\"{namespaces}\" {}\n",
+                k.publine()
+            ));
+        }
+        std::fs::write(&p, content).unwrap();
         p
     }
 
-    /// Sign `message` with `key` under `namespace`; return the .sig path.
-    fn sign(dir: &Path, key: &Path, message: &[u8], namespace: &str) -> PathBuf {
-        let msg = dir.join("msg");
-        std::fs::write(&msg, message).unwrap();
-        let st = Command::new("ssh-keygen")
-            .args(["-Y", "sign", "-n", namespace, "-f"])
-            .arg(key)
-            .arg(&msg)
-            .output()
-            .expect("ssh-keygen sign");
-        assert!(st.status.success(), "sign failed: {:?}", st);
-        dir.join("msg.sig")
+    fn write_sig(dir: &Path, armored: &str) -> PathBuf {
+        let p = dir.join("msg.sig");
+        std::fs::write(&p, armored).unwrap();
+        p
     }
 
     #[test]
@@ -242,26 +175,25 @@ mod tests {
 
     #[test]
     fn valid_signature_verifies() {
-        if !have_ssh_keygen() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (key, publine) = gen_key(dir.path(), "k");
-        let signers = write_signers(dir.path(), &publine, NS_RELEASE);
+        let key = SkTestKey::new(1, "ssh:testkit");
+        let signers = pin(dir.path(), &[&key], NS_RELEASE);
         let msg = b"sha256sums-content\n";
-        let sig = sign(dir.path(), &key, msg, NS_RELEASE);
+        let sig = write_sig(dir.path(), &key.sign_armored(NS_RELEASE, msg, "sha512", 0x05, 1));
         assert!(signers_present(&signers));
         match verify(msg, &sig, &signers, NS_RELEASE) {
-            Ok(Verdict::Verified { .. }) => {}
+            Ok(Verdict::Verified { signer }) => assert!(signer.contains("ED25519-SK")),
             other => panic!("expected Verified, got {other:?}"),
         }
     }
 
     #[test]
     fn tampered_message_is_rejected() {
-        if !have_ssh_keygen() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (key, publine) = gen_key(dir.path(), "k");
-        let signers = write_signers(dir.path(), &publine, NS_RELEASE);
-        let sig = sign(dir.path(), &key, b"original\n", NS_RELEASE);
+        let key = SkTestKey::new(1, "ssh:testkit");
+        let signers = pin(dir.path(), &[&key], NS_RELEASE);
+        let sig =
+            write_sig(dir.path(), &key.sign_armored(NS_RELEASE, b"original\n", "sha512", 0x05, 1));
         let r = verify(b"TAMPERED\n", &sig, &signers, NS_RELEASE);
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
     }
@@ -269,42 +201,58 @@ mod tests {
     #[test]
     fn wrong_namespace_is_rejected() {
         // A -release signature must NOT verify as a -stage authorization.
-        if !have_ssh_keygen() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (key, publine) = gen_key(dir.path(), "k");
+        let key = SkTestKey::new(1, "ssh:testkit");
         // Pin the key for BOTH namespaces so the failure is the signature's
         // namespace binding, not an allowed_signers namespace restriction.
-        let signers = write_signers(
-            dir.path(), &publine, &format!("{NS_RELEASE},{NS_STAGE}"));
+        let signers = pin(dir.path(), &[&key], &format!("{NS_RELEASE},{NS_STAGE}"));
         let msg = b"boot-assets-digest\n";
-        let sig = sign(dir.path(), &key, msg, NS_RELEASE);
+        let sig = write_sig(dir.path(), &key.sign_armored(NS_RELEASE, msg, "sha512", 0x05, 1));
         let r = verify(msg, &sig, &signers, NS_STAGE);
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
     }
 
     #[test]
     fn untrusted_signer_is_rejected() {
-        if !have_ssh_keygen() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (_trusted, trusted_pub) = gen_key(dir.path(), "trusted");
-        let (attacker, _attacker_pub) = gen_key(dir.path(), "attacker");
+        let trusted = SkTestKey::new(1, "ssh:trusted");
+        let outsider = SkTestKey::new(2, "ssh:outsider");
         // allowed_signers pins ONLY the trusted key; the message is signed by
-        // the attacker's key.
-        let signers = write_signers(dir.path(), &trusted_pub, NS_RELEASE);
-        let msg = b"malicious-release\n";
-        let sig = sign(dir.path(), &attacker, msg, NS_RELEASE);
+        // an unpinned key.
+        let signers = pin(dir.path(), &[&trusted], NS_RELEASE);
+        let msg = b"unauthorized-release\n";
+        let sig =
+            write_sig(dir.path(), &outsider.sign_armored(NS_RELEASE, msg, "sha512", 0x05, 1));
         let r = verify(msg, &sig, &signers, NS_RELEASE);
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
     }
 
     #[test]
     fn missing_signature_file_with_pinned_key_is_rejected() {
-        if !have_ssh_keygen() { return; }
         let dir = tempfile::tempdir().unwrap();
-        let (_key, publine) = gen_key(dir.path(), "k");
-        let signers = write_signers(dir.path(), &publine, NS_RELEASE);
+        let key = SkTestKey::new(1, "ssh:testkit");
+        let signers = pin(dir.path(), &[&key], NS_RELEASE);
         // Key pinned, but no signature offered → fail-closed, not inert.
         let r = verify(b"unsigned\n", &dir.path().join("absent.sig"), &signers, NS_RELEASE);
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
+    }
+
+    #[test]
+    fn any_of_several_pinned_keys_verifies() {
+        // Multi-enrollment: 4 physical keys, one logical identity — any one
+        // signs.
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<SkTestKey> =
+            (1..=4).map(|i| SkTestKey::new(i, &format!("ssh:testkit-{i}"))).collect();
+        let refs: Vec<&SkTestKey> = keys.iter().collect();
+        let signers = pin(dir.path(), &refs, NS_STAGE);
+        let msg = b"stage-digest\n";
+        for k in &keys {
+            let sig = write_sig(dir.path(), &k.sign_armored(NS_STAGE, msg, "sha512", 0x05, 7));
+            match verify(msg, &sig, &signers, NS_STAGE) {
+                Ok(Verdict::Verified { .. }) => {}
+                other => panic!("expected Verified for each enrolled key, got {other:?}"),
+            }
+        }
     }
 }

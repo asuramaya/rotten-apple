@@ -98,6 +98,17 @@ pub fn rebuild_allowed_signers(dir: &Path) -> Result<String, String> {
         if t.split_whitespace().count() < 2 || t.contains('\n') {
             return Err(format!("malformed public key file: {}", pub_path.display()));
         }
+        // Hardware-mandatory (operator ruling, 2026-07-17): the trust root
+        // pins only sk (FIDO2 hardware-backed) keys. Refuse loudly here —
+        // the verifier would silently drop the line anyway, and a pin that
+        // can never verify is a trap.
+        if !t.starts_with("sk-ssh-ed25519@openssh.com ") {
+            return Err(format!(
+                "{} is not a hardware-backed (sk-ssh-ed25519) key — the trust \
+                 root is hardware-mandatory",
+                pub_path.display()
+            ));
+        }
         out.push_str(&signer_line(t));
         out.push('\n');
     }
@@ -137,7 +148,8 @@ mod tests {
     use super::*;
 
     const PUB_SK: &str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAvqlv848gk9uzM40ZsFZTQeXsQKpxYaK4Fi8ubNl1H7AAAAFnNzaDphc3VyYW1heWEtbWFzdGVyLTE= ra-master-1";
-    const PUB_SW: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP15ZeSJYWryHN2WEHDlJbWk/vA+j5JFgb9RSzT1SHve ra-master-2";
+    const PUB_SK2: &str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFJBKAsk6b4YR2UH/UZ1Rk24PxepTYNkF7zflo01AmlZAAAAFnNzaDphc3VyYW1heWEtbWFzdGVyLTI= ra-master-2";
+    const PUB_SW: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP15ZeSJYWryHN2WEHDlJbWk/vA+j5JFgb9RSzT1SHve software-key";
 
     fn seed(dir: &Path, n: u32, publine: &str) {
         std::fs::write(dir.join(format!("{KEY_STEM}_{n}.pub")), format!("{publine}\n")).unwrap();
@@ -150,15 +162,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(next_free_number(tmp.path()), 1);
         seed(tmp.path(), 1, PUB_SK);
-        seed(tmp.path(), 4, PUB_SW); // 2 and 3 revoked/lost — never reused
+        seed(tmp.path(), 4, PUB_SK2); // 2 and 3 revoked/lost — never reused
         assert_eq!(enrolled_numbers(tmp.path()), vec![1, 4]);
         assert_eq!(next_free_number(tmp.path()), 5);
     }
 
     #[test]
+    fn rebuild_refuses_software_keys() {
+        // Hardware-mandatory: a plain ssh-ed25519 .pub must fail the rebuild
+        // loudly — a pin the verifier would never honor is a trap.
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path(), 1, PUB_SW);
+        let r = rebuild_allowed_signers(tmp.path());
+        assert!(r.is_err(), "software key must be refused");
+        assert!(r.unwrap_err().contains("hardware-mandatory"));
+    }
+
+    #[test]
     fn rebuild_pins_every_pub_sorted_and_parses() {
         let tmp = tempfile::tempdir().unwrap();
-        seed(tmp.path(), 2, PUB_SW);
+        seed(tmp.path(), 2, PUB_SK2);
         seed(tmp.path(), 1, PUB_SK);
         // Noise that must be ignored by discovery.
         std::fs::write(tmp.path().join("random.pub"), "junk junk\n").unwrap();

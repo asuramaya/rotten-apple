@@ -7,14 +7,22 @@
 //! processes and zero new dependencies beyond `ed25519-dalek` + `sha2`,
 //! which the workspace already carries for the fabric chain.
 //!
-//! ## Supported key types
-//! - `ssh-ed25519` — plain software keys (fleet test fixtures, CI).
-//! - `sk-ssh-ed25519@openssh.com` — the operator's FIDO2 YubiKeys. The
-//!   signature verifies over the U2F authenticator construction
-//!   `SHA256(application) || flags || counter || SHA256(signed_data)`;
-//!   this exact layout is proven against a REAL YubiKey-produced signature
-//!   committed at `tests/fixtures/enroll-selftest.*` (from the operator's
-//!   2026-07-16 enrollment ceremony), not just against the spec.
+//! ## Hardware-mandatory (operator ruling, 2026-07-17)
+//! The ONLY trusted key type is `sk-ssh-ed25519@openssh.com` — hardware-
+//! backed FIDO2 credentials. A plain `ssh-ed25519` line in allowed_signers
+//! is dropped by the fail-closed parsing rules; a plain-key signature is
+//! rejected explicitly. This is deliberately STRICTER than `ssh-keygen -Y
+//! verify` (which honors any pinned key type) — the divergence is tested.
+//! Honest limit: the keytype check is a FORMAT invariant; that the private
+//! key really lives in hardware is established at enrollment, where the
+//! operator generates on-device. What the verifier guarantees is that a
+//! software key line can never be honored, even if one lands in the file.
+//!
+//! The sk signature verifies over the U2F authenticator construction
+//! `SHA256(application) || flags || counter || SHA256(signed_data)`;
+//! this exact layout is proven against a REAL YubiKey-produced signature
+//! committed at `tests/fixtures/enroll-selftest.*` (from the operator's
+//! 2026-07-16 enrollment ceremony), not just against the spec.
 //!
 //! ## Fail-closed posture (mirrors and tightens Phase 1)
 //! - Anything unparseable, truncated, or unknown → `Rejected`. No panics on
@@ -38,12 +46,12 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::{signers_present, Verdict, VerifyError, IDENTITY};
 
-const MAGIC: &[u8] = b"SSHSIG";
-const SIG_VERSION: u32 = 1;
-const ARMOR_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
-const ARMOR_END: &str = "-----END SSH SIGNATURE-----";
+pub(crate) const MAGIC: &[u8] = b"SSHSIG";
+pub(crate) const SIG_VERSION: u32 = 1;
+pub(crate) const ARMOR_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
+pub(crate) const ARMOR_END: &str = "-----END SSH SIGNATURE-----";
 const KT_ED25519: &str = "ssh-ed25519";
-const KT_SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
+pub(crate) const KT_SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
 /// FIDO authenticator flag: user presence (the physical touch).
 const SK_FLAG_USER_PRESENCE: u8 = 0x01;
 
@@ -90,6 +98,17 @@ fn verify_armored(
 ) -> Result<Verdict, VerifyError> {
     let blob = unarmor(armored_sig).map_err(reject)?;
     let sig = SshSig::parse(&blob).map_err(reject)?;
+
+    // Hardware-mandatory: reject a plain-key signature up front with a
+    // message that says WHY, rather than the generic "not pinned" it would
+    // otherwise fall into (no plain key can be pinned).
+    let pubkey = PubKey::parse(&sig.pubkey_blob).map_err(reject)?;
+    if matches!(pubkey, PubKey::Ed25519) {
+        return Err(reject(
+            "signature is from a plain ssh-ed25519 key — the trust root is \
+             hardware-mandatory (sk-ssh-ed25519 only)",
+        ));
+    }
 
     // The signature's namespace binding must be the namespace the caller is
     // authorizing under — a -release signature never authorizes a -stage.
@@ -140,11 +159,9 @@ fn verify_armored(
     put_string(&mut signed_data, &sig.hash_alg);
     put_string(&mut signed_data, &hashed_message);
 
-    let pubkey = PubKey::parse(&sig.pubkey_blob).map_err(reject)?;
     let raw_sig = RawSig::parse(&sig.sig_blob).map_err(reject)?;
 
     let (key_bytes, audit_suffix) = match (&pubkey, &raw_sig) {
-        (PubKey::Ed25519 { key }, RawSig::Ed25519 { .. }) => (key, String::new()),
         (PubKey::SkEd25519 { key, application }, RawSig::SkEd25519 { flags, counter, .. }) => {
             if flags & SK_FLAG_USER_PRESENCE == 0 {
                 return Err(reject(
@@ -218,7 +235,9 @@ impl SshSig {
 }
 
 enum PubKey {
-    Ed25519 { key: [u8; 32] },
+    /// Parsed for the explicit hardware-mandatory rejection only — never
+    /// verified against, so the key bytes are validated and discarded.
+    Ed25519,
     SkEd25519 { key: [u8; 32], application: Vec<u8> },
 }
 
@@ -227,7 +246,10 @@ impl PubKey {
         let mut r = Reader::new(blob);
         let kt = r.string()?;
         let parsed = match kt {
-            b if b == KT_ED25519.as_bytes() => PubKey::Ed25519 { key: key32(r.string()?)? },
+            b if b == KT_ED25519.as_bytes() => {
+                key32(r.string()?)?;
+                PubKey::Ed25519
+            }
             b if b == KT_SK_ED25519.as_bytes() => PubKey::SkEd25519 {
                 key: key32(r.string()?)?,
                 application: r.string()?.to_vec(),
@@ -247,7 +269,7 @@ impl PubKey {
 
     fn type_name(&self) -> &'static str {
         match self {
-            PubKey::Ed25519 { .. } => "ED25519",
+            PubKey::Ed25519 => "ED25519",
             PubKey::SkEd25519 { .. } => "ED25519-SK",
         }
     }
@@ -342,9 +364,9 @@ fn parse_signer_line(line: &str) -> Option<SignerEntry> {
 
     // Token 1 is either the key type or an options list; OpenSSH disambiguates
     // the same way — by whether it parses as a key.
-    let (options, kt_idx) = if is_known_keytype(&tokens[1]) {
+    let (options, kt_idx) = if is_trusted_keytype(&tokens[1]) {
         (None, 1)
-    } else if tokens.len() >= 4 && is_known_keytype(&tokens[2]) {
+    } else if tokens.len() >= 4 && is_trusted_keytype(&tokens[2]) {
         (Some(tokens[1].as_str()), 2)
     } else {
         return None;
@@ -365,8 +387,11 @@ fn parse_signer_line(line: &str) -> Option<SignerEntry> {
     Some(SignerEntry { principals, namespaces, key_blob })
 }
 
-fn is_known_keytype(s: &str) -> bool {
-    s == KT_ED25519 || s == KT_SK_ED25519
+/// The only key type the trust root honors — hardware-backed sk-ed25519.
+/// Plain `ssh-ed25519` deliberately absent: a software key line in
+/// allowed_signers must never widen trust (operator ruling, 2026-07-17).
+fn is_trusted_keytype(s: &str) -> bool {
+    s == KT_SK_ED25519
 }
 
 /// Parse an allowed_signers options token. Returns `Some(namespaces)` when
@@ -476,7 +501,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+pub(crate) fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
     out.extend_from_slice(s);
 }
@@ -549,7 +574,7 @@ const B64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Padded standard base64 (what SSH blobs and armor use).
-fn b64_encode(b: &[u8]) -> String {
+pub(crate) fn b64_encode(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
     for chunk in b.chunks(3) {
         let v = (chunk[0] as u32) << 16
@@ -579,8 +604,8 @@ fn fingerprint(key_blob: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::SkTestKey;
     use crate::{NS_RELEASE, NS_STAGE};
-    use ed25519_dalek::{Signer, SigningKey};
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -605,22 +630,20 @@ mod tests {
         p
     }
 
-    // -- The hardware-grounded test: runs everywhere, never skips. -----------
-
-    #[test]
-    fn real_yubikey_signature_verifies() {
-        let dir = tempfile::tempdir().unwrap();
-        let signers = fixture_signers(dir.path(), NS_STAGE);
-        let msg = std::fs::read(fixture("enroll-selftest.msg")).unwrap();
-        match verify_pure(&msg, &fixture("enroll-selftest.sig"), &signers, NS_STAGE) {
-            Ok(Verdict::Verified { signer }) => {
-                assert!(signer.contains("ED25519-SK"), "audit line: {signer}");
-                assert!(signer.contains("flags=0x05"), "audit line: {signer}");
-                assert!(signer.contains("counter=5"), "audit line: {signer}");
-            }
-            other => panic!("expected Verified, got {other:?}"),
+    fn pin_testkeys(dir: &Path, keys: &[&SkTestKey], namespaces: &str) -> PathBuf {
+        let p = dir.join("allowed_signers");
+        let mut content = String::new();
+        for k in keys {
+            content.push_str(&format!(
+                "{IDENTITY} namespaces=\"{namespaces}\" {}\n",
+                k.publine()
+            ));
         }
+        std::fs::write(&p, content).unwrap();
+        p
     }
+
+    // -- The hardware-grounded tests: run everywhere, never skip. -------------
 
     /// THE full-chain test: a signature minted by the operator's CURRENT
     /// ra-master-1 YubiKey (2026-07-16, post-re-enrollment), verified against
@@ -648,6 +671,21 @@ mod tests {
     }
 
     #[test]
+    fn real_yubikey_signature_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let signers = fixture_signers(dir.path(), NS_STAGE);
+        let msg = std::fs::read(fixture("enroll-selftest.msg")).unwrap();
+        match verify_pure(&msg, &fixture("enroll-selftest.sig"), &signers, NS_STAGE) {
+            Ok(Verdict::Verified { signer }) => {
+                assert!(signer.contains("ED25519-SK"), "audit line: {signer}");
+                assert!(signer.contains("flags=0x05"), "audit line: {signer}");
+                assert!(signer.contains("counter=5"), "audit line: {signer}");
+            }
+            other => panic!("expected Verified, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn real_signature_tampered_message_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let signers = fixture_signers(dir.path(), NS_STAGE);
@@ -672,22 +710,11 @@ mod tests {
         // untrusted (this is the revocation semantic — the live trust root
         // no longer pins this superseded credential).
         let dir = tempfile::tempdir().unwrap();
-        let (pk_line, _) = craft_sk_pubkey(7, b"ssh:other");
-        let signers = dir.path().join("allowed_signers");
-        std::fs::write(&signers, format!("{IDENTITY} namespaces=\"{NS_STAGE}\" {pk_line}\n"))
-            .unwrap();
+        let other = SkTestKey::new(7, "ssh:other");
+        let signers = pin_testkeys(dir.path(), &[&other], NS_STAGE);
         let msg = std::fs::read(fixture("enroll-selftest.msg")).unwrap();
         let r = verify_pure(&msg, &fixture("enroll-selftest.sig"), &signers, NS_STAGE);
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
-    }
-
-    #[test]
-    fn empty_signers_is_inert() {
-        let dir = tempfile::tempdir().unwrap();
-        let signers = dir.path().join("allowed_signers");
-        std::fs::write(&signers, "# nothing pinned\n").unwrap();
-        let v = verify_pure(b"x", &fixture("enroll-selftest.sig"), &signers, NS_STAGE).unwrap();
-        assert_eq!(v, Verdict::NoSignersPinned);
     }
 
     #[test]
@@ -698,96 +725,16 @@ mod tests {
         assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
     }
 
-    // -- Synthetic sk signatures: full control over flags/counter. -----------
-
-    /// Deterministic software stand-in for an sk key: same wire formats, same
-    /// U2F construction, keyed from a fixed seed (no RNG in tests).
-    fn sk_signing_key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
-    }
-
-    fn craft_sk_pubkey(seed: u8, application: &[u8]) -> (String, Vec<u8>) {
-        let vk = sk_signing_key(seed).verifying_key();
-        let mut blob = Vec::new();
-        put_string(&mut blob, KT_SK_ED25519.as_bytes());
-        put_string(&mut blob, vk.as_bytes());
-        put_string(&mut blob, application);
-        (format!("{KT_SK_ED25519} {} synthetic", b64_encode(&blob)), blob)
-    }
-
-    /// Assemble a complete armored sk SSHSIG over `msg`.
-    fn craft_sk_sshsig(
-        seed: u8,
-        application: &[u8],
-        namespace: &str,
-        msg: &[u8],
-        flags: u8,
-        counter: u32,
-    ) -> String {
-        let sk = sk_signing_key(seed);
-        let (_, pk_blob) = craft_sk_pubkey(seed, application);
-
-        let mut signed_data = Vec::new();
-        signed_data.extend_from_slice(MAGIC);
-        put_string(&mut signed_data, namespace.as_bytes());
-        put_string(&mut signed_data, b"");
-        put_string(&mut signed_data, b"sha512");
-        put_string(&mut signed_data, &Sha512::digest(msg));
-
-        let mut to_sign = Vec::new();
-        to_sign.extend_from_slice(&Sha256::digest(application));
-        to_sign.push(flags);
-        to_sign.extend_from_slice(&counter.to_be_bytes());
-        to_sign.extend_from_slice(&Sha256::digest(&signed_data));
-        let sig = sk.sign(&to_sign);
-
-        let mut sig_blob = Vec::new();
-        put_string(&mut sig_blob, KT_SK_ED25519.as_bytes());
-        put_string(&mut sig_blob, &sig.to_bytes());
-        sig_blob.push(flags);
-        sig_blob.extend_from_slice(&counter.to_be_bytes());
-
-        let mut whole = Vec::new();
-        whole.extend_from_slice(MAGIC);
-        whole.extend_from_slice(&SIG_VERSION.to_be_bytes());
-        put_string(&mut whole, &pk_blob);
-        put_string(&mut whole, namespace.as_bytes());
-        put_string(&mut whole, b"");
-        put_string(&mut whole, b"sha512");
-        put_string(&mut whole, &sig_blob);
-
-        let b64 = b64_encode(&whole);
-        let wrapped: String = b64
-            .as_bytes()
-            .chunks(70)
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("{ARMOR_BEGIN}\n{wrapped}\n{ARMOR_END}\n")
-    }
-
-    fn write_sk_case(
-        dir: &Path,
-        seed: u8,
-        namespace: &str,
-        msg: &[u8],
-        flags: u8,
-    ) -> (PathBuf, PathBuf) {
-        let app = b"ssh:synthetic";
-        let (pk_line, _) = craft_sk_pubkey(seed, app);
-        let signers = dir.join("allowed_signers");
-        std::fs::write(&signers, format!("{IDENTITY} namespaces=\"{namespace}\" {pk_line}\n"))
-            .unwrap();
-        let sig = dir.join("msg.sig");
-        std::fs::write(&sig, craft_sk_sshsig(seed, app, namespace, msg, flags, 42)).unwrap();
-        (signers, sig)
-    }
+    // -- Synthetic sk signatures: full control over flags/counter/hashalg. ---
 
     #[test]
     fn synthetic_sk_signature_verifies() {
         let dir = tempfile::tempdir().unwrap();
+        let key = SkTestKey::new(1, "ssh:synthetic");
+        let signers = pin_testkeys(dir.path(), &[&key], NS_STAGE);
         let msg = b"synthetic stage digest\n";
-        let (signers, sig) = write_sk_case(dir.path(), 1, NS_STAGE, msg, 0x05);
+        let sig = dir.path().join("msg.sig");
+        std::fs::write(&sig, key.sign_armored(NS_STAGE, msg, "sha512", 0x05, 42)).unwrap();
         match verify_pure(msg, &sig, &signers, NS_STAGE) {
             Ok(Verdict::Verified { signer }) => assert!(signer.contains("counter=42")),
             other => panic!("expected Verified, got {other:?}"),
@@ -795,13 +742,29 @@ mod tests {
     }
 
     #[test]
+    fn sha256_hashalg_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SkTestKey::new(1, "ssh:synthetic");
+        let signers = pin_testkeys(dir.path(), &[&key], NS_STAGE);
+        let msg = b"sha256-variant\n";
+        let sig = dir.path().join("msg.sig");
+        std::fs::write(&sig, key.sign_armored(NS_STAGE, msg, "sha256", 0x05, 1)).unwrap();
+        assert!(matches!(
+            verify_pure(msg, &sig, &signers, NS_STAGE),
+            Ok(Verdict::Verified { .. })
+        ));
+    }
+
+    #[test]
     fn sk_signature_without_user_presence_rejected() {
         // Valid math, but the presence flag is clear: minted without a touch.
         let dir = tempfile::tempdir().unwrap();
+        let key = SkTestKey::new(1, "ssh:synthetic");
+        let signers = pin_testkeys(dir.path(), &[&key], NS_STAGE);
         let msg = b"no-touch\n";
-        let (signers, sig) = write_sk_case(dir.path(), 1, NS_STAGE, msg, 0x04);
-        let r = verify_pure(msg, &sig, &signers, NS_STAGE);
-        match r {
+        let sig = dir.path().join("msg.sig");
+        std::fs::write(&sig, key.sign_armored(NS_STAGE, msg, "sha512", 0x04, 1)).unwrap();
+        match verify_pure(msg, &sig, &signers, NS_STAGE) {
             Err(VerifyError::Rejected { detail }) => {
                 assert!(detail.contains("user-presence"), "detail: {detail}")
             }
@@ -809,37 +772,7 @@ mod tests {
         }
     }
 
-    /// The cross-oracle: OpenSSH must accept our synthetic sk signature. This
-    /// proves the construction in BOTH verifiers is the same math — if our
-    /// U2F preimage were wrong, ssh-keygen would reject it (and the
-    /// real-fixture test above would fail in the other direction).
-    #[test]
-    fn openssh_accepts_our_synthetic_sk_signature() {
-        if !have_ssh_keygen() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let msg = b"oracle parity\n";
-        let (signers, sig) = write_sk_case(dir.path(), 3, NS_STAGE, msg, 0x05);
-        let msg_path = dir.path().join("msg");
-        std::fs::write(&msg_path, msg).unwrap();
-        let out = Command::new("ssh-keygen")
-            .arg("-Y").arg("verify")
-            .arg("-f").arg(&signers)
-            .arg("-I").arg(IDENTITY)
-            .arg("-n").arg(NS_STAGE)
-            .arg("-s").arg(&sig)
-            .stdin(std::fs::File::open(&msg_path).unwrap())
-            .output()
-            .expect("run ssh-keygen");
-        assert!(
-            out.status.success(),
-            "ssh-keygen rejected our synthetic sk signature: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // -- Software ed25519 via the OpenSSH signer (parity with Phase 1). ------
+    // -- Cross-oracle against OpenSSH (skip when absent). ---------------------
 
     fn have_ssh_keygen() -> bool {
         !matches!(
@@ -848,90 +781,92 @@ mod tests {
         )
     }
 
-    /// Generate a software key and sign `msg` with `ssh-keygen -Y sign`;
-    /// returns (signers path, sig path).
-    fn openssh_signed_case(
-        dir: &Path,
-        namespace: &str,
-        msg: &[u8],
-        hashalg: Option<&str>,
-    ) -> (PathBuf, PathBuf) {
-        let key = dir.join("k");
+    fn openssh_verify(signers: &Path, sig: &Path, msg_path: &Path, ns: &str) -> bool {
+        Command::new("ssh-keygen")
+            .args(["-Y", "verify", "-f"])
+            .arg(signers)
+            .args(["-I", IDENTITY, "-n", ns, "-s"])
+            .arg(sig)
+            .stdin(std::fs::File::open(msg_path).map(std::process::Stdio::from).unwrap())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// OpenSSH must accept our synthetic sk signature — proof both verifiers
+    /// compute the same sk math (the real-fixture test proves the other
+    /// direction against hardware).
+    #[test]
+    fn openssh_accepts_our_synthetic_sk_signature() {
+        if !have_ssh_keygen() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = SkTestKey::new(3, "ssh:synthetic");
+        let signers = pin_testkeys(dir.path(), &[&key], NS_STAGE);
+        let msg = b"oracle parity\n";
+        let msg_path = dir.path().join("msg");
+        std::fs::write(&msg_path, msg).unwrap();
+        let sig = dir.path().join("msg.sig");
+        std::fs::write(&sig, key.sign_armored(NS_STAGE, msg, "sha512", 0x05, 1)).unwrap();
+        assert!(
+            openssh_verify(&signers, &sig, &msg_path, NS_STAGE),
+            "ssh-keygen rejected our synthetic sk signature"
+        );
+        assert!(matches!(
+            verify_pure(msg, &sig, &signers, NS_STAGE),
+            Ok(Verdict::Verified { .. })
+        ));
+    }
+
+    /// THE INTENTIONAL DIVERGENCE (hardware-mandatory ruling): a software
+    /// ssh-ed25519 key, pinned and signed correctly, verifies under
+    /// ssh-keygen — and is REJECTED here. If this test ever fails on the
+    /// pure side, the hardware-mandatory rule has regressed.
+    #[test]
+    fn software_key_rejected_where_openssh_accepts() {
+        if !have_ssh_keygen() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let keyfile = dir.path().join("k");
         let st = Command::new("ssh-keygen")
-            .args(["-t", "ed25519", "-N", "", "-C", "test", "-f"])
-            .arg(&key)
+            .args(["-t", "ed25519", "-N", "", "-C", "software", "-f"])
+            .arg(&keyfile)
             .output()
             .expect("keygen");
         assert!(st.status.success());
-        let publine = std::fs::read_to_string(dir.join("k.pub")).unwrap();
-        let signers = dir.join("allowed_signers");
+        let publine = std::fs::read_to_string(dir.path().join("k.pub")).unwrap();
+        let signers = dir.path().join("allowed_signers");
         std::fs::write(
             &signers,
-            format!("{IDENTITY} namespaces=\"{namespace}\" {}\n", publine.trim()),
+            format!("{IDENTITY} namespaces=\"{NS_STAGE}\" {}\n", publine.trim()),
         )
         .unwrap();
-        let msg_path = dir.join("msg");
+        let msg = b"software-signed digest\n";
+        let msg_path = dir.path().join("msg");
         std::fs::write(&msg_path, msg).unwrap();
-        let mut cmd = Command::new("ssh-keygen");
-        cmd.args(["-Y", "sign", "-n", namespace]);
-        if let Some(h) = hashalg {
-            cmd.args(["-O", &format!("hashalg={h}")]);
-        }
-        let st = cmd.arg("-f").arg(&key).arg(&msg_path).output().expect("sign");
-        assert!(st.status.success(), "sign failed: {st:?}");
-        (signers, dir.join("msg.sig"))
-    }
+        let st = Command::new("ssh-keygen")
+            .args(["-Y", "sign", "-n", NS_STAGE, "-f"])
+            .arg(&keyfile)
+            .arg(&msg_path)
+            .output()
+            .expect("sign");
+        assert!(st.status.success());
+        let sig = dir.path().join("msg.sig");
 
-    #[test]
-    fn openssh_signed_ed25519_verifies_pure() {
-        if !have_ssh_keygen() {
-            return;
+        // OpenSSH: perfectly happy.
+        assert!(
+            openssh_verify(&signers, &sig, &msg_path, NS_STAGE),
+            "precondition: ssh-keygen should accept the software-key signature"
+        );
+        // Us: refused, with the reason named.
+        match verify_pure(msg, &sig, &signers, NS_STAGE) {
+            Err(VerifyError::Rejected { detail }) => {
+                assert!(detail.contains("hardware-mandatory"), "detail: {detail}")
+            }
+            other => panic!("expected hardware-mandatory rejection, got {other:?}"),
         }
-        let dir = tempfile::tempdir().unwrap();
-        let msg = b"sha256sums-content\n";
-        let (signers, sig) = openssh_signed_case(dir.path(), NS_RELEASE, msg, None);
-        match verify_pure(msg, &sig, &signers, NS_RELEASE) {
-            Ok(Verdict::Verified { signer }) => assert!(signer.contains("ED25519")),
-            other => panic!("expected Verified, got {other:?}"),
-        }
-        // Tampered → rejected.
-        let r = verify_pure(b"TAMPERED\n", &sig, &signers, NS_RELEASE);
-        assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
-        // Wrong namespace → rejected.
-        let r = verify_pure(msg, &sig, &signers, NS_STAGE);
-        assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
-    }
-
-    #[test]
-    fn openssh_sha256_hashalg_verifies_pure() {
-        if !have_ssh_keygen() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let msg = b"sha256-variant\n";
-        let (signers, sig) = openssh_signed_case(dir.path(), NS_RELEASE, msg, Some("sha256"));
-        match verify_pure(msg, &sig, &signers, NS_RELEASE) {
-            Ok(Verdict::Verified { .. }) => {}
-            other => panic!("expected Verified, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn untrusted_signer_is_rejected() {
-        if !have_ssh_keygen() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let msg = b"unauthorized-release\n";
-        // Sign with one software key…
-        let (_, sig) = openssh_signed_case(dir.path(), NS_RELEASE, msg, None);
-        // …but pin a DIFFERENT key.
-        let (pk_line, _) = craft_sk_pubkey(9, b"ssh:elsewhere");
-        let signers = dir.path().join("other_signers");
-        std::fs::write(&signers, format!("{IDENTITY} namespaces=\"{NS_RELEASE}\" {pk_line}\n"))
-            .unwrap();
-        let r = verify_pure(msg, &sig, &signers, NS_RELEASE);
-        assert!(matches!(r, Err(VerifyError::Rejected { .. })), "got {r:?}");
     }
 
     // -- Robustness on malformed inputs (no panics, all rejections). ---------
@@ -954,11 +889,8 @@ mod tests {
             assert!(matches!(r, Err(VerifyError::Rejected { .. })), "case {i}: {r:?}");
         }
         // Truncated blob: valid armor around a chopped SSHSIG.
-        let full = craft_sk_sshsig(1, b"ssh:x", NS_STAGE, b"m", 0x05, 1);
-        let body: String = full
-            .lines()
-            .filter(|l| !l.starts_with("-----"))
-            .collect();
+        let full = SkTestKey::new(1, "ssh:x").sign_armored(NS_STAGE, b"m", "sha512", 0x05, 1);
+        let body: String = full.lines().filter(|l| !l.starts_with("-----")).collect();
         let blob = b64_decode(&body).unwrap();
         let truncated = &blob[..blob.len() - 10];
         let p = dir.path().join("trunc.sig");
@@ -972,7 +904,7 @@ mod tests {
     fn wrong_version_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let signers = fixture_signers(dir.path(), NS_STAGE);
-        let full = craft_sk_sshsig(1, b"ssh:x", NS_STAGE, b"m", 0x05, 1);
+        let full = SkTestKey::new(1, "ssh:x").sign_armored(NS_STAGE, b"m", "sha512", 0x05, 1);
         let body: String = full.lines().filter(|l| !l.starts_with("-----")).collect();
         let mut blob = b64_decode(&body).unwrap();
         blob[9] = 2; // version u32 big-endian low byte: 1 → 2
@@ -992,17 +924,19 @@ mod tests {
 
     #[test]
     fn unenforceable_signer_lines_are_dropped() {
-        // cert-authority, valid-before, unknown options, glob principals:
-        // every one of these lines must be IGNORED (narrowing trust).
-        let (pk_line, _) = craft_sk_pubkey(1, b"ssh:synthetic");
+        // cert-authority, valid-before, unknown options, glob principals,
+        // and — hardware-mandatory — plain ssh-ed25519 keys: every one of
+        // these lines must be IGNORED (narrowing trust).
+        let pk_line = SkTestKey::new(1, "ssh:synthetic").publine();
         let content = format!(
             "{IDENTITY} cert-authority {pk_line}\n\
              {IDENTITY} valid-before=\"20301231\" {pk_line}\n\
              {IDENTITY} frobnicate=yes {pk_line}\n\
-             rotten-* namespaces=\"{NS_STAGE}\" {pk_line}\n"
+             rotten-* namespaces=\"{NS_STAGE}\" {pk_line}\n\
+             {IDENTITY} namespaces=\"{NS_STAGE}\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP15ZeSJYWryHN2WEHDlJbWk/vA+j5JFgb9RSzT1SHve software\n"
         );
         assert!(parse_signers(&content).is_empty());
-        // And the same key on a clean line IS kept.
+        // And the same sk key on a clean line IS kept.
         let clean = format!("{IDENTITY} namespaces=\"{NS_STAGE}\" {pk_line}\n");
         assert_eq!(parse_signers(&clean).len(), 1);
     }
@@ -1010,7 +944,8 @@ mod tests {
     #[test]
     fn repo_allowed_signers_parses_fully() {
         // Every line of the LIVE trust root must be enforceable by this
-        // verifier — 4 pinned keys, all bound to the three namespaces.
+        // verifier — 4 pinned hardware keys, all bound to the three
+        // namespaces.
         let content = std::fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../release-signing/allowed_signers"),
         )

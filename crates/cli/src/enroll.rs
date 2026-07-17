@@ -32,11 +32,13 @@ use rotten_apple_signing::{verify_pure, Verdict, NS_STAGE};
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Tier {
     /// FIDO2 hardware key (ed25519-sk, resident, verify-required). The
-    /// private key never exists outside the device. Recommended.
+    /// private key never exists outside the device. The only tier that
+    /// can sign: the trust root is hardware-mandatory.
     Hardware,
-    /// Software ed25519 keyfile. Real signing, but the private key lives
-    /// on disk — protect it with a passphrase and treat the machine as
-    /// part of the trust boundary.
+    /// REFUSED by doctrine (operator ruling, 2026-07-17): the trust root
+    /// honors only hardware-backed keys, and the verifier enforces it —
+    /// a software key would be pinned but never verify. Kept as a flag
+    /// value so the refusal explains itself instead of "unknown tier".
     Software,
     /// Enroll nothing. Verifiers stay inert (SHA256-only with a warning);
     /// signed updates and build-from-inside are unavailable until a key
@@ -72,6 +74,15 @@ pub fn cmd_enroll(
         println!("with a SHA256-only warning until a key is pinned. Re-run");
         println!("`rotten-apple enroll` whenever you're ready.");
         return ExitCode::SUCCESS;
+    }
+    if tier == Tier::Software {
+        eprintln!("enroll: the trust root is HARDWARE-MANDATORY (operator ruling,");
+        eprintln!("2026-07-17). A software key would be pinned but the verifier");
+        eprintln!("refuses plain ssh-ed25519 by design — the pin would be a trap.");
+        eprintln!("Use a FIDO2 hardware key (--tier hardware), or stay inert");
+        eprintln!("(--tier none): everything boots and runs without a key; only");
+        eprintln!("signed updates and build-from-inside need one.");
+        return ExitCode::from(2);
     }
 
     if !have_ssh_keygen() {
@@ -148,22 +159,7 @@ pub fn cmd_enroll(
                 "-f", &key_path.to_string_lossy(),
             ]))
         }
-        Tier::Software => {
-            println!();
-            println!("Generating a SOFTWARE ed25519 key at {}.", key_path.display());
-            println!("The private key will live on this disk: set a passphrase at");
-            println!("the prompt, and understand this machine is now part of the");
-            println!("trust boundary for everything the key can authorize.");
-            if !yes && !confirm("Generate now?") {
-                return ExitCode::from(2);
-            }
-            run_interactive(Command::new("ssh-keygen").args([
-                "-t", "ed25519",
-                "-C", &comment,
-                "-f", &key_path.to_string_lossy(),
-            ]))
-        }
-        Tier::None => unreachable!(),
+        Tier::Software | Tier::None => unreachable!("refused/handled above"),
     };
     if !ok {
         eprintln!("enroll: key generation failed — nothing was changed.");
@@ -240,9 +236,9 @@ pub fn cmd_enroll(
 
 fn prompt_tier() -> Option<Tier> {
     println!("Trust posture — what will sign for this trust root?");
-    println!("  [1] hardware FIDO2 key (recommended: non-extractable, touch+PIN)");
-    println!("  [2] software ed25519 keyfile (real signing, key lives on disk)");
-    println!("  [3] none for now (stay inert; everything still boots and runs)");
+    println!("  [1] hardware FIDO2 key (non-extractable, touch+PIN) — the only");
+    println!("      tier that signs: the trust root is hardware-mandatory");
+    println!("  [2] none for now (stay inert; everything still boots and runs)");
     loop {
         print!("choice [1]: ");
         let _ = std::io::stdout().flush();
@@ -252,9 +248,8 @@ fn prompt_tier() -> Option<Tier> {
         }
         match line.trim() {
             "" | "1" => return Some(Tier::Hardware),
-            "2" => return Some(Tier::Software),
-            "3" => return Some(Tier::None),
-            other => println!("unrecognized: {other:?} — 1, 2 or 3"),
+            "2" => return Some(Tier::None),
+            other => println!("unrecognized: {other:?} — 1 or 2"),
         }
     }
 }

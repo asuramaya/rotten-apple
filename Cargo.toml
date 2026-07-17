@@ -18,6 +18,7 @@ members = [
     "crates/dom0-memd",
     "crates/signing",
     "crates/staging",
+    "crates/presenter",
 ]
 
 [workspace.package]

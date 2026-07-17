@@ -971,6 +971,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rotten-apple-presenter"
+version = "0.0.1"
+
+[[package]]
 name = "rotten-apple-signing"
 version = "0.0.1"
 dependencies = [

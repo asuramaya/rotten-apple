@@ -1,0 +1,16 @@
+[package]
+name = "rotten-apple-presenter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "dom0 displif presenter — grant-maps the guest's PV framebuffer and puts it on the panel (task #19 M3)."
+
+# No FFI deps yet: this crate is the presenter's testable BRAIN — the
+# xenstore-driven displif handshake state machine and the frame-sink
+# abstraction, both over traits so the whole flow is unit-tested with fakes
+# on a dev box. The metal increment (a libxenstore/libxengnttab/libxenevtchn
+# FFI XenStore + GntFramebuffer, and a KMS/DRM FrameSink) plugs into these
+# same traits without touching the state machine.
+[dependencies]
+
+[dev-dependencies]

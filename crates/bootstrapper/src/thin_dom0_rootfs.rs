@@ -939,9 +939,19 @@ if [ -e /sys/class/net/wlan0 ] && [ -f "$WPA_CONF" ]; then
     UPLINK=wlan0
     _wpa_log=/var/log/wpa.log
     [ -d /var/lib/rotten-apple/log ] && _wpa_log=/var/lib/rotten-apple/log/wpa.log
-    stage "uplink: wlan0 (starting wpa_supplicant, conf $WPA_CONF, background)"
-    (wpa_supplicant -B -i wlan0 -c "$WPA_CONF" \
-        </dev/null >"$_wpa_log" 2>&1) &
+    # Link up BEFORE the supplicant (one less race class). Log via -f -t,
+    # NOT a shell redirect: with -B the daemon closes stdout at fork, so a
+    # redirect captures exactly one line and the whole association story
+    # is INVISIBLE (metal 2026-07-18: "SCANNING forever" over a blind log).
+    try "uplink up (wlan0)" ip link set wlan0 up
+    stage "uplink: wlan0 (starting wpa_supplicant, conf $WPA_CONF)"
+    try "wpa_supplicant start" \
+        wpa_supplicant -B -t -f "$_wpa_log" -i wlan0 -c "$WPA_CONF"
+    # Event hook: on CONNECTED, bounce dhclient (wpa-action.sh). An
+    # association can land minutes after boot or after an [N]-panel join,
+    # and the lease must never wait on the boot dhclient's retry backoff.
+    (wpa_cli -B -i wlan0 -a /etc/rotten-apple/wpa-action.sh \
+        </dev/null >>"$_wpa_log" 2>&1) &
 else
     for _eth in /sys/class/net/eth*; do
         [ -e "$_eth" ] || continue
@@ -1494,6 +1504,25 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 /// bring-up harness ([[project_thindom0_qemu_simulator]]) still works.
 /// Anything not in a seed's dep chain is simply absent — modprobe of an
 /// unmatched modalias in /init fails gracefully (it's wrapped in `try`).
+/// wpa_cli action hook: `$1`=iface `$2`=event. On association, bounce the
+/// DHCP client immediately — dhclient's own retry backoff can sit minutes
+/// between attempts, which reads as "associated but never got a lease"
+/// (metal 2026-07-18). Everything it does is logged to the state volume so
+/// the story is readable from the cockpit [N] panel.
+const WPA_ACTION_SH: &str = r#"#!/bin/sh
+# rotten-apple wpa_cli -a hook (busybox ash).
+LOG=/var/lib/rotten-apple/log/wpa-action.log
+[ -d /var/lib/rotten-apple/log ] || LOG=/var/log/wpa-action.log
+echo "$(date -u '+%H:%M:%S') event: $1 $2" >> "$LOG"
+case "$2" in
+CONNECTED)
+    dhclient -r "$1" >>"$LOG" 2>&1
+    dhclient -nw "$1" >>"$LOG" 2>&1
+    echo "$(date -u '+%H:%M:%S') dhclient bounced on $1" >> "$LOG"
+    ;;
+esac
+"#;
+
 /// Minimal `block` hotplug script for a udev-less busybox dom0. libxl runs
 /// this per disk with XENBUS_PATH=backend/vbd/<domid>/<devid> (xenstore
 /// paths without a leading `/` resolve relative to dom0's home). For a phy
@@ -1955,6 +1984,23 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         step: "write allowed_signers", detail: e.to_string(),
     })?;
     log("bake", format!("→ {}/allowed_signers (stage-gate trust root)", etc_dir.display()));
+
+    // 5c-ter. wpa-action.sh — wpa_cli's event hook: dhclient bounced the
+    // moment association lands (see the /init uplink block rationale).
+    std::fs::write(etc_dir.join("wpa-action.sh"), WPA_ACTION_SH).map_err(|e| {
+        RootfsError::Step { step: "write wpa-action.sh", detail: e.to_string() }
+    })?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            etc_dir.join("wpa-action.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .map_err(|e| RootfsError::Step {
+            step: "chmod wpa-action.sh", detail: e.to_string(),
+        })?;
+    }
+    log("bake", format!("→ {}/wpa-action.sh (association → dhclient hook)", etc_dir.display()));
 
     // 5c-bis. wifi-modules — the wireless driver's op-mode holders, one
     // per line, for /init's explicit modprobe (see RootfsSpec doc).
@@ -2506,8 +2552,14 @@ mod tests {
         assert!(s.contains("UPLINK=wlan0"), "wlan0 branch must set UPLINK=wlan0: {s}");
         assert!(s.contains("for _eth in /sys/class/net/eth*"),
                 "wired fallback must scan /sys/class/net/eth*: {s}");
-        assert!(s.contains("wpa_supplicant -B -i wlan0"),
-                "wlan0 branch must start wpa_supplicant backgrounded: {s}");
+        assert!(s.contains("wpa_supplicant -B -t -f \"$_wpa_log\" -i wlan0"),
+                "wpa_supplicant must log via -f (its daemonize closes stdout, \
+                 so a shell redirect goes blind after one line) + -t stamps: {s}");
+        let link_up = s.find("uplink up (wlan0)").expect("wlan0 link-up step");
+        let wpa_start = s.find("wpa_supplicant -B").expect("wpa start");
+        assert!(link_up < wpa_start, "wlan0 must be up before the supplicant starts");
+        assert!(s.contains("wpa_cli -B -i wlan0 -a /etc/rotten-apple/wpa-action.sh"),
+                "association→dhclient event hook must be armed: {s}");
         assert!(s.contains("_wlan_wait"),
                 "must wait a bounded window for wlan0 to register (iwlwifi \
                  creates the netdev asynchronously) before wired fallback: {s}");

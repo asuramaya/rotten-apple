@@ -248,10 +248,47 @@ pub fn join(net: &ScanNet, psk: Option<&str>) -> Vec<String> {
     step("select_network (switching)", &["select_network", &id]);
     step("re-enable known networks", &["enable_network", "all"]);
     if step("save_config (persists across reboots)", &["save_config"]) {
-        notes.push("watch the header net line — associating…".into());
+        notes.push("watch the wpa.log tail below — the association story \
+                    streams there".into());
     } else {
         notes.push("NOT persisted (update_config missing in conf?) — join is \
                     live for this boot only".into());
+    }
+    if let Ok(st) = wpa(&["status"])
+        && let Some(state) = st.lines().find_map(|l| l.strip_prefix("wpa_state="))
+    {
+        notes.push(format!("state now: {state}"));
+    }
+    notes
+}
+
+/// `[i]` — the why-is-it-not-connecting dump: wpa_state + per-network
+/// registration state. `list_networks` flags are the key diagnostic:
+/// [TEMP-DISABLED] = repeated auth failures (almost always a wrong PSK),
+/// [DISABLED] = a select_network stranded it.
+pub fn info() -> Vec<String> {
+    let mut notes = Vec::new();
+    match wpa(&["status"]) {
+        Ok(st) => {
+            for l in st.lines() {
+                if l.starts_with("wpa_state=")
+                    || l.starts_with("ssid=")
+                    || l.starts_with("ip_address=")
+                    || l.starts_with("bssid=")
+                {
+                    notes.push(format!("status: {l}"));
+                }
+            }
+        }
+        Err(e) => notes.push(e),
+    }
+    match wpa(&["list_networks"]) {
+        Ok(ls) => {
+            for l in ls.lines().skip(1) {
+                notes.push(format!("net: {l}"));
+            }
+        }
+        Err(e) => notes.push(e),
     }
     notes
 }
@@ -360,12 +397,12 @@ pub fn render(
         }
         if nets.len() > visible {
             lines.push(Line::from(Span::styled(
-                format!("  … {} more (PgUp/PgDn)", nets.len() - visible), dim)));
+                format!("  … {} more ([u]/[d] page)", nets.len() - visible), dim)));
         }
     }
 
     lines.push(Line::raw(""));
-    for note in notes.iter().rev().take(5).rev() {
+    for note in notes.iter().rev().take(9).rev() {
         lines.push(Line::from(Span::styled(format!("  {}", truncate(note, 90)),
             Style::default().fg(Color::Yellow))));
     }

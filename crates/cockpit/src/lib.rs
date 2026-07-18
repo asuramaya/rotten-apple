@@ -2708,11 +2708,11 @@ impl State {
                         if *selected + 1 < entries.len() { *selected += 1; }
                         None
                     }
-                    KeyCode::PageUp => {
+                    KeyCode::PageUp | KeyCode::Char('u') => {
                         *selected = selected.saturating_sub(10);
                         None
                     }
-                    KeyCode::PageDown => {
+                    KeyCode::PageDown | KeyCode::Char('d') => {
                         if !entries.is_empty() {
                             *selected = (*selected + 10).min(entries.len() - 1);
                         }
@@ -2783,14 +2783,18 @@ impl State {
                             if *selected + 1 < nets.len() { *selected += 1; }
                             None
                         }
-                        KeyCode::PageUp => {
+                        KeyCode::PageUp | KeyCode::Char('u') => {
                             *selected = selected.saturating_sub(10);
                             None
                         }
-                        KeyCode::PageDown => {
+                        KeyCode::PageDown | KeyCode::Char('d') => {
                             if !nets.is_empty() {
                                 *selected = (*selected + 10).min(nets.len() - 1);
                             }
+                            None
+                        }
+                        KeyCode::Char('i') => {
+                            notes.extend(net_panel::info());
                             None
                         }
                         KeyCode::Char('r') | KeyCode::Char('N') => {
@@ -3104,11 +3108,12 @@ impl State {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_selection(-1); None
             }
-            // Compact laptop layouts reach PgUp/PgDn as Fn+arrows (Dell:
-            // the arrow keys carry a small "pg" legend) — honor them as
-            // big jumps so long lists are navigable without dedicated keys.
-            KeyCode::PageDown => { self.move_selection(10); None }
-            KeyCode::PageUp   => { self.move_selection(-10); None }
+            // Compact laptop layouts have no PgUp/PgDn keys and their
+            // Fn+arrow combos don't reach the console either (metal
+            // 2026-07-18, Dell "pg"-legend arrows emit nothing) — so the
+            // page jumps are ALSO plain letters, which every keyboard has.
+            KeyCode::PageDown | KeyCode::Char('d') => { self.move_selection(10); None }
+            KeyCode::PageUp   | KeyCode::Char('u') => { self.move_selection(-10); None }
             KeyCode::Char('s') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
@@ -4285,7 +4290,9 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
                 push(&mut primary, "↑/↓", " select");
                 push(&mut primary, "Enter", " join");
                 push(&mut primary, "r", "escan");
+                push(&mut primary, "i", "nfo (why not connected?)");
                 push(&mut primary, "l", " renew lease");
+                push(&mut primary, "u/d", " page");
                 push(&mut primary, "Esc", " close");
             }
         }

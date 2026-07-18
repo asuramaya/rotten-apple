@@ -2169,16 +2169,21 @@ enum GuidanceTone {
     Problem,
 }
 
-/// The action Enter performs. Deliberately a tiny set: Enter must always be
-/// safe to press. Nothing here destroys anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PrimaryAction {
-    /// The primary guest exists but is stopped → start it.
+/// What Enter does RIGHT NOW for the SELECTED row. Deliberately a tiny
+/// set: Enter must always be safe to press — nothing here destroys
+/// anything. The one source both
+/// the Enter handler and the footer's green caption render from — the
+/// caption cannot lie because it IS the handler's input (UX ruling
+/// 6c0b168c: selection-driven Enter, info-only band).
+#[derive(Debug, Clone, PartialEq)]
+enum SelectionAction {
+    /// Selected guest exists but is stopped → start it.
     StartGuest(GuestHandle),
-    /// The primary guest was never created (or its create failed) → create it
+    /// The GHOST ROW is selected: the configured primary guest has no
+    /// live domain (never created, or its create failed) → create it
     /// from the manifest. This is the retry path after a failed boot.
     CreatePrimary,
-    /// The guest is running → put its console on this screen.
+    /// Selected guest is running → put its console on this screen.
     AttachConsole(u32),
 }
 
@@ -2618,14 +2623,16 @@ impl State {
                 self.toast(ToastKind::Error, format!("backend: {e}"));
             }
             Msg::Snapshot(s) => {
-                let max = s.domains.len().saturating_sub(1);
-                let cur = self.list_state.selected().unwrap_or(0).min(max);
-                if !s.domains.is_empty() {
-                    self.list_state.select(Some(cur));
-                } else {
-                    self.list_state.select(None);
-                }
                 self.snapshot = Some(s);
+                // Clamp against ROWS (domains + ghost), not domains alone —
+                // the ghost row must stay selectable across refreshes.
+                let rows = self.row_count();
+                if rows == 0 {
+                    self.list_state.select(None);
+                } else {
+                    let cur = self.list_state.selected().unwrap_or(0).min(rows - 1);
+                    self.list_state.select(Some(cur));
+                }
             }
             Msg::Event(e) => {
                 let kind = match e.kind {
@@ -2661,6 +2668,17 @@ impl State {
     }
 
     fn handle_key(&mut self, k: KeyEvent) -> Option<Cmd> {
+        // Any key during the autostart countdown cancels it — the band SAYS
+        // so, and the band must never name an act that isn't wired (the
+        // pre-pivot band promised Esc here and nothing listened). The
+        // cancelling key is consumed: its only meaning is "stay here".
+        if self.autostart_deadline.is_some() {
+            self.autostart_deadline = None;
+            let name = self.primary_guest.clone().unwrap_or_else(|| "the guest".into());
+            self.toast(ToastKind::Info,
+                format!("autostart cancelled — Enter on {name} starts it"));
+            return None;
+        }
         // Esc cancels overlay/prompt regardless of mode. One nuance: in the
         // network panel's PSK entry, Esc cancels the ENTRY (back to the scan
         // list), not the panel — a mistyped passphrase shouldn't eject the
@@ -2718,9 +2736,13 @@ impl State {
                         }
                         None
                     }
-                    KeyCode::Char('S') | KeyCode::Char('s') => {
+                    KeyCode::Char('S') | KeyCode::Char('s') | KeyCode::Char('r') => {
                         // Rescan the outbox (blocking; mount+scan+umount is
-                        // fast, and this is an explicit operator act).
+                        // fast, and this is an explicit operator act). `r`
+                        // means rescan/refresh EVERYWHERE in the cockpit —
+                        // it used to mean reject here, which primed muscle
+                        // memory to drop a candidate (keymap audit,
+                        // UX ruling 6c0b168c).
                         let (entries, notes) = staging_panel::scan_and_list();
                         self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
                         None
@@ -2739,7 +2761,10 @@ impl State {
                         }
                         None
                     }
-                    KeyCode::Char('r') => {
+                    // Destructive lives on `x`, matching the domain list's
+                    // shut-down family — never on a key that means
+                    // refresh elsewhere.
+                    KeyCode::Char('x') => {
                         if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
                             let mut notes = std::mem::take(notes);
                             notes.push(staging_panel::reject_entry(&id));
@@ -2823,10 +2848,6 @@ impl State {
                                     notes.extend(net_panel::join(&n, None));
                                 }
                             }
-                            None
-                        }
-                        KeyCode::Char('q') => {
-                            self.mode = Mode::Normal;
                             None
                         }
                         _ => None,
@@ -3077,8 +3098,8 @@ impl State {
             // are (start the desktop / retry a failed start / show a running
             // desktop on this screen), and is NEVER destructive. Everything
             // else on this screen is optional.
-            KeyCode::Enter => match primary_action(self) {
-                Some(PrimaryAction::AttachConsole(domid)) => {
+            KeyCode::Enter => match self.selection_action() {
+                Some(SelectionAction::AttachConsole(domid)) => {
                     // pending_console_attach is only read AFTER the UI loop
                     // exits — without should_quit the request sits ignored
                     // and Enter looks dead (metal, 2026-07-16). [t] below
@@ -3087,8 +3108,8 @@ impl State {
                     self.should_quit = true;
                     None
                 }
-                Some(PrimaryAction::StartGuest(handle)) => Some(Cmd::Start(handle)),
-                Some(PrimaryAction::CreatePrimary) => {
+                Some(SelectionAction::StartGuest(handle)) => Some(Cmd::Start(handle)),
+                Some(SelectionAction::CreatePrimary) => {
                     self.last_create_error = None;   // a retry clears the old complaint
                     Some(Cmd::CreateFromManifest(self.config.manifest_path.clone()))
                 }
@@ -3336,9 +3357,8 @@ impl State {
     }
 
     fn move_selection(&mut self, delta: i32) {
-        let Some(snap) = &self.snapshot else { return };
-        if snap.domains.is_empty() { return }
-        let n = snap.domains.len() as i32;
+        let n = self.row_count() as i32;
+        if n == 0 { return }
         let cur = self.list_state.selected().unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(n);
         self.list_state.select(Some(next as usize));
@@ -3348,6 +3368,51 @@ impl State {
         let snap = self.snapshot.as_ref()?;
         let idx = self.list_state.selected()?;
         snap.domains.get(idx)
+    }
+
+    /// The configured primary guest's name when it has NO live domain —
+    /// the GHOST ROW, rendered at the bottom of the list so selection can
+    /// reach a guest that was never created (or whose create failed).
+    /// Enter on it creates from the manifest. The list is the complete
+    /// truth: everything actionable is selectable.
+    fn ghost_primary(&self) -> Option<&str> {
+        let primary = self.primary_guest.as_deref()?;
+        let snap = self.snapshot.as_ref()?;
+        let exists = snap.domains.iter().any(|d| {
+            !is_dom0(&d.handle) && (d.handle.0 == primary || d.name == primary)
+        });
+        if exists { None } else { Some(primary) }
+    }
+
+    /// Selectable rows: live domains + the ghost row when present.
+    fn row_count(&self) -> usize {
+        let n = self.snapshot.as_ref().map(|s| s.domains.len()).unwrap_or(0);
+        n + usize::from(self.ghost_primary().is_some())
+    }
+
+    /// See [`SelectionAction`]. None = Enter is inert (dom0 selected,
+    /// backend down, or nothing selected) — and the footer then shows no
+    /// green caption, which is the truth.
+    fn selection_action(&self) -> Option<SelectionAction> {
+        if self.backend_error.is_some() {
+            return None;
+        }
+        if let Some(d) = self.selected_domain() {
+            if is_dom0(&d.handle) {
+                return None;
+            }
+            return match d.state {
+                GuestState::Running | GuestState::Idle =>
+                    handle_to_domid(&d.handle).map(SelectionAction::AttachConsole),
+                _ => Some(SelectionAction::StartGuest(d.handle.clone())),
+            };
+        }
+        // Selection past the real domains = the ghost row, when present.
+        let n_domains = self.snapshot.as_ref().map(|s| s.domains.len()).unwrap_or(0);
+        if self.ghost_primary().is_some() && self.list_state.selected() == Some(n_domains) {
+            return Some(SelectionAction::CreatePrimary);
+        }
+        None
     }
 }
 
@@ -3712,13 +3777,17 @@ fn render_confirm_boot_mode(
 ///
 /// Order is deliberate: the most alarming true thing wins. A user whose Xen is
 /// dead should not be told "press Enter to start your desktop".
-fn primary_action(state: &State) -> Option<PrimaryAction> {
-    if state.backend_error.is_some() {
-        return None;
-    }
-    // The guest we exist to run. Prefer the live domain; fall back to the
-    // manifest name so we can still offer a retry when the domain does not
-    // exist at all — which is precisely the failed-create case.
+/// The primary guest's lifecycle state, selection-independent — what the
+/// info-only band narrates. Keys live in the footer caption; the band
+/// only ever names a key as a FACT that works in that state.
+enum PrimaryStatus {
+    Running,
+    Stopped,
+    NotCreated,
+    NoPrimaryConfigured,
+}
+
+fn primary_status(state: &State) -> PrimaryStatus {
     let primary = state.primary_guest.as_deref();
     let domain = state.snapshot.as_ref().and_then(|snap| {
         snap.domains.iter().find(|d| {
@@ -3726,16 +3795,13 @@ fn primary_action(state: &State) -> Option<PrimaryAction> {
                 && primary.is_none_or(|p| d.handle.0 == p || d.name == p)
         })
     });
-
     match domain {
         Some(d) => match d.state {
-            GuestState::Running | GuestState::Idle =>
-                handle_to_domid(&d.handle).map(PrimaryAction::AttachConsole),
-            _ => Some(PrimaryAction::StartGuest(d.handle.clone())),
+            GuestState::Running | GuestState::Idle => PrimaryStatus::Running,
+            _ => PrimaryStatus::Stopped,
         },
-        // No such domain: it was never created, or its create failed.
-        None if primary.is_some() => Some(PrimaryAction::CreatePrimary),
-        None => None,
+        None if primary.is_some() => PrimaryStatus::NotCreated,
+        None => PrimaryStatus::NoPrimaryConfigured,
     }
 }
 
@@ -3765,43 +3831,51 @@ fn guidance(state: &State) -> Guidance {
         let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
         return Guidance {
             headline: format!("Starting {name} automatically in {}s…", secs + 1),
-            action: Some("press Esc to stay here instead".into()),
+            action: Some("press any key to stay here instead".into()),
             detail: None,
             tone: GuidanceTone::Working,
         };
     }
 
-    match primary_action(state) {
-        Some(PrimaryAction::AttachConsole(_)) => Guidance {
+    // INFO-ONLY from here down (UX ruling 6c0b168c): the band narrates the
+    // primary guest's lifecycle; the FOOTER's green caption owns Enter and
+    // tracks the selection. Any key the band still names must be wired in
+    // exactly the state that names it.
+    match primary_status(state) {
+        PrimaryStatus::Running => Guidance {
             headline: format!("{name} is running."),
-            action: Some("press ENTER to put it on this screen".into()),
-            detail: None,
+            action: None,
+            detail: Some("select it in the list — Enter puts it on this \
+                          screen; Ctrl-] comes back here".into()),
             tone: GuidanceTone::Ready,
         },
-        Some(PrimaryAction::StartGuest(_)) => Guidance {
+        PrimaryStatus::Stopped => Guidance {
             headline: format!("{name} is off."),
-            action: Some("press ENTER to start it".into()),
-            detail: None,
+            action: None,
+            detail: Some("select it in the list — Enter starts it".into()),
             tone: GuidanceTone::Ready,
         },
-        Some(PrimaryAction::CreatePrimary) => match &state.last_create_error {
+        PrimaryStatus::NotCreated => match &state.last_create_error {
             // The case the operator actually hit, three boots running. Do not
             // make them read `libxl rc=-6` out of a scrolling log to find out
             // their computer didn't start.
             Some(e) => Guidance {
                 headline: format!("{name} didn't start."),
-                action: Some("press ENTER to try again   ·   [?] what is this?".into()),
-                detail: Some(humanize_error(e).0),
+                action: Some("[?] explains this screen".into()),
+                detail: Some(format!(
+                    "{} — select it at the bottom of the list; Enter retries",
+                    humanize_error(e).0)),
                 tone: GuidanceTone::Problem,
             },
             None => Guidance {
-                headline: format!("{name} isn't running yet."),
-                action: Some("press ENTER to start it".into()),
-                detail: None,
+                headline: format!("{name} isn't created yet."),
+                action: None,
+                detail: Some("select it at the bottom of the list — Enter \
+                              creates and starts it".into()),
                 tone: GuidanceTone::Ready,
             },
         },
-        None => Guidance {
+        PrimaryStatus::NoPrimaryConfigured => Guidance {
             headline: "No guest is configured on this host.".into(),
             action: Some("press [n] to create one".into()),
             detail: None,
@@ -4013,13 +4087,14 @@ fn render_body(f: &mut Frame, state: &mut State, area: Rect) {
 }
 
 fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
-    let items: Vec<ListItem> = match &state.snapshot {
+    let ghost = state.ghost_primary().map(str::to_string);
+    let mut items: Vec<ListItem> = match &state.snapshot {
         None => vec![
             ListItem::new("(connecting to backend …)").dim(),
             ListItem::new("").dim(),
             ListItem::new("  if this hangs, press ? for help or [s]hell").dim(),
         ],
-        Some(s) if s.domains.is_empty() => vec![
+        Some(s) if s.domains.is_empty() && ghost.is_none() => vec![
             ListItem::new("  no domains running yet").dim(),
             ListItem::new("").dim(),
             ListItem::new(Line::from(vec![
@@ -4057,6 +4132,18 @@ fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
             ListItem::new(line)
         }).collect(),
     };
+    // The GHOST ROW: the configured primary guest with no live domain.
+    // Selectable like anything else — Enter on it creates from the
+    // manifest. Without it, the one thing a fresh boot most needs to act
+    // on would be the one thing the list couldn't reach.
+    if let Some(name) = ghost {
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled("◌ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{:<14}", truncate(&name, 14)),
+                Style::default().fg(Color::DarkGray)),
+            Span::styled("     —  not created", Style::default().fg(Color::DarkGray)),
+        ])));
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -4113,6 +4200,23 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
                 "Run with sudo on a Xen dom0 host.",
                 Style::default().fg(Color::DarkGray))),
         ],
+        (None, _) if matches!(state.selection_action(),
+                              Some(SelectionAction::CreatePrimary)) => {
+            let name = state.primary_guest.as_deref().unwrap_or("guest");
+            vec![
+                Line::from(Span::styled(format!("◌ {name}"),
+                    Style::default().add_modifier(Modifier::BOLD))),
+                Line::raw(""),
+                Line::from(Span::raw("Not created yet on this boot.")),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Enter creates and starts it from the manifest",
+                    Style::default().fg(Color::Green))),
+                Line::from(Span::styled(
+                    format!("({})", state.config.manifest_path.display()),
+                    Style::default().fg(Color::DarkGray))),
+            ]
+        }
         (None, _) => vec![
             Line::from(Span::styled("(no domain selected)",
                 Style::default().fg(Color::DarkGray))),
@@ -4278,8 +4382,8 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
         Mode::StagingPanel { .. } => {
             push(&mut primary, "↑/↓", " select");
             push(&mut primary, "a", "uthorize (verify + promote)");
-            push(&mut primary, "r", "eject");
-            push(&mut primary, "S", " rescan outbox");
+            push(&mut primary, "x", " reject");
+            push(&mut primary, "r", " rescan outbox");
             push(&mut primary, "Esc", " close");
         }
         Mode::NetworkPanel { psk, .. } => {
@@ -4307,15 +4411,17 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
         //   row 2  navigation + escape hatches, dim. Everything else lives
         //          behind [?], which is a real guide now.
         Mode::Normal => {
-            if primary_action(state).is_some() {
+            // The green caption: what Enter does to the SELECTED row —
+            // rendered from the same selection_action() the Enter handler
+            // executes, so it cannot drift from the truth.
+            if let Some(act) = state.selection_action() {
                 primary.push(Span::styled("[Enter]",
                     Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
                 primary.push(Span::styled(
-                    match primary_action(state) {
-                        Some(PrimaryAction::AttachConsole(_)) => " show on screen",
-                        Some(PrimaryAction::StartGuest(_))    => " start",
-                        Some(PrimaryAction::CreatePrimary)    => " start",
-                        None => "",
+                    match act {
+                        SelectionAction::AttachConsole(_) => " show on screen",
+                        SelectionAction::StartGuest(_)    => " start it",
+                        SelectionAction::CreatePrimary    => " create + start it",
                     },
                     Style::default().fg(Color::Green)));
             }
@@ -4522,20 +4628,25 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
         body("  Nothing here can hurt your Ubuntu install. To go back to booting"),
         body("  it normally, reboot and pick 'Ubuntu' at the boot menu."),
         Line::raw(""),
-        head("THE ONLY KEY YOU NEED"),
-        key("Enter", "do the obvious thing — start your desktop, or show it"),
-        body("            once it's running. Always safe."),
+        head("THE ONLY TWO KEYS YOU NEED"),
+        key("↑ ↓", "pick a machine from the list (your desktop is there"),
+        body("            even before it exists — the dim ◌ row)"),
+        key("Enter", "act on what you picked — create it, start it, or show"),
+        body("            it on this screen. The green hint at the bottom"),
+        body("            always says exactly what Enter will do. Always safe."),
         Line::raw(""),
         head("IF YOU WANT MORE"),
-        key("↑ ↓", "pick a machine from the list"),
-        key("t", "open its text console (Ctrl-] to come back here)"),
+        key("t", "its text console (Ctrl-] comes back here)"),
         key("x", "shut it down politely"),
         key("X", "force-kill it — unsaved work in the guest is lost"),
         key("b", "give it more or less memory"),
         key("n", "create a new guest"),
         key("H", "what hardware this host has, and who's using it"),
         key("N", "WiFi — scan, join a network, renew the lease (dom0 radio)"),
-        key("r", "refresh"),
+        key("S", "guest-built boot assets awaiting your authorization"),
+        key("r", "refresh — r always means refresh/rescan, everywhere"),
+        key("u d", "page long lists (no PgUp/PgDn needed)"),
+        key("Esc", "back out of any panel or prompt"),
         key("q", "quit the cockpit (it comes straight back)"),
         Line::raw(""),
         head("IF SOMETHING WENT WRONG"),
@@ -4927,6 +5038,7 @@ mod tests {
             dom("Domain-0", "0", GuestState::Running),
             dom("user-desktop", "3", GuestState::Running),
         ]);
+        s.list_state.select(Some(1)); // Enter acts on the SELECTED row now
         let cmd = s.handle_key_normal(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(cmd.is_none(), "attach rides the post-loop path, not a Cmd");
@@ -4936,26 +5048,76 @@ mod tests {
     }
 
     #[test]
+    fn enter_is_inert_on_dom0_and_the_footer_says_nothing() {
+        // Selection-driven Enter (UX ruling 6c0b168c): with dom0 selected
+        // there is NO action — the pre-pivot behavior silently acted on
+        // the primary guest while the cursor sat on Domain-0.
+        let mut s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "3", GuestState::Running),
+        ]);
+        s.list_state.select(Some(0));
+        assert_eq!(s.selection_action(), None);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(cmd.is_none());
+        assert_eq!(s.pending_console_attach, None, "dom0 has no console to attach");
+        assert!(!s.should_quit);
+    }
+
+    #[test]
     fn enter_starts_the_desktop_when_it_is_off() {
-        let s = state_with(vec![
+        let mut s = state_with(vec![
             dom("Domain-0", "0", GuestState::Running),
             dom("user-desktop", "3", GuestState::Stopped),
         ]);
-        assert_eq!(primary_action(&s),
-                   Some(PrimaryAction::StartGuest(GuestHandle("3".into()))));
+        s.list_state.select(Some(1));
+        assert_eq!(s.selection_action(),
+                   Some(SelectionAction::StartGuest(GuestHandle("3".into()))));
         let g = guidance(&s);
-        assert!(g.action.unwrap().contains("ENTER"));
+        assert!(g.detail.unwrap().contains("Enter starts it"),
+                "info-only band still narrates the way forward");
         assert_eq!(g.tone, GuidanceTone::Ready);
     }
 
     #[test]
     fn enter_shows_the_desktop_when_it_is_running() {
-        let s = state_with(vec![
+        let mut s = state_with(vec![
             dom("Domain-0", "0", GuestState::Running),
             dom("user-desktop", "3", GuestState::Running),
         ]);
-        assert_eq!(primary_action(&s), Some(PrimaryAction::AttachConsole(3)));
+        s.list_state.select(Some(1));
+        assert_eq!(s.selection_action(), Some(SelectionAction::AttachConsole(3)));
         assert!(guidance(&s).headline.contains("running"));
+    }
+
+    #[test]
+    fn ghost_row_makes_the_uncreated_primary_selectable() {
+        // The list is the complete truth: a never-created primary guest
+        // appears as a ghost row, Enter on it creates from the manifest.
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        assert_eq!(s.ghost_primary(), Some("user-desktop"));
+        assert_eq!(s.row_count(), 2, "dom0 + the ghost row");
+        s.list_state.select(Some(1));
+        assert_eq!(s.selection_action(), Some(SelectionAction::CreatePrimary));
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(cmd, Some(Cmd::CreateFromManifest(_))),
+                "Enter on the ghost row must create: {cmd:?}");
+    }
+
+    #[test]
+    fn any_key_cancels_the_autostart_countdown() {
+        // The band SAYS "press any key to stay here" — this pins that the
+        // promise is wired (the pre-pivot band promised Esc; nothing
+        // listened, the autostart fired anyway).
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.autostart_deadline = Some(Instant::now() + std::time::Duration::from_secs(10));
+        // Through the REAL entry point — the cancel guard lives at the top
+        // of handle_key, before any mode dispatch.
+        let cmd = s.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(cmd.is_none(), "the cancelling key is consumed");
+        assert!(s.autostart_deadline.is_none(), "countdown must be cancelled");
     }
 
     #[test]
@@ -4969,7 +5131,9 @@ mod tests {
             "create_guest user-desktop: BackendInternal: libxl_domain_create_new: \
              libxl error code 6 (libxl rc=-6)".into());
 
-        assert_eq!(primary_action(&s), Some(PrimaryAction::CreatePrimary));
+        // The ghost row carries the retry; Enter on it creates.
+        s.list_state.select(Some(1));
+        assert_eq!(s.selection_action(), Some(SelectionAction::CreatePrimary));
         let g = guidance(&s);
         assert_eq!(g.tone, GuidanceTone::Problem);
         assert!(g.headline.contains("didn't start"), "headline: {}", g.headline);
@@ -4977,46 +5141,50 @@ mod tests {
                 "the headline must not make a person decode libxl: {}", g.headline);
 
         // The headline must stay SHORT. A long one wraps, and a wrapped
-        // headline pushes the action line off the band — which is how the
+        // headline pushes the rest of the band off screen — which is how the
         // first cut of this screen silently dropped the only thing a person
         // needed from it. Caught by rendering it and looking.
         assert!(g.headline.len() < 60, "headline must not wrap: {}", g.headline);
 
-        // The action is the point of the whole band.
-        assert!(g.action.unwrap().contains("ENTER"));
-
-        // We own the failure rather than blaming the user — but in the detail,
-        // where it has room to breathe.
+        // We own the failure rather than blaming the user, and the detail
+        // names the way forward (info-only band: Enter's ownership lives in
+        // the footer caption, derived from selection_action).
         let detail = g.detail.expect("a failed boot must explain itself");
         assert!(detail.contains("rotten-apple bug"), "detail: {detail}");
+        assert!(detail.contains("Enter retries"), "detail: {detail}");
     }
 
     #[test]
     fn enter_is_never_destructive() {
         // Enter is the one key we tell people to press without reading. It
-        // must never map to anything that destroys state.
+        // must never map to anything that destroys state — exhaustive over
+        // every selectable row and guest state; the match is the proof
+        // (adding a destructive variant would not compile past it).
         for st in [GuestState::Running, GuestState::Idle, GuestState::Stopped,
                    GuestState::Created, GuestState::Suspended, GuestState::Failed] {
-            let s = state_with(vec![
+            let mut s = state_with(vec![
                 dom("Domain-0", "0", GuestState::Running),
                 dom("user-desktop", "3", st),
             ]);
-            match primary_action(&s) {
-                Some(PrimaryAction::StartGuest(_))
-                | Some(PrimaryAction::AttachConsole(_))
-                | Some(PrimaryAction::CreatePrimary)
-                | None => {}
+            for row in 0..s.row_count() {
+                s.list_state.select(Some(row));
+                match s.selection_action() {
+                    Some(SelectionAction::StartGuest(_))
+                    | Some(SelectionAction::AttachConsole(_))
+                    | Some(SelectionAction::CreatePrimary)
+                    | None => {}
+                }
             }
         }
     }
 
     #[test]
     fn a_dead_backend_does_not_offer_to_start_anything() {
-        // "Press ENTER to start your desktop" is a lie when Xen isn't up.
+        // A green "[Enter] start it" caption is a lie when Xen isn't up.
         // The most alarming true thing must win.
         let mut s = state_with(vec![]);
         s.backend_error = Some("no libxl".into());
-        assert_eq!(primary_action(&s), None);
+        assert_eq!(s.selection_action(), None);
         let g = guidance(&s);
         assert_eq!(g.tone, GuidanceTone::Problem);
         assert!(g.headline.contains("Xen isn't answering"));

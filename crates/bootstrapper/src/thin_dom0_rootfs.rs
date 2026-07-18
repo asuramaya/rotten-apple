@@ -80,6 +80,15 @@ pub struct RootfsSpec {
     /// headless-radio host — /init then falls back to the first wired
     /// interface with no WiFi bring-up attempted.
     pub wifi_driver: Option<String>,
+    /// Runtime consumer modules of `wifi_driver` — its /proc/modules
+    /// HOLDERS on the live host (e.g. iwlmvm for iwlwifi). Holders aren't
+    /// dependencies, so the closure seeded with the driver alone never
+    /// pulls them; and the driver's own request_module for its op mode is
+    /// a SILENT no-op when the .ko is absent — ucode loads, then no phy,
+    /// no wlan0, no error (metal boot 2026-07-17). Seeded into the module
+    /// closure AND baked to /etc/rotten-apple/wifi-modules so /init loads
+    /// them explicitly, with the failure logged if there is one.
+    pub wifi_module_holders: Vec<String>,
     /// Path on the HOST where the cpio.gz is written. Typically
     /// /boot/rotten-apple/thin-dom0.cpio.gz.
     pub output_cpio: PathBuf,
@@ -885,16 +894,35 @@ fi
 # time after the PCI coldplug earlier in this script) — when credentials
 # are baked, give the netdev a bounded window to appear before falling
 # back to wired; a genuinely absent radio costs at most 5s, once.
+# WiFi op-mode: the PCI driver (e.g. iwlwifi) loads its ucode then asks
+# the kernel for its op-mode module (iwlmvm) via request_module — a
+# SILENT no-op when the .ko is absent, leaving a firmware-loaded radio
+# with no netdev and no error (metal 2026-07-17). The lift bakes the
+# host-observed holder list; load them explicitly so any failure is
+# LOGGED here instead of invisible.
+if [ -f /etc/rotten-apple/wifi-modules ]; then
+    while read -r _m; do
+        [ -n "$_m" ] && try "modprobe $_m (wifi op-mode)" modprobe "$_m"
+    done < /etc/rotten-apple/wifi-modules
+fi
+
 # WiFi config precedence: the baked conf is the LIFT-TIME SEED; the state
 # volume carries the runtime truth the cockpit's [N] panel edits (wpa_cli
 # save_config writes back to the file wpa_supplicant was started with).
-# Seed once, then always prefer the state copy — a network joined at the
-# cockpit survives reboots without a re-lift.
+# Re-seed whenever the BAKED conf changes (recorded by seedsum): a re-lift
+# harvests everything Ubuntu currently knows, so fresh lift creds must
+# beat a stale state copy — the operator's network changed between lifts
+# and the stale copy locked dom0 out (metal 2026-07-18). Cockpit-only
+# joins are lost on re-seed; they are one [N]-panel join away.
 WPA_CONF=/etc/wpa_supplicant/wpa_supplicant.conf
 if [ -f "$WPA_CONF" ] && [ -d /var/lib/rotten-apple ]; then
-    if [ ! -f /var/lib/rotten-apple/wpa_supplicant.conf ]; then
-        try "seed wifi config to state volume" \
+    _baked_sum=$(sha256sum "$WPA_CONF" | cut -d' ' -f1)
+    _seed_rec=/var/lib/rotten-apple/wpa_supplicant.conf.seedsum
+    if [ ! -f /var/lib/rotten-apple/wpa_supplicant.conf ] || \
+       [ "$(cat "$_seed_rec" 2>/dev/null)" != "$_baked_sum" ]; then
+        try "seed wifi config to state volume (first boot or lift creds changed)" \
             cp /etc/wpa_supplicant/wpa_supplicant.conf /var/lib/rotten-apple/wpa_supplicant.conf
+        echo "$_baked_sum" > "$_seed_rec"
     fi
     [ -f /var/lib/rotten-apple/wpa_supplicant.conf ] && \
         WPA_CONF=/var/lib/rotten-apple/wpa_supplicant.conf
@@ -1640,6 +1668,7 @@ fn bundle_kernel_modules(spec: &RootfsSpec) -> Result<(), RootfsError> {
     if let Some(drv) = &spec.wifi_driver {
         seeds.push(drv.clone());
     }
+    seeds.extend(spec.wifi_module_holders.iter().cloned());
 
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     for m in &seeds {
@@ -1927,6 +1956,21 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     })?;
     log("bake", format!("→ {}/allowed_signers (stage-gate trust root)", etc_dir.display()));
 
+    // 5c-bis. wifi-modules — the wireless driver's op-mode holders, one
+    // per line, for /init's explicit modprobe (see RootfsSpec doc).
+    if !spec.wifi_module_holders.is_empty() {
+        let mut content = spec.wifi_module_holders.join("\n");
+        content.push('\n');
+        std::fs::write(etc_dir.join("wifi-modules"), content).map_err(|e| {
+            RootfsError::Step { step: "write wifi-modules", detail: e.to_string() }
+        })?;
+        log("bake", format!(
+            "→ {}/wifi-modules ({})",
+            etc_dir.display(),
+            spec.wifi_module_holders.join(", ")
+        ));
+    }
+
     // 5d. wpa_supplicant.conf — only when the host harvested at least one
     // known WiFi network at plan time. Absent file = /init's uplink picker
     // falls through to the first wired interface (see render_init_script).
@@ -2066,6 +2110,7 @@ mod tests {
             authorized_ssh_keys: String::from("ssh-ed25519 AAAA...stub user@example\n"),
             wifi_networks: Vec::new(),
             wifi_driver: None,
+            wifi_module_holders: Vec::new(),
             output_cpio: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: "noble".to_string(),
@@ -2434,10 +2479,10 @@ mod tests {
         let s = render_init_script();
         assert!(s.contains("[ -e /sys/class/net/wlan0 ] && [ -f \"$WPA_CONF\" ]"),
                 "uplink pick must require BOTH wlan0 AND a wpa conf: {s}");
-        // State-volume persistence (cockpit [N] panel): the baked conf is
-        // seeded to the state volume ONCE, and the state copy — the file
-        // wpa_cli save_config writes back to — takes precedence forever
-        // after, so joins made at the cockpit survive reboots.
+        // State-volume persistence (cockpit [N] panel): the baked conf
+        // seeds the state volume, and the state copy — the file wpa_cli
+        // save_config writes back to — takes precedence, so joins made at
+        // the cockpit survive reboots.
         assert!(s.contains("seed wifi config to state volume"),
                 "baked conf must seed the state volume on first boot: {s}");
         assert!(s.contains("WPA_CONF=/var/lib/rotten-apple/wpa_supplicant.conf"),
@@ -2445,6 +2490,19 @@ mod tests {
         assert!(s.contains("-c \"$WPA_CONF\""),
                 "wpa_supplicant must start against $WPA_CONF (the state copy \
                  when present), or save_config persists to the wrong file: {s}");
+        // …but a re-lift with CHANGED creds must beat a stale state copy
+        // (seedsum): the operator's network changed between lifts and the
+        // stale seed locked dom0 out (metal 2026-07-18).
+        assert!(s.contains("wpa_supplicant.conf.seedsum"),
+                "re-seed must be gated on the baked conf's recorded hash: {s}");
+        assert!(s.contains("first boot or lift creds changed"),
+                "re-seed reason must be logged: {s}");
+        // WiFi op-mode holders: request_module of a missing .ko is silent;
+        // /init must load the baked holder list explicitly and LOG it.
+        assert!(s.contains("/etc/rotten-apple/wifi-modules"),
+                "init must consume the baked wifi op-mode module list: {s}");
+        assert!(s.contains("(wifi op-mode)"),
+                "op-mode modprobe must go through try so failure is logged: {s}");
         assert!(s.contains("UPLINK=wlan0"), "wlan0 branch must set UPLINK=wlan0: {s}");
         assert!(s.contains("for _eth in /sys/class/net/eth*"),
                 "wired fallback must scan /sys/class/net/eth*: {s}");

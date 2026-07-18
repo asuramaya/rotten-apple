@@ -567,6 +567,16 @@ impl ThinDom0Plan {
             Some(d) => eprintln!("    [wifi] wireless driver: {d}"),
             None    => eprintln!("    [wifi] no wireless NIC detected — wired/NAT uplink only"),
         }
+        let wifi_module_holders = wifi_driver
+            .as_deref()
+            .map(host_wifi_module_holders)
+            .unwrap_or_default();
+        if !wifi_module_holders.is_empty() {
+            eprintln!(
+                "    [wifi] op-mode module(s) holding the driver: {}",
+                wifi_module_holders.join(", ")
+            );
+        }
         let spec = RootfsSpec {
             rotten_apple_binary: cli_binary,
             user_desktop_manifest: user_desktop_manifest.clone(),
@@ -575,6 +585,7 @@ impl ThinDom0Plan {
             authorized_ssh_keys,
             wifi_networks,
             wifi_driver,
+            wifi_module_holders,
             output_cpio: self.initrd_path.clone(),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: host_ubuntu_codename().unwrap_or_else(|| "noble".to_string()),
@@ -1145,6 +1156,37 @@ fn collect_wifi_networks() -> Vec<WifiNetwork> {
 /// wrapper over `wireless_driver_from_sysfs` with the real filesystem root.
 fn host_wireless_driver() -> Option<String> {
     wireless_driver_from_sysfs(Path::new("/"))
+}
+
+/// Runtime CONSUMERS of the wireless driver, read from the live host's
+/// /proc/modules — e.g. iwlwifi's op-mode module iwlmvm. Holders depend
+/// ON the driver, so a dependency closure seeded only with the driver
+/// never pulls them — and without its op mode the driver loads ucode and
+/// then goes SILENT: no error, no phy, no wlan0 (metal boot 2026-07-17).
+/// Host-derived, never a vendor table: the host runs the same kernel and
+/// hardware, so whatever holds the driver there is what dom0 needs.
+fn host_wifi_module_holders(driver: &str) -> Vec<String> {
+    std::fs::read_to_string("/proc/modules")
+        .map(|s| parse_module_holders(&s, driver))
+        .unwrap_or_default()
+}
+
+/// Pure parse of a /proc/modules line:
+/// `name size refcount holder1,holder2,[-] state addr`.
+pub fn parse_module_holders(proc_modules: &str, driver: &str) -> Vec<String> {
+    for line in proc_modules.lines() {
+        let mut f = line.split_whitespace();
+        if f.next() != Some(driver) {
+            continue;
+        }
+        let holders = f.nth(2).unwrap_or("-");
+        return holders
+            .split(',')
+            .filter(|h| !h.is_empty() && *h != "-")
+            .map(str::to_string)
+            .collect();
+    }
+    Vec::new()
 }
 
 /// `apt-get install -y mmdebstrap cpio`. The rootfs builder needs both;
@@ -2180,6 +2222,21 @@ connection.type:802-11-wireless
         std::os::unix::fs::symlink("../../../bus/pci/drivers/e1000e",
                                     eth0.join("device/driver")).unwrap();
         assert_eq!(wireless_driver_from_sysfs(tmp.path()), None);
+    }
+
+    #[test]
+    fn module_holders_parse_from_proc_modules() {
+        // Real shapes from the operator's host: iwlwifi is held by its
+        // op-mode module iwlmvm — the module a driver-seeded dependency
+        // closure never pulls, whose absence is a silent dead radio.
+        let pm = "iwlmvm 1048576 0 - Live 0x0000000000000000\n\
+                  iwlwifi 655360 1 iwlmvm, Live 0x0000000000000000\n\
+                  cfg80211 1536000 3 iwlmvm,mac80211,iwlwifi, Live 0x0000000000000000\n";
+        assert_eq!(parse_module_holders(pm, "iwlwifi"), vec!["iwlmvm"]);
+        assert_eq!(parse_module_holders(pm, "cfg80211"),
+                   vec!["iwlmvm", "mac80211", "iwlwifi"]);
+        assert!(parse_module_holders(pm, "iwlmvm").is_empty(), "'-' = no holders");
+        assert!(parse_module_holders(pm, "nosuch").is_empty());
     }
 
     #[test]

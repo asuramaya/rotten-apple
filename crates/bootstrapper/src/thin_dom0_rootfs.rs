@@ -1721,6 +1721,16 @@ fn bundle_kernel_modules(spec: &RootfsSpec) -> Result<(), RootfsError> {
     seeds.extend(spec.wifi_module_holders.iter().cloned());
     seeds.extend(spec.host_loaded_modules.iter().cloned());
 
+    // Crypto modules needed for WPA2 CCMP handshake (loaded on-demand by mac80211).
+    // These aren't in /proc/modules on a system not actively doing WPA2 handshake,
+    // but dom0 needs them for WiFi to work. See commit d491e45 rationale.
+    if spec.wifi_driver.is_some() {
+        seeds.extend(vec![
+            "ccm".to_string(),    // Counter with CBC-MAC (WPA2 CCMP)
+            "cmac".to_string(),   // Cipher-based MAC
+        ]);
+    }
+
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     for m in &seeds {
         for f in module_dep_files(m, kver) {

@@ -577,6 +577,12 @@ impl ThinDom0Plan {
                 wifi_module_holders.join(", ")
             );
         }
+        let host_loaded_modules = host_loaded_modules();
+        eprintln!(
+            "    [modules] seeding the closure with all {} host-loaded modules \
+             (runtime request_module deps are invisible to modules.dep)",
+            host_loaded_modules.len()
+        );
         let spec = RootfsSpec {
             rotten_apple_binary: cli_binary,
             user_desktop_manifest: user_desktop_manifest.clone(),
@@ -586,6 +592,7 @@ impl ThinDom0Plan {
             wifi_networks,
             wifi_driver,
             wifi_module_holders,
+            host_loaded_modules,
             output_cpio: self.initrd_path.clone(),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: host_ubuntu_codename().unwrap_or_else(|| "noble".to_string()),
@@ -1230,6 +1237,27 @@ fn host_wireless_driver() -> Option<String> {
 fn host_wifi_module_holders(driver: &str) -> Vec<String> {
     std::fs::read_to_string("/proc/modules")
         .map(|s| parse_module_holders(&s, driver))
+        .unwrap_or_default()
+}
+
+/// EVERY module the live host is running — /proc/modules first fields.
+/// The module closure is seeded with all of them, because modules.dep
+/// only knows LINK-TIME dependencies: anything the kernel pulls at
+/// runtime via request_module — crypto transforms (ccm/cmac for WPA key
+/// install), op-modes, alias-loaded USB drivers — is invisible to a
+/// seeds-only closure, and each miss is a silent metal failure (iwlmvm
+/// 2026-07-17; ccm.ko 2026-07-18: 4-way handshake died at PTK install
+/// and wpa blamed the password). The host runs this exact workload on
+/// this exact kernel: what is loaded THERE is the ground truth of what
+/// dom0 can ever need. Cost: a few MB of .ko in the cpio.
+fn host_loaded_modules() -> Vec<String> {
+    std::fs::read_to_string("/proc/modules")
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 

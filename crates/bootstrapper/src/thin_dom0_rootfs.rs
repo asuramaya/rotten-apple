@@ -89,6 +89,12 @@ pub struct RootfsSpec {
     /// closure AND baked to /etc/rotten-apple/wifi-modules so /init loads
     /// them explicitly, with the failure logged if there is one.
     pub wifi_module_holders: Vec<String>,
+    /// EVERY module loaded on the host at lift time (/proc/modules) —
+    /// seeded wholesale into the closure. modules.dep only knows
+    /// link-time deps; runtime request_module pulls (crypto transforms,
+    /// alias-loaded USB drivers) are invisible to it, and each miss is a
+    /// silent metal failure. See `thin_dom0::host_loaded_modules`.
+    pub host_loaded_modules: Vec<String>,
     /// Path on the HOST where the cpio.gz is written. Typically
     /// /boot/rotten-apple/thin-dom0.cpio.gz.
     pub output_cpio: PathBuf,
@@ -952,26 +958,33 @@ if [ -e /sys/class/net/wlan0 ] && [ -f "$WPA_CONF" ]; then
     # and the lease must never wait on the boot dhclient's retry backoff.
     (wpa_cli -B -i wlan0 -a /etc/rotten-apple/wpa-action.sh \
         </dev/null >>"$_wpa_log" 2>&1) &
-else
-    for _eth in /sys/class/net/eth*; do
-        [ -e "$_eth" ] || continue
-        UPLINK=${_eth##*/}
-        break
-    done
-    if [ -n "$UPLINK" ]; then
-        stage "uplink: $UPLINK (wired)"
-    else
-        stage "uplink: none found (no wlan0+config, no eth*) — guests NAT nowhere yet"
-    fi
+    _dhclient_log=/var/log/dhclient-wlan0.log
+    [ -d /var/lib/rotten-apple/log ] && _dhclient_log=/var/lib/rotten-apple/log/dhclient-wlan0.log
+    stage "dhclient wlan0 (background)"
+    (dhclient -nw -pf /var/run/dhclient-wlan0.pid wlan0 \
+        </dev/null >"$_dhclient_log" 2>&1) &
 fi
 
-if [ -n "$UPLINK" ]; then
-    try "uplink up ($UPLINK)" ip link set "$UPLINK" up
-    _dhclient_log=/var/log/dhclient-uplink.log
-    [ -d /var/lib/rotten-apple/log ] && _dhclient_log=/var/lib/rotten-apple/log/dhclient-uplink.log
-    stage "dhclient $UPLINK (background)"
-    (dhclient "$UPLINK" -nw </dev/null >"$_dhclient_log" 2>&1) &
-fi
+# Wired uplinks are FIRST-CLASS and COEXIST with the radio: every wired
+# NIC (built-in, USB adapter, dock) is brought up and DHCP'd alongside
+# wlan0 — on a laptop with no ethernet jack the USB dongle is the debug
+# lifeline when the radio fights (metal 2026-07-18). Per-interface
+# pidfiles keep the dhclients from clobbering each other; the NAT rule
+# below is source-scoped, so guests egress via whichever uplink holds a
+# default route.
+for _eth in /sys/class/net/eth* /sys/class/net/usb*; do
+    [ -e "$_eth" ] || continue
+    _ifname=${_eth##*/}
+    try "wired up ($_ifname)" ip link set "$_ifname" up
+    _dhlog=/var/log/dhclient-$_ifname.log
+    [ -d /var/lib/rotten-apple/log ] && _dhlog=/var/lib/rotten-apple/log/dhclient-$_ifname.log
+    stage "dhclient $_ifname (background)"
+    (dhclient -nw -pf /var/run/dhclient-$_ifname.pid "$_ifname" \
+        </dev/null >"$_dhlog" 2>&1) &
+    [ -n "$UPLINK" ] || UPLINK=$_ifname
+done
+[ -n "$UPLINK" ] || \
+    stage "uplink: none found (no wlan0+config, no wired NIC) — guests NAT nowhere yet"
 
 # xenbr0: STATIC address, never dhclient — guest DHCP (udhcpd, below) must
 # start immediately and never wait on an uplink that may never associate.
@@ -1000,10 +1013,11 @@ try "start udhcpd" udhcpd /etc/udhcpd.conf
 # in a chroot). Kernel default FORWARD policy is ACCEPT — no other rule
 # needed for guests to reach the uplink.
 echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
-if [ -n "$UPLINK" ]; then
-    try "NAT masquerade via $UPLINK" \
-        iptables-legacy -t nat -A POSTROUTING -o "$UPLINK" -j MASQUERADE
-fi
+# Source-scoped, NOT interface-bound: with wired + wireless uplinks live
+# at once, guests must egress via whichever one holds a default route —
+# an -o $UPLINK rule silently picked one at boot and married it.
+try "NAT masquerade (guest subnet, any uplink)" \
+    iptables-legacy -t nat -A POSTROUTING -s 10.42.0.0/24 ! -o xenbr0 -j MASQUERADE
 
 # network_snapshot: forensic witness for the sim (and any black-metal
 # boot) — the uplink's DHCP lease lands late, so we snapshot once now and
@@ -1516,9 +1530,16 @@ LOG=/var/lib/rotten-apple/log/wpa-action.log
 echo "$(date -u '+%H:%M:%S') event: $1 $2" >> "$LOG"
 case "$2" in
 CONNECTED)
-    dhclient -r "$1" >>"$LOG" 2>&1
-    dhclient -nw "$1" >>"$LOG" 2>&1
+    dhclient -r -pf /var/run/dhclient-$1.pid "$1" >>"$LOG" 2>&1
+    dhclient -nw -pf /var/run/dhclient-$1.pid "$1" >>"$LOG" 2>&1
     echo "$(date -u '+%H:%M:%S') dhclient bounced on $1" >> "$LOG"
+    ;;
+DISCONNECTED)
+    # The kernel's own words at failure time. wpa alone mislabels driver
+    # failures — "key addition failed" read as "pre-shared key may be
+    # incorrect" cost a metal boot (2026-07-18, missing ccm.ko).
+    echo "--- dmesg tail at disconnect ---" >> "$LOG"
+    dmesg | tail -15 >> "$LOG" 2>&1
     ;;
 esac
 "#;
@@ -1698,6 +1719,7 @@ fn bundle_kernel_modules(spec: &RootfsSpec) -> Result<(), RootfsError> {
         seeds.push(drv.clone());
     }
     seeds.extend(spec.wifi_module_holders.iter().cloned());
+    seeds.extend(spec.host_loaded_modules.iter().cloned());
 
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     for m in &seeds {
@@ -2157,6 +2179,7 @@ mod tests {
             wifi_networks: Vec::new(),
             wifi_driver: None,
             wifi_module_holders: Vec::new(),
+            host_loaded_modules: Vec::new(),
             output_cpio: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
             workdir: PathBuf::from("/var/cache/rotten-apple/dom0-rootfs"),
             suite: "noble".to_string(),
@@ -2506,8 +2529,10 @@ mod tests {
         // itself — AND start the SSH server with password auth disabled
         // (key-only).
         let s = render_init_script();
-        assert!(s.contains("dhclient \"$UPLINK\""),
-                "/init must bring up dom0's IP via dhclient on the uplink: {s}");
+        assert!(s.contains("dhclient -nw -pf /var/run/dhclient-wlan0.pid wlan0"),
+                "/init must dhclient the radio (per-iface pidfile): {s}");
+        assert!(s.contains("dhclient -nw -pf /var/run/dhclient-$_ifname.pid \"$_ifname\""),
+                "/init must dhclient every wired NIC (per-iface pidfile): {s}");
         assert!(!s.contains("dhclient xenbr0"),
                 "xenbr0 is now a static bridge — dhclient must never run on it: {s}");
         assert!(s.contains("dropbear "),
@@ -2563,8 +2588,18 @@ mod tests {
         assert!(s.contains("_wlan_wait"),
                 "must wait a bounded window for wlan0 to register (iwlwifi \
                  creates the netdev asynchronously) before wired fallback: {s}");
-        assert!(s.contains("if [ -n \"$UPLINK\" ]; then"),
-                "uplink-dependent steps must guard on a non-empty UPLINK: {s}");
+        // Wired is FIRST-CLASS and coexists with the radio: every wired
+        // NIC (incl. USB adapters — the debug lifeline on jackless
+        // laptops, metal 2026-07-18) comes up + dhclients alongside wlan0,
+        // and the NAT rule is source-scoped so guests egress via whichever
+        // uplink holds a default route.
+        assert!(s.contains("/sys/class/net/usb*"),
+                "wired loop must also cover usb* netdevs: {s}");
+        assert!(s.contains(
+                "iptables-legacy -t nat -A POSTROUTING -s 10.42.0.0/24 ! -o xenbr0 -j MASQUERADE"),
+                "NAT must be source-scoped, never bound to one uplink: {s}");
+        assert!(!s.contains("-o \"$UPLINK\" -j MASQUERADE"),
+                "the interface-married MASQUERADE must not come back: {s}");
     }
 
     #[test]

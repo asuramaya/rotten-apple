@@ -2259,7 +2259,10 @@ enum Mode {
         current_mb: u64,
         current_max_mb: u64,
     },
-    HelpOverlay,
+    /// `[?]`. Scrollable — it outgrew one screen, and any-key-dismiss read
+    /// as a focus bug the moment someone tried to page it (metal
+    /// 2026-07-18). Nav keys scroll; Esc/Enter/q close.
+    HelpOverlay { scroll: u16 },
     HostResourcesOverlay,
     /// First-launch welcome shown once per user (marker file at
     /// `$XDG_CONFIG_HOME/rotten-apple/welcomed` or `~/.config/...`).
@@ -2695,7 +2698,20 @@ impl State {
         }
 
         match &mut self.mode {
-            Mode::HelpOverlay | Mode::HostResourcesOverlay => {
+            Mode::HelpOverlay { scroll } => {
+                match k.code {
+                    KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char('d') => *scroll += 10,
+                    KeyCode::PageUp | KeyCode::Char('u') => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
+                        self.mode = Mode::Normal;
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Mode::HostResourcesOverlay => {
                 self.mode = Mode::Normal;
                 None
             }
@@ -2793,6 +2809,7 @@ impl State {
                             notes.extend(net_panel::join(&target, Some(&input)));
                             *psk = None;
                         }
+                        KeyCode::Tab => entry.show = !entry.show,
                         KeyCode::Backspace => { entry.input.pop(); }
                         KeyCode::Char(c) => entry.input.push(c),
                         _ => {}
@@ -2842,6 +2859,7 @@ impl State {
                                         ssid_display: n.ssid_display.clone(),
                                         ssid_hex: n.ssid_hex.clone(),
                                         input: String::new(),
+                                        show: false,
                                     });
                                 } else {
                                     let n = n.clone();
@@ -3118,7 +3136,7 @@ impl State {
             KeyCode::Char('q') => { self.mode = Mode::ConfirmQuit; None }
             KeyCode::Char('r') => Some(Cmd::Refresh),
             KeyCode::Char('?') | KeyCode::F(1) => {
-                self.mode = Mode::HelpOverlay; None
+                self.mode = Mode::HelpOverlay { scroll: 0 }; None
             }
             KeyCode::Char('H') => {
                 self.mode = Mode::HostResourcesOverlay; None
@@ -3446,7 +3464,7 @@ fn render(f: &mut Frame, state: &mut State) {
 
     // Modal overlays
     match &state.mode {
-        Mode::HelpOverlay => render_help_overlay(f, area),
+        Mode::HelpOverlay { scroll } => render_help_overlay(f, area, *scroll),
         Mode::HostResourcesOverlay => render_host_resources_overlay(f, area, state),
         Mode::FirstRunWelcome => render_first_run_welcome(f, area, state),
         Mode::BalloonPrompt {
@@ -4028,7 +4046,12 @@ fn net_line(state: &State) -> Line<'static> {
             let arrow = if net.uplink_up { "↑" } else { "·" };
             let mut s = format!(" net: {u} {arrow}");
             if let Some(ssid) = &net.ssid {
-                s.push_str(&format!("  ssid {ssid}"));
+                // Console fonts can't draw emoji SSIDs — show hex bytes,
+                // the same form the conf and wpa.log speak.
+                let hex: String =
+                    ssid.bytes().map(|b| format!("{b:02x}")).collect();
+                s.push_str(&format!("  ssid {}",
+                    net_panel::printable_ssid(ssid, &hex)));
             } else if let Some(st) = &net.wpa_state {
                 s.push_str(&format!("  {st}"));
             }
@@ -4043,6 +4066,12 @@ fn net_line(state: &State) -> Line<'static> {
                 }
             };
             s.push_str(&format!("  |  guests seen: {}", net.guests_seen));
+            // Discoverability: whenever the network isn't green, the line
+            // itself names the fix-it key (operator: "no indication about
+            // pressing N for the wifi menu").
+            if !matches!(color, Color::Green) {
+                s.push_str("  ·  [N] WiFi panel");
+            }
             Line::from(Span::styled(s, Style::default().fg(color)))
         }
     }
@@ -4344,7 +4373,11 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
     match &state.mode {
         // Overlay-specific keybindings. We don't try to enumerate every
         // navigation key — just the meaningful ones the user might miss.
-        Mode::HelpOverlay | Mode::HostResourcesOverlay | Mode::FirstRunWelcome => {
+        Mode::HelpOverlay { .. } => {
+            push(&mut primary, "j/k u/d", " scroll");
+            push(&mut primary, "Esc", " close");
+        }
+        Mode::HostResourcesOverlay | Mode::FirstRunWelcome => {
             push(&mut primary, "Esc", " or any key to dismiss");
         }
         Mode::ConfirmKill { .. }
@@ -4447,6 +4480,7 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             }
             dim_push(&mut secondary, "↑/↓", " select");
             dim_push(&mut secondary, "n", "ew guest");
+            dim_push(&mut secondary, "N", "etwork/WiFi");
             dim_push(&mut secondary, "H", "ost info");
             dim_push(&mut secondary, "S", "taging");
             dim_push(&mut secondary, "r", "efresh");
@@ -4608,7 +4642,7 @@ fn render_first_run_welcome(f: &mut Frame, area: Rect, _state: &State) {
 /// is only useful to someone who already knows what the screen IS. Explain
 /// that first. Nobody needs `[M] edit memory policy` until they understand
 /// that their laptop is now a hypervisor and their Ubuntu is a guest on it.
-fn render_help_overlay(f: &mut Frame, area: Rect) {
+fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
     let head = |s: &'static str| Line::from(Span::styled(s,
         Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
     let body = |s: &'static str| Line::from(Span::styled(s,
@@ -4656,14 +4690,15 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
         Line::from(Span::styled("    sudo scripts/read_dom0_state.sh",
             Style::default().fg(Color::Cyan))),
         Line::raw(""),
-        Line::from(Span::styled("press any key to go back",
+        Line::from(Span::styled("j/k scroll · Esc goes back",
             Style::default().fg(Color::DarkGray))),
     ];
     let overlay = centered_rect(72, 88, area);
     f.render_widget(Clear, overlay);
     let p = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL).title(" help "))
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
     f.render_widget(p, overlay);
 }
 

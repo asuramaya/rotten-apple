@@ -57,6 +57,22 @@ pub struct PskEntry {
     pub ssid_display: String,
     pub ssid_hex: String,
     pub input: String,
+    /// Tab toggles: show the passphrase in the clear. A masked field on a
+    /// physical console you're alone at mostly hides your own typos.
+    pub show: bool,
+}
+
+/// SSIDs the console font can't draw (the operator's networks are emoji)
+/// render as their hex form — the same bytes the conf pins, so what you
+/// see is greppable in wpa.log and wpa_supplicant.conf.
+pub fn printable_ssid(display: &str, hex: &str) -> String {
+    if !display.is_empty()
+        && display.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    {
+        display.to_string()
+    } else {
+        format!("hex:{hex}")
+    }
 }
 
 /// One wpa_cli exchange. Err = could not even run it (dev box, no
@@ -365,12 +381,17 @@ pub fn render(
 
     if let Some(p) = psk {
         lines.push(Line::from(Span::styled(
-            format!("  passphrase for {}:", p.ssid_display),
+            format!("  passphrase for {}:", printable_ssid(&p.ssid_display, &p.ssid_hex)),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
-        lines.push(Line::from(format!("    {}▏", "•".repeat(p.input.chars().count()))));
+        let shown = if p.show {
+            format!("    {}▏", p.input)
+        } else {
+            format!("    {}▏", "•".repeat(p.input.chars().count()))
+        };
+        lines.push(Line::from(shown));
         lines.push(Line::from(Span::styled(
-            "    Enter joins · Esc cancels", dim)));
+            "    Enter joins · Tab shows/hides · Esc cancels", dim)));
         lines.push(Line::raw(""));
     } else if nets.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -389,7 +410,7 @@ pub fn render(
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{marker}{} {lock} {:<32}", signal_bar(n.signal),
-                            truncate(&n.ssid_display, 32)),
+                            truncate(&printable_ssid(&n.ssid_display, &n.ssid_hex), 32)),
                     style),
                 Span::styled(format!("{:>4} dBm  {}", n.signal,
                                      truncate(&n.flags, 28)), dim),

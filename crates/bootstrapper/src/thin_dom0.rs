@@ -1132,12 +1132,74 @@ fn wifi_networks_via_nmcli() -> Option<Vec<WifiNetwork>> {
         if !detail_out.status.success() {
             continue;
         }
-        if let Some(net) = parse_nmcli_connection_detail(&String::from_utf8_lossy(&detail_out.stdout)) {
+        let detail = String::from_utf8_lossy(&detail_out.stdout).into_owned();
+        if let Some(net) = parse_nmcli_connection_detail(&detail) {
             out.push(net);
+            continue;
+        }
+        // Agent-owned secrets (psk-flags != 0): the PSK lives in the
+        // desktop user's keyring, so root's nmcli returns it EMPTY — and
+        // the network silently lost is exactly the one the operator
+        // joined most recently (metal 2026-07-18: DaranKH). Retry through
+        // the invoking user's session bus, where the keyring agent
+        // answers; if that also fails, say so instead of skipping mute.
+        if detail_agent_owned_psk(&detail) {
+            if let Some(net) = user_bus_connection_detail(&name) {
+                out.push(net);
+            } else {
+                eprintln!(
+                    "    [wifi] '{name}': psk is keyring-owned and unreadable from \
+                     this context — NOT baked. Join it from the cockpit [N] panel, \
+                     or store it system-wide (wifi-sec.psk-flags 0) and re-lift.");
+            }
         }
     }
     out.sort_by(|a, b| a.ssid.cmp(&b.ssid));
     Some(out)
+}
+
+/// SSID present but the psk is agent-owned (`psk-flags` != 0) — the shape
+/// root's `nmcli -s` returns for a keyring-stored passphrase.
+fn detail_agent_owned_psk(detail: &str) -> bool {
+    let mut has_ssid = false;
+    let mut flags_nonzero = false;
+    for line in detail.lines() {
+        let Some((key, value)) = split_last_unescaped_colon(line) else { continue };
+        match key {
+            "802-11-wireless.ssid" if !value.is_empty() => has_ssid = true,
+            "802-11-wireless-security.psk-flags" if value.trim() != "0" => {
+                flags_nonzero = true;
+            }
+            _ => {}
+        }
+    }
+    has_ssid && flags_nonzero
+}
+
+/// Re-query one connection's secrets AS the invoking desktop user, over
+/// their session bus — that's where the keyring secret agent lives. The
+/// lift runs as root under sudo from the user's own session, so
+/// SUDO_USER + /run/user/<uid>/bus locate it. Env travels via an `env`
+/// argv wrapper, immune to sudo's env_reset policy.
+fn user_bus_connection_detail(name: &str) -> Option<WifiNetwork> {
+    let user = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty())?;
+    let uid_out = std::process::Command::new("id").args(["-u", &user]).output().ok()?;
+    if !uid_out.status.success() {
+        return None;
+    }
+    let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+    let out = std::process::Command::new("sudo")
+        .args([
+            "-u", &user, "env",
+            &format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"),
+            "nmcli", "-s", "-t", "connection", "show", name,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nmcli_connection_detail(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// WiFi networks harvested from THIS host, at lift time. Tries
@@ -2222,6 +2284,25 @@ connection.type:802-11-wireless
         std::os::unix::fs::symlink("../../../bus/pci/drivers/e1000e",
                                     eth0.join("device/driver")).unwrap();
         assert_eq!(wireless_driver_from_sysfs(tmp.path()), None);
+    }
+
+    #[test]
+    fn agent_owned_psk_detected_from_nmcli_detail() {
+        // The exact shape root's `nmcli -s` returned for DaranKH (metal
+        // 2026-07-18): ssid present, psk EMPTY, psk-flags 1 (keyring).
+        let keyring = "802-11-wireless.ssid:DaranKH\n\
+                       802-11-wireless-security.key-mgmt:wpa-psk\n\
+                       802-11-wireless-security.psk:\n\
+                       802-11-wireless-security.psk-flags:1\n";
+        assert!(detail_agent_owned_psk(keyring));
+        assert!(parse_nmcli_connection_detail(keyring).is_none(),
+                "empty psk must still refuse the normal parse");
+        let system = "802-11-wireless.ssid:Home\n\
+                      802-11-wireless-security.key-mgmt:wpa-psk\n\
+                      802-11-wireless-security.psk:hunter22\n\
+                      802-11-wireless-security.psk-flags:0\n";
+        assert!(!detail_agent_owned_psk(system));
+        assert!(parse_nmcli_connection_detail(system).is_some());
     }
 
     #[test]

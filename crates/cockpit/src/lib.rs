@@ -1267,26 +1267,48 @@ struct NetView {
     guests_seen: usize,
 }
 
-/// Probe the local network posture. Mirrors /init's uplink preference:
-/// wlan0 when present, else the first wired interface.
+/// Probe the local network posture. Candidates mirror /init's uplink set
+/// (wlan0 + every wired eth*/en*/usb* — udev-less dom0 means kernel names:
+/// r8152 → eth0, cdc_ether/cdc_ncm → usb0). Among them, prefer whichever
+/// actually HOLDS an IPv4 lease: a radio stuck mid-handshake must not mask
+/// a working USB ethernet (metal 2026-07-18 — the debug lifeline was
+/// invisible behind wlan0's failure loop). No lease anywhere → fall back
+/// to wlan0-first so the header still narrates the radio's state machine.
 fn probe_net_view() -> NetView {
     use std::process::Command;
     let mut v = NetView::default();
     let net = Path::new("/sys/class/net");
-    let uplink = if net.join("wlan0").exists() {
-        Some("wlan0".to_string())
-    } else {
-        std::fs::read_dir(net).ok().and_then(|rd| {
-            let mut names: Vec<String> = rd
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("eth") || n.starts_with("en"))
-                .collect();
-            names.sort();
-            names.into_iter().next()
-        })
+    let mut candidates: Vec<String> = Vec::new();
+    if net.join("wlan0").exists() {
+        candidates.push("wlan0".to_string());
+    }
+    if let Ok(rd) = std::fs::read_dir(net) {
+        let mut wired: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("eth") || n.starts_with("en") || n.starts_with("usb"))
+            .collect();
+        wired.sort();
+        candidates.extend(wired);
+    }
+    if candidates.is_empty() {
+        return v;
+    }
+    let ip4_of = |ifname: &str| -> Option<String> {
+        let o = Command::new("ip")
+            .args(["-4", "-o", "addr", "show", "dev", ifname])
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        parse_first_inet4(&String::from_utf8_lossy(&o.stdout))
     };
-    let Some(uplink) = uplink else { return v };
+    let uplink = candidates
+        .iter()
+        .find(|c| ip4_of(c).is_some())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone());
     v.uplink_up = std::fs::read_to_string(net.join(&uplink).join("operstate"))
         .map(|s| s.trim() == "up")
         .unwrap_or(false);
@@ -1298,11 +1320,7 @@ fn probe_net_view() -> NetView {
         v.ssid = ssid;
         v.wpa_state = state;
     }
-    if let Ok(o) = Command::new("ip").args(["-4", "-o", "addr", "show", "dev", &uplink]).output()
-        && o.status.success()
-    {
-        v.ip = parse_first_inet4(&String::from_utf8_lossy(&o.stdout));
-    }
+    v.ip = ip4_of(&uplink);
     if let Ok(o) = Command::new("ip").args(["neigh", "show", "dev", "xenbr0"]).output()
         && o.status.success()
     {

@@ -723,6 +723,26 @@ for _dev in /sys/bus/pci/devices/*; do
     esac
 done
 
+# The PCI walk above loads USB *controllers* (0x0c03) so the bus can
+# enumerate — but a NIC hanging off that bus is a USB device with its own
+# modalias, and nothing walked the USB bus: the dock's RTL8153 sat
+# driverless through a metal boot while r8152.ko rode the cpio unused
+# (2026-07-18). Walk it now, filtered to network-capable interface
+# classes so a webcam or HID endpoint doesn't spray fail lines:
+#   ic02 = CDC communications, ic0A = CDC data,
+#   icE0 = wireless controller, icFF = vendor-specific (RTL8153's
+#   default config runs vendor mode, driven by r8152).
+# USB NIC probe is synchronous with modprobe (register_netdev runs inside
+# probe), so the wired-uplink scan below needs no settle wait.
+for _dev in /sys/bus/usb/devices/*; do
+    _alias="$(cat "$_dev/modalias" 2>/dev/null)"
+    case "$_alias" in
+        *ic02*|*ic0A*|*icE0*|*icFF*)
+            try "usb coldplug ${_dev##*/}" timeout 10 modprobe -q "$_alias"
+            ;;
+    esac
+done
+
 # Parse /proc/cmdline for rotten_apple.* hints. Defaults to empty.
 USER_ROOT_UUID=""
 DOM0_PINNED_CPU=""
@@ -1648,6 +1668,27 @@ const DOM0_SEED_MODULES: &[&str] = &[
 /// dependency, in load order). Returns empty for builtin/unknown/missing
 /// modules (modprobe errors or emits only `builtin` lines) — the caller
 /// tolerates that, since the seed list is deliberately broad.
+/// The module list `/init` loads explicitly before starting the
+/// supplicant: the driver's op-mode holders plus, whenever a radio exists
+/// at all, the WPA2 runtime crypto transforms. The crypto pair must ride
+/// the explicit list because bundling a .ko is not loading it — mac80211
+/// asks for ccm(aes) through request_module at PTK install and that path
+/// leaves no trace when it fails, only "nl80211: key addition failed" and
+/// a handshake loop blamed on the PSK (metal 2026-07-18, boot #13). The
+/// host's own lsmod can never supply these: its radio does CCMP in
+/// hardware, so ccm is a module the host needs never and dom0 always.
+fn wifi_runtime_modules(holders: &[String], has_wifi: bool) -> Vec<String> {
+    let mut mods: Vec<String> = holders.to_vec();
+    if has_wifi {
+        for m in ["ccm", "cmac"] {
+            if !mods.iter().any(|h| h == m) {
+                mods.push(m.to_string());
+            }
+        }
+    }
+    mods
+}
+
 fn module_dep_files(module: &str, kver: &str) -> Vec<PathBuf> {
     use std::process::Command;
     let out = Command::new("modprobe")
@@ -2034,10 +2075,12 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     }
     log("bake", format!("→ {}/wpa-action.sh (association → dhclient hook)", etc_dir.display()));
 
-    // 5c-bis. wifi-modules — the wireless driver's op-mode holders, one
-    // per line, for /init's explicit modprobe (see RootfsSpec doc).
-    if !spec.wifi_module_holders.is_empty() {
-        let mut content = spec.wifi_module_holders.join("\n");
+    // 5c-bis. wifi-modules — everything /init must modprobe explicitly
+    // before the supplicant, one per line (see wifi_runtime_modules).
+    let wifi_mods = wifi_runtime_modules(
+        &spec.wifi_module_holders, spec.wifi_driver.is_some());
+    if !wifi_mods.is_empty() {
+        let mut content = wifi_mods.join("\n");
         content.push('\n');
         std::fs::write(etc_dir.join("wifi-modules"), content).map_err(|e| {
             RootfsError::Step { step: "write wifi-modules", detail: e.to_string() }
@@ -2045,7 +2088,7 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         log("bake", format!(
             "→ {}/wifi-modules ({})",
             etc_dir.display(),
-            spec.wifi_module_holders.join(", ")
+            wifi_mods.join(", ")
         ));
     }
 
@@ -2197,6 +2240,23 @@ mod tests {
             mirror: "http://archive.ubuntu.com/ubuntu".to_string(),
             kernel_release: "6.17.0-23-generic".to_string(),
         }
+    }
+
+    #[test]
+    fn wifi_runtime_modules_carry_the_crypto_dom0_needs_and_the_host_never_loads() {
+        // Boot #13 (2026-07-18): the lsmod-closure image still had no
+        // ccm.ko because the host's radio does CCMP in hardware — ccm is
+        // loaded by mac80211's sw fallback only, which dom0 needs and the
+        // host never does. The explicit list is the belt AND the evidence:
+        // /init logs an ok/fail per module.
+        let holders = vec!["iwlmvm".to_string()];
+        let mods = wifi_runtime_modules(&holders, true);
+        assert_eq!(mods, vec!["iwlmvm", "ccm", "cmac"]);
+        // No radio → no crypto padding (a wired-only machine stays thin).
+        assert_eq!(wifi_runtime_modules(&holders, false), vec!["iwlmvm"]);
+        // A holder list that already names ccm must not duplicate it.
+        let with_ccm = vec!["iwlmvm".to_string(), "ccm".to_string()];
+        assert_eq!(wifi_runtime_modules(&with_ccm, true), vec!["iwlmvm", "ccm", "cmac"]);
     }
 
     #[test]
@@ -2587,6 +2647,13 @@ mod tests {
         assert!(s.contains("UPLINK=wlan0"), "wlan0 branch must set UPLINK=wlan0: {s}");
         assert!(s.contains("for _eth in /sys/class/net/eth*"),
                 "wired fallback must scan /sys/class/net/eth*: {s}");
+        // USB coldplug: the PCI walk only loads USB *controllers*; a dock
+        // NIC is a USB device whose driver nothing loaded (metal
+        // 2026-07-18: RTL8153 driverless while r8152.ko rode the cpio).
+        assert!(s.contains("for _dev in /sys/bus/usb/devices/*"),
+                "init must coldplug the USB bus, not just PCI: {s}");
+        assert!(s.contains("usb coldplug"),
+                "usb coldplug must go through try so failure is logged: {s}");
         assert!(s.contains("wpa_supplicant -B -t -f \"$_wpa_log\" -i wlan0"),
                 "wpa_supplicant must log via -f (its daemonize closes stdout, \
                  so a shell redirect goes blind after one line) + -t stamps: {s}");

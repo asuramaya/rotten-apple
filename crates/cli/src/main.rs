@@ -67,6 +67,12 @@ enum Commands {
         /// the cockpit on tty1; the presenter restores it on exit.
         #[arg(long, default_value_t = 2)]
         vt: i32,
+        /// Drive the panel but leave dom0's keyboard/mouse alone. For
+        /// debugging what the panel actually shows while the operator is
+        /// still using dom0's console — grabbing input would cut off the
+        /// very session asking the question.
+        #[arg(long)]
+        no_input: bool,
         /// PROVE-FIRST MODE: never touch the panel. Frames are counted,
         /// measured for actual content, and the first few dumped here as
         /// PPM. Use this to confirm the guest is really drawing before
@@ -529,7 +535,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Presenter { domid, devid, vt, capture } => {
+        Commands::Presenter { domid, devid, vt, capture, no_input } => {
             match &capture {
                 Some(d) => println!(
                     "==> presenter backend for domid {domid} devid {devid} \
@@ -569,7 +575,7 @@ fn main() -> ExitCode {
             // screen at once — so capture mode (a debug aid, run while the
             // operator is still working) forwards nothing, and panel mode
             // grabs, forwards, and swallows Ctrl+] on the way past.
-            if capture.is_none() {
+            if capture.is_none() && !no_input {
                 let q = quit.clone();
                 std::thread::spawn(move || {
                     match rotten_apple_presenter::kbdif_backend::serve_input(

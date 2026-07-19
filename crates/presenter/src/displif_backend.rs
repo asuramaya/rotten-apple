@@ -900,10 +900,37 @@ pub fn serve(
                         ring.push_response(&make_resp(id, OP_DBUF_DESTROY, 0, None));
                         produced = true;
                     }
-                    Req::FbAttach { dbuf_cookie, fb_cookie, width, height, pixel_format: _ } => {
+                    Req::FbAttach { dbuf_cookie, fb_cookie, width, height, pixel_format } => {
+                        // A dbuf we never saw created belongs to a PREVIOUS
+                        // backend's lifetime: its grant directory arrived in
+                        // a DBUF_CREATE this process never read, so its pages
+                        // are unmappable and nothing can be painted from it.
+                        //
+                        // Accept anyway. Refusing (-EINVAL) was tried on
+                        // metal and is worse: drm_xen_front caches the dbuf
+                        // and retries the same attach every 200ms forever
+                        // rather than recreating it. Only the compositor
+                        // building fresh buffers recovers this, so accepting
+                        // keeps the guest quiet and healthy until it does —
+                        // hence the operational rule that the presenter
+                        // starts BEFORE the compositor (2026-07-19).
+                        let known = dbufs.iter().any(|d| d.cookie == dbuf_cookie);
                         fbs.push(Fb { cookie: fb_cookie, dbuf_cookie, width, height });
                         ring.push_response(&make_resp(id, OP_FB_ATTACH, 0, None));
                         produced = true;
+                        if !known {
+                            log(&format!(
+                                "FB_ATTACH fb={fb_cookie:#x} references a dbuf from \
+                                 before this presenter started — cannot paint it. \
+                                 Restart the guest's compositor (systemctl restart \
+                                 gdm3) to rebuild its buffers."));
+                        } else {
+                            log(&format!(
+                                "FB_ATTACH fb={fb_cookie:#x} dbuf={dbuf_cookie:#x} \
+                                 {width}x{height} fourcc={:?}",
+                                std::str::from_utf8(&pixel_format.to_le_bytes())
+                                    .unwrap_or("?")));
+                        }
                     }
                     Req::FbDetach { fb_cookie } => {
                         fbs.retain(|f| f.cookie != fb_cookie);
@@ -939,16 +966,23 @@ pub fn serve(
                 }
             }
 
+            // ANSWER FIRST, PAINT SECOND. The blit is the slowest thing in
+            // this loop — at 2x into a 4K panel it writes ~37 MB into
+            // uncached framebuffer memory — and the frontend gives a
+            // request only 3 seconds before it gives up (metal 2026-07-19:
+            // `fb_create ... Back failed to attach FB: -110`, three frames
+            // on the panel and then a stall). Request latency must never
+            // include our painting time.
+            if produced && ring.flush_responses() {
+                unsafe { xenevtchn_notify(ev, req_port as c_uint) };
+            }
+
             if present_after && let Some(fbc) = active_fb {
                 present_fb(&mut sink, &fbs, &dbufs, fbc);
                 flips += 1;
                 if flips <= 3 || flips.is_multiple_of(300) {
                     log(&format!("presented frame #{flips}"));
                 }
-            }
-
-            if produced && ring.flush_responses() {
-                unsafe { xenevtchn_notify(ev, req_port as c_uint) };
             }
             // Post flip-completion events and kick the evt channel.
             if !flip_ids.is_empty() {

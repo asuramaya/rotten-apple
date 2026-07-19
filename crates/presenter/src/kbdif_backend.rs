@@ -302,8 +302,19 @@ pub fn serve_input(
     for d in devs {
         match std::fs::File::open(&d.path) {
             Ok(f) => {
+                use std::os::unix::io::AsRawFd;
+                // NON-BLOCKING IS LOAD-BEARING. The drain loop below reads
+                // until a short read; on a blocking fd that final read
+                // parks the thread inside the loop forever, so it never
+                // reaches the notify at the bottom — events land in the
+                // ring and the guest is never told they are there. Metal
+                // 2026-07-19: the desktop came up and swallowed every
+                // keystroke, with both ends reporting state Connected.
+                unsafe {
+                    let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL, 0);
+                    libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
                 if grab {
-                    use std::os::unix::io::AsRawFd;
                     unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1 as c_long) };
                 }
                 log(&format!(
@@ -332,6 +343,7 @@ pub fn serve_input(
     let (mut mt_x, mut mt_y) = (0i32, 0i32);
     let mut mt_dirty = false;
     let mut buf = [0u8; 24]; // struct input_event on 64-bit
+    let mut sent: u64 = 0;
 
     while !quit.load(Ordering::Relaxed) {
         if pfds.is_empty() {
@@ -418,6 +430,12 @@ pub fn serve_input(
         }
         if posted {
             unsafe { xenevtchn_notify(ev, local_port as c_uint) };
+            sent += 1;
+            // Proof the path is live, without spamming: the first few
+            // batches, then a heartbeat. "Wired" is not "working".
+            if sent <= 3 || sent.is_multiple_of(200) {
+                log(&format!("vkbd: forwarded input batch #{sent} to the guest"));
+            }
         }
     }
 

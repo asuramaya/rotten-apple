@@ -24,6 +24,7 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+pub mod fbview;
 pub mod net_panel;
 pub mod staging_panel;
 pub mod widgets;
@@ -480,6 +481,14 @@ fn execute_attach_console_after_teardown(
     let status = std::process::Command::new("xl")
         .args(["console", &domid.to_string()])
         .status();
+    // Reset the VT before saying anything: the guest session may have left
+    // a line-drawing charset or non-UTF-8 mode active, which would garble
+    // this very message and everything after it (metal 2026-07-19).
+    {
+        use io::Write as _;
+        print!("\x1bc");
+        let _ = io::stdout().flush();
+    }
     match status {
         Ok(s) if s.success() => {
             println!();
@@ -631,6 +640,15 @@ impl Drop for StderrSilencer {
 fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
+    // Full terminal reset (RIS) FIRST: on a Linux VT a guest console
+    // session can leave the G1 line-drawing charset selected, UTF-8 mode
+    // off, or a scroll region set — state a mere Clear does not touch, and
+    // the re-exec'd cockpit renders as line-drawing garbage (metal
+    // 2026-07-19, boot #14: "returning to cockpit breaks it"). ESC c puts
+    // the VT back to its power-on state before ratatui draws a cell.
+    use io::Write as _;
+    stdout.write_all(b"\x1bc")?;
+    stdout.flush()?;
     // EnterAlternateScreen is a no-op on a bare Linux VT (fbcon has no smcup),
     // so hard-clear + home before the first ratatui frame. Otherwise ratatui's
     // first-frame diff only paints non-blank cells and the boot dmesg bleeds

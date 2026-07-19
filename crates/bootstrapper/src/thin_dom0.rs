@@ -103,6 +103,44 @@ pub const THINDOM0_DOM0_MEM_MB: u64 = 4096;
 pub const THINDOM0_DOM0_MEM_MAX_MB: u64 = 4096;
 pub const THINDOM0_DOM0_VCPUS: u32 = 1;
 
+/// Guest-side login hook for hvc* consoles (see lift Step 3b). Kept as a
+/// const so the file lift installs and the file a human reads in
+/// /etc/profile.d are provably the same bytes.
+pub const HVC_RESIZE_SH: &str = r##"# rotten-apple (ThinDom0): the Xen PV console carries no window size, so a
+# guest login on hvc* believes 80x24 while dom0's panel console is much
+# larger, and every TUI renders in a corner. Ask the terminal where the
+# cursor lands at 999,999 and adopt that as the real size. Installed by
+# `rotten-apple lift`; safe to delete — worst case is small terminals.
+_ra_tty=$(tty 2>/dev/null) || _ra_tty=
+case "$-@$_ra_tty" in
+    *i*@/dev/hvc*)
+        if command -v resize >/dev/null 2>&1; then
+            eval "$(resize 2>/dev/null)" >/dev/null 2>&1
+        else
+            _ra_old=$(stty -g 2>/dev/null)
+            if [ -n "$_ra_old" ]; then
+                stty raw -echo min 0 time 5 2>/dev/null
+                printf '\033[s\033[999;999H\033[6n\033[u'
+                _ra_pos=$(dd count=1 2>/dev/null)
+                stty "$_ra_old" 2>/dev/null
+                _ra_pos=${_ra_pos##*\[}
+                _ra_rows=${_ra_pos%%;*}
+                _ra_cols=${_ra_pos##*;}; _ra_cols=${_ra_cols%%R*}
+                case "$_ra_rows$_ra_cols" in
+                    ''|*[!0-9]*) ;;
+                    *) stty rows "$_ra_rows" cols "$_ra_cols" 2>/dev/null ;;
+                esac
+            fi
+        fi
+        # The VC under this console is Linux fbcon — say so, or TUIs
+        # negotiate vt220-era capabilities.
+        export TERM=linux
+        unset _ra_old _ra_pos _ra_rows _ra_cols
+        ;;
+esac
+unset _ra_tty
+"##;
+
 #[derive(Debug, Clone)]
 pub struct ThinDom0Plan {
     /// Where the dom0 kernel will be installed on the host.
@@ -676,6 +714,25 @@ impl ThinDom0Plan {
                 ThinDom0Error::PreFlight(
                     format!("write {}: {e}", host_manifest.display())))?;
             eprintln!("    [bake host manifest] → {}", host_manifest.display());
+        }
+
+        // Step 3b: hvc console winsize hook — a GUEST-side integration
+        // artifact, but the host filesystem IS the guest filesystem
+        // (partition passthrough), so lift is its natural installer. The
+        // Xen PV console ring carries no winsize: a guest login on hvc0
+        // believes 80x24 while dom0's 4K panel console is 240x75, and
+        // every TUI renders in a corner (metal 2026-07-19, boot #14 —
+        // reported as "resolution does not scale"). The hook self-sizes
+        // interactive hvc* logins via the cursor-position query.
+        let resize_hook = Path::new("/etc/profile.d/rotten-apple-hvc-resize.sh");
+        if self.dry_run {
+            eprintln!("    [hvc resize hook] would write {} ({} bytes)",
+                      resize_hook.display(), HVC_RESIZE_SH.len());
+        } else {
+            std::fs::write(resize_hook, HVC_RESIZE_SH).map_err(|e|
+                ThinDom0Error::PreFlight(
+                    format!("write {}: {e}", resize_hook.display())))?;
+            eprintln!("    [hvc resize hook] → {}", resize_hook.display());
         }
 
         // Step 4: GRUB script.

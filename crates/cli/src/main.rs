@@ -38,6 +38,20 @@ enum Commands {
     /// Inspect host state: distro, UEFI, IOMMU, GPU, disk space, etc.
     Detect,
 
+    /// Interim guest-desktop presenter (dom0): minimal VNC client that
+    /// paints a guest's headless desktop onto /dev/fb0 (VT2) and injects
+    /// dom0's keyboard (grabbed) + mouse. Ctrl+] detaches back to the
+    /// cockpit on VT1. The product path is the displif presenter (#19);
+    /// this exists so a desktop reaches the panel with no reboot.
+    Fbview {
+        /// VNC server address, e.g. 10.42.0.125:5900 (the guest's vif IP)
+        addr: String,
+        /// Handshake only: print the server's geometry and exit. Safe
+        /// anywhere — needs no framebuffer, no VT, no input devices.
+        #[arg(long)]
+        probe: bool,
+    },
+
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
     /// fingerprint. Bootstraps the keypair on first run (writes to
     /// /var/lib/rotten-apple/node.key, mode 0600). Use this to wire
@@ -483,6 +497,15 @@ fn main() -> ExitCode {
         Commands::Update  { dry_run } => cmd_install(dry_run),
         Commands::Cockpit { manifest, orchestrator } =>
             cmd_cockpit(manifest, orchestrator),
+        Commands::Fbview { addr, probe } => {
+            match rotten_apple_cockpit::fbview::run(&addr, probe) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("fbview: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::BootMode { target, reboot, font } =>
             cmd_boot_mode(target, reboot, font),
         Commands::Rebuild { source } => cmd_rebuild(source),

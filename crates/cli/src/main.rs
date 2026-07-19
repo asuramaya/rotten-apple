@@ -67,6 +67,12 @@ enum Commands {
         /// the cockpit on tty1; the presenter restores it on exit.
         #[arg(long, default_value_t = 2)]
         vt: i32,
+        /// PROVE-FIRST MODE: never touch the panel. Frames are counted,
+        /// measured for actual content, and the first few dumped here as
+        /// PPM. Use this to confirm the guest is really drawing before
+        /// letting the presenter own the screen.
+        #[arg(long)]
+        capture: Option<PathBuf>,
     },
 
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
@@ -523,8 +529,14 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Presenter { domid, devid, vt } => {
-            println!("==> presenter backend for domid {domid} devid {devid} (VT{vt})");
+        Commands::Presenter { domid, devid, vt, capture } => {
+            match &capture {
+                Some(d) => println!(
+                    "==> presenter backend for domid {domid} devid {devid} \
+                     (CAPTURE mode → {} — the panel is never touched)", d.display()),
+                None => println!(
+                    "==> presenter backend for domid {domid} devid {devid} (VT{vt})"),
+            }
             // THREE independent ways out, because a presenter that owns the
             // panel and cannot be dismissed costs the operator a power-cycle
             // (metal 2026-07-19, the black-screen incident):
@@ -553,21 +565,38 @@ fn main() -> ExitCode {
                 quit.clone(),
                 |line| println!("    [presenter] {line}"),
             );
-            let sink = match rotten_apple_presenter::displif_backend::FbdevSink::open(vt) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("presenter: cannot open panel (VT{vt}/fb0): {e}");
-                    return ExitCode::FAILURE;
+            let quit_check = quit.clone();
+            let log = |line: &str| println!("    [presenter] {line}");
+            let outcome = match capture {
+                // Prove-first: a sink with no access to the panel at all.
+                Some(dir) => {
+                    match rotten_apple_presenter::displif_backend::CaptureSink::new(
+                        dir, 8, |line| println!("    [presenter] {line}"),
+                    ) {
+                        Ok(sink) => rotten_apple_presenter::metal::run_backend(
+                            domid, devid, sink,
+                            move || quit_check.load(Ordering::Relaxed), log,
+                        ),
+                        Err(e) => {
+                            eprintln!("presenter: cannot open capture dir: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                None => {
+                    match rotten_apple_presenter::displif_backend::FbdevSink::open(vt) {
+                        Ok(sink) => rotten_apple_presenter::metal::run_backend(
+                            domid, devid, sink,
+                            move || quit_check.load(Ordering::Relaxed), log,
+                        ),
+                        Err(e) => {
+                            eprintln!("presenter: cannot open panel (VT{vt}/fb0): {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 }
             };
-            let quit_check = quit.clone();
-            match rotten_apple_presenter::metal::run_backend(
-                domid,
-                devid,
-                sink,
-                move || quit_check.load(Ordering::Relaxed),
-                |line| println!("    [presenter] {line}"),
-            ) {
+            match outcome {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("presenter: {e}");

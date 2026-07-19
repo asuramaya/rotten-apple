@@ -211,8 +211,22 @@ struct Ring {
 }
 
 impl Ring {
+    /// Attach to a ring page, resyncing to whatever a PREVIOUS backend left
+    /// behind. Starting both indices at 0 is only correct for a freshly
+    /// attached device; against a live guest it replays ancient slots as if
+    /// they were new requests, and a stale slot decodes as a DBUF_CREATE of
+    /// size 0 → `map_domain_grant_refs(0) failed` (metal 2026-07-19, on the
+    /// first presenter restart against a running desktop).
+    ///
+    /// `rsp_prod` is the honest resync point: this protocol answers every
+    /// request with exactly one response, so responses-produced equals
+    /// requests-consumed. Any request the old backend consumed without
+    /// answering is dropped — the frontend retries, which is far better
+    /// than interpreting garbage.
     fn new(page: *mut u8) -> Self {
-        Ring { page, req_cons: 0, rsp_prod_pvt: 0 }
+        // Safety: rsp_prod lives at octet 8 of the mapped ring header.
+        let rsp_prod = unsafe { std::ptr::read_volatile(page.add(8) as *const u32) };
+        Ring { page, req_cons: rsp_prod, rsp_prod_pvt: rsp_prod }
     }
 
     #[inline]
@@ -289,11 +303,18 @@ impl EventRing {
     }
 
     /// Emit a PG_FLIP-complete event for `fb_cookie`.
-    fn post_pg_flip(&mut self, id: u16, fb_cookie: u64) {
+    fn post_pg_flip(&mut self, fb_cookie: u64) {
         let slot = (self.in_prod % EVT_SLOTS) as usize;
         let off = EVT_HDR + slot * PKT;
         let mut evt = [0u8; PKT];
-        evt[0..2].copy_from_slice(&id.to_le_bytes());
+        // The event id is NOT the request id — it is a free-running counter
+        // the frontend validates against its own (`event->id !=
+        // evtchnl->evt_id++` → skip). Echoing the request id makes every
+        // event silently discarded and every flip stall on the frontend's
+        // 3s "Frame done timed-out" (metal 2026-07-19: frames presented
+        // correctly, guest still crawled). in_prod already counts exactly
+        // one per event, so it IS that sequence.
+        evt[0..2].copy_from_slice(&(self.in_prod as u16).to_le_bytes());
         evt[2] = EVT_PG_FLIP;
         evt[8..16].copy_from_slice(&fb_cookie.to_le_bytes());
         // Safety: bounded event slot in the mapped page.
@@ -331,6 +352,117 @@ struct Fb {
 /// KMS atomic-flip sink can replace fbdev later without touching protocol.
 pub trait Sink {
     fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32);
+}
+
+/// A sink that CANNOT touch the panel: it counts frames, measures whether
+/// they carry real content, and dumps the first few to disk as PPM.
+///
+/// This exists because "the handshake connected" and "the guest is actually
+/// drawing" are different claims, and only the second one justifies taking
+/// the operator's screen (ruling: debug until pixels are guaranteed, metal
+/// 2026-07-19). Run the presenter with `--capture <dir>` to answer, offline
+/// and risk-free: are frames arriving, what size, and are they black?
+pub struct CaptureSink {
+    dir: std::path::PathBuf,
+    frames: u64,
+    dumps: u64,
+    max_dumps: u64,
+    log: Box<dyn Fn(&str) + Send>,
+}
+
+impl CaptureSink {
+    pub fn new(
+        dir: impl Into<std::path::PathBuf>,
+        max_dumps: u64,
+        log: impl Fn(&str) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)?;
+        Ok(CaptureSink { dir, frames: 0, dumps: 0, max_dumps, log: Box::new(log) })
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+}
+
+/// Fraction of sampled pixels whose RGB is not pure black, ×1000. Sampling
+/// (not a full scan) keeps a 36 MB frame cheap to characterize; the answer
+/// we need is coarse — "is anything actually drawn?".
+fn ink_per_mille(src: &[u8], stride: usize, w: u32, h: u32) -> u32 {
+    let (mut seen, mut inked) = (0u32, 0u32);
+    let step_y = (h / 64).max(1);
+    let step_x = (w / 64).max(1);
+    let mut y = 0;
+    while y < h {
+        let row = y as usize * stride;
+        let mut x = 0;
+        while x < w {
+            let o = row + x as usize * 4;
+            if o + 3 <= src.len() {
+                seen += 1;
+                if src[o] != 0 || src[o + 1] != 0 || src[o + 2] != 0 {
+                    inked += 1;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if seen == 0 { 0 } else { inked * 1000 / seen }
+}
+
+/// Write a frame as binary PPM (P6). BGRX on the wire → RGB on disk.
+fn write_ppm(
+    path: &std::path::Path,
+    src: &[u8],
+    stride: usize,
+    w: u32,
+    h: u32,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(out, "P6\n{w} {h}\n255\n")?;
+    let mut row = vec![0u8; w as usize * 3];
+    for y in 0..h as usize {
+        let base = y * stride;
+        for x in 0..w as usize {
+            let o = base + x * 4;
+            let (b, g, r) = if o + 3 <= src.len() {
+                (src[o], src[o + 1], src[o + 2])
+            } else {
+                (0, 0, 0)
+            };
+            row[x * 3] = r;
+            row[x * 3 + 1] = g;
+            row[x * 3 + 2] = b;
+        }
+        out.write_all(&row)?;
+    }
+    out.flush()
+}
+
+impl Sink for CaptureSink {
+    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
+        self.frames += 1;
+        let ink = ink_per_mille(src, src_stride, width, height);
+        if self.dumps < self.max_dumps {
+            self.dumps += 1;
+            let path = self.dir.join(format!("frame-{:03}.ppm", self.dumps));
+            match write_ppm(&path, src, src_stride, width, height) {
+                Ok(()) => (self.log)(&format!(
+                    "frame #{} {}x{} stride={} ink={}‰ → {}",
+                    self.frames, width, height, src_stride, ink, path.display()
+                )),
+                Err(e) => (self.log)(&format!("frame #{}: dump failed: {e}", self.frames)),
+            }
+        } else if self.frames.is_multiple_of(60) {
+            (self.log)(&format!(
+                "frame #{} {}x{} ink={}‰ (capture quota reached; still counting)",
+                self.frames, width, height, ink
+            ));
+        }
+    }
 }
 
 /// Blits to `/dev/fb0` on a KD_GRAPHICS VT (fbview's proven panel path).
@@ -681,7 +813,7 @@ pub fn serve(
 
             let mut produced = false;
             let mut present_after = false;
-            let mut flip_ids: Vec<(u16, u64)> = Vec::new();
+            let mut flip_ids: Vec<u64> = Vec::new();
 
             while let Some(pkt) = ring.next_request() {
                 let (id, req) = parse_req(&pkt);
@@ -740,7 +872,7 @@ pub fn serve(
                         produced = true;
                         present_after = true;
                         // The flip-done event is posted after we actually blit.
-                        flip_ids.push((id, fb_cookie));
+                        flip_ids.push(fb_cookie);
                     }
                     Req::GetEdid { .. } => {
                         // Unsupported: size 0 → frontend falls back to the
@@ -769,8 +901,8 @@ pub fn serve(
             }
             // Post flip-completion events and kick the evt channel.
             if !flip_ids.is_empty() {
-                for (id, fbc) in &flip_ids {
-                    event_ring.post_pg_flip(*id, *fbc);
+                for fbc in &flip_ids {
+                    event_ring.post_pg_flip(*fbc);
                 }
                 unsafe { xenevtchn_notify(ev, evt_port as c_uint) };
             }
@@ -819,6 +951,12 @@ fn map_dbuf(
     gref_directory: u32,
     buffer_sz: u32,
 ) -> Result<(*mut c_void, u32), String> {
+    // A zero/absurd size means we decoded a slot that is not a live request
+    // (stale ring content, or a frontend bug). Refuse it here rather than
+    // handing count=0 to the hypervisor.
+    if buffer_sz == 0 {
+        return Err("DBUF_CREATE with buffer_sz=0 — refusing (stale ring slot?)".into());
+    }
     let num_pages = buffer_sz.div_ceil(PAGE as u32);
     let mut grefs: Vec<c_uint> = Vec::with_capacity(num_pages as usize);
     let mut dir_ref = gref_directory;
@@ -920,6 +1058,24 @@ mod tests {
         assert_eq!(rd_u32(&r, 8), 0); // edid_sz
         let neg = make_resp(1, 0x99, -38, None);
         assert_eq!(i32::from_le_bytes([neg[4], neg[5], neg[6], neg[7]]), -38);
+    }
+
+    #[test]
+    fn ring_resyncs_to_a_live_guests_indices_not_zero() {
+        // A ring page mid-conversation: the frontend has produced 500
+        // requests and a previous backend answered all of them.
+        let mut page = vec![0u8; PAGE];
+        page[0..4].copy_from_slice(&500u32.to_le_bytes()); // req_prod
+        page[8..12].copy_from_slice(&500u32.to_le_bytes()); // rsp_prod
+        let ring = Ring::new(page.as_mut_ptr());
+        // Starting at 0 would replay 500 ancient slots as new requests.
+        assert_eq!(ring.req_cons, 500);
+        assert_eq!(ring.rsp_prod_pvt, 500);
+        // A genuinely fresh device still starts at zero.
+        let mut fresh = vec![0u8; PAGE];
+        let ring = Ring::new(fresh.as_mut_ptr());
+        assert_eq!(ring.req_cons, 0);
+        assert_eq!(ring.rsp_prod_pvt, 0);
     }
 
     #[test]

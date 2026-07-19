@@ -285,6 +285,42 @@ impl Ring {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         needs_notify(new, old, self.rsp_event())
     }
+
+    /// Arm the frontend's request doorbell: req_event = req_cons + 1 tells
+    /// the frontend "notify me for the next request at or after this index".
+    /// A backend that never writes req_event is only ever notified ONCE —
+    /// the frontend's RING_PUSH_REQUESTS_AND_CHECK_NOTIFY test
+    /// (`new - req_event < new - old`) goes permanently false once req_prod
+    /// passes the initial req_event of 1, and from then on every request
+    /// sits unannounced until the poll timeout (metal 2026-07-19: one wake
+    /// for a 30-request run, every op 200ms, three ops per frame = the
+    /// "frozen" greeter; any >15-op burst pushed the queue tail past the
+    /// frontend's 3s deadline → fb_create -110 → swapchain rebuild →
+    /// cascade). Mirrors RING_FINAL_CHECK_FOR_REQUESTS: arm, then re-check
+    /// for a request that raced in before the arm; caller drains again on
+    /// true.
+    fn arm_req_notify(&mut self) -> bool {
+        // Safety: req_event lives at octet 4 of the mapped ring header.
+        unsafe { std::ptr::write_volatile(self.hdr(4), self.req_cons.wrapping_add(1)) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.req_prod() != self.req_cons
+    }
+
+    /// Raw header snapshot for wire tracing:
+    /// (req_prod, req_event, rsp_prod, rsp_event). rsp_event is written by
+    /// the GUEST's irq handler — it moving is proof the frontend actually
+    /// woke and consumed our responses.
+    fn snap(&self) -> (u32, u32, u32, u32) {
+        // Safety: fixed header offsets inside the mapped 4K ring page.
+        unsafe {
+            (
+                std::ptr::read_volatile(self.hdr(0)),
+                std::ptr::read_volatile(self.hdr(4)),
+                std::ptr::read_volatile(self.hdr(8)),
+                std::ptr::read_volatile(self.hdr(12)),
+            )
+        }
+    }
 }
 
 /// The back→front event page (flip-completion notifications).
@@ -325,6 +361,13 @@ impl EventRing {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         // Publish in_prod (octet 4).
         unsafe { std::ptr::write_volatile(self.page.add(4) as *mut u32, self.in_prod) };
+    }
+
+    /// The guest's consumer index (octet 0) — it moving is proof the
+    /// frontend's evt irq handler ran.
+    fn in_cons(&self) -> u32 {
+        // Safety: fixed header offset inside the mapped event page.
+        unsafe { std::ptr::read_volatile(self.page as *const u32) }
     }
 }
 
@@ -474,7 +517,16 @@ impl Sink for CaptureSink {
 /// power-cycle. A presenter that never receives a frame must cost the
 /// operator nothing.
 pub struct FbdevSink {
-    mem: *mut u8,
+    /// The fbdev node, written with pwrite — NEVER mmap. On a DRM fbdev
+    /// emulation (simpledrm/shmem, this dom0's panel), an mmap of /dev/fb0
+    /// hits the shadow buffer with NO damage tracking: pages flush to the
+    /// real scanout only on the first fault or a VT switch, so a blit that
+    /// rewrites already-faulted pixels is invisible until something else
+    /// refreshes the screen (metal 2026-07-19: greeter clock frozen on the
+    /// minute, typed password dots appearing only in the Ctrl+] teardown
+    /// flash — 223 frames blitted, none shown). fb_write() is the
+    /// documented damage-generating path; write, don't map.
+    fb: std::fs::File,
     len: usize,
     fb_stride: usize,
     fb_w: u32,
@@ -534,24 +586,10 @@ impl FbdevSink {
             .write(true)
             .open(format!("/dev/tty{target_vt}"))?;
 
-        let file = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
+        let fb = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
         let len = fb_stride * fb_h as usize;
-        // Safety: mmap the fbdev scanout; checked against MAP_FAILED.
-        let mem = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if mem == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
         Ok(FbdevSink {
-            mem: mem as *mut u8, len, fb_stride, fb_w, fb_h, vt,
+            fb, len, fb_stride, fb_w, fb_h, vt,
             target_vt, prev_vt, holding: false, row_buf: Vec::new(),
         })
     }
@@ -619,6 +657,8 @@ impl Sink for FbdevSink {
         let off_x = (self.fb_w as usize - w * scale) / 2;
         let off_y = (self.fb_h as usize - h * scale) / 2;
 
+        use std::os::unix::fs::FileExt;
+
         if scale == 1 {
             let row_bytes = w * 4;
             for y in 0..h {
@@ -627,11 +667,9 @@ impl Sink for FbdevSink {
                 if s + row_bytes > src.len() || d + row_bytes > self.len {
                     break;
                 }
-                // Safety: both ranges bounds-checked above.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.as_ptr().add(s), self.mem.add(d), row_bytes);
-                }
+                // pwrite, not mmap — see the `fb` field: only the write
+                // path generates fbdev damage on this panel.
+                let _ = self.fb.write_at(&src[s..s + row_bytes], d as u64);
             }
             return;
         }
@@ -659,11 +697,8 @@ impl Sink for FbdevSink {
                 if d + out_row_bytes > self.len {
                     break;
                 }
-                // Safety: destination bounds-checked immediately above.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.row_buf.as_ptr(), self.mem.add(d), out_row_bytes);
-                }
+                // pwrite, not mmap — see the `fb` field.
+                let _ = self.fb.write_at(&self.row_buf[..out_row_bytes], d as u64);
             }
         }
     }
@@ -674,8 +709,6 @@ impl Drop for FbdevSink {
         // Hand the panel back to the console, so a dying presenter never
         // black-holes the screen. Only touches the VT if we ever took it.
         self.release_panel();
-        // Safety: unmap the scanout we mapped in open().
-        unsafe { libc::munmap(self.mem as *mut c_void, self.len) };
     }
 }
 
@@ -829,6 +862,15 @@ pub fn serve(
     let mut active_fb: Option<u64> = None;
     let mut flips: u64 = 0;
 
+    // Wire trace: timestamped view of every request, flush decision and
+    // doorbell, plus the raw ring header. rsp_event/in_cons move only when
+    // the GUEST's irq handlers run — the trace shows whether our notifies
+    // ever land (metal 2026-07-19: fb_create -110 while every FB_ATTACH
+    // was processed and answered on time; which side went deaf?).
+    let t0 = std::time::Instant::now();
+    let trace = |m: &str| log(&format!("[{:>9.3}] {m}", t0.elapsed().as_secs_f64()));
+    let mut idle_beats: u32 = 0;
+
     // Prime: unmask so the first request wakes us.
     unsafe {
         xenevtchn_unmask(ev, req_port as c_uint);
@@ -852,6 +894,19 @@ pub fn serve(
                 if port >= 0 {
                     unsafe { xenevtchn_unmask(ev, port as c_uint) };
                 }
+                trace(&format!("wake port={port}"));
+                idle_beats = 0;
+            } else {
+                idle_beats += 1;
+                if idle_beats.is_multiple_of(25) {
+                    let (rp, re, sp, se) = ring.snap();
+                    trace(&format!(
+                        "idle hdr req_prod={rp} req_event={re} rsp_prod={sp} \
+                         rsp_event={se} req_cons={} flips={flips} \
+                         evt_in_prod={} evt_in_cons={}",
+                        ring.req_cons, event_ring.in_prod, event_ring.in_cons()
+                    ));
+                }
             }
 
             // Frontend closing? (state 5/6) → stop.
@@ -866,8 +921,14 @@ pub fn serve(
             let mut present_after = false;
             let mut flip_ids: Vec<u64> = Vec::new();
 
+            // Drain until the ring is empty AND the doorbell is re-armed —
+            // the arm closes the race where a request lands between the
+            // last next_request() and the req_event write (it would
+            // otherwise sit unannounced until the poll timeout).
+            loop {
             while let Some(pkt) = ring.next_request() {
                 let (id, req) = parse_req(&pkt);
+                trace(&format!("req id={id} op={:#04x}", pkt[2]));
                 match req {
                     Req::DbufCreate {
                         dbuf_cookie, width: _, height, bpp: _, buffer_sz, flags: _,
@@ -965,6 +1026,10 @@ pub fn serve(
                     }
                 }
             }
+            if !ring.arm_req_notify() {
+                break;
+            }
+            }
 
             // ANSWER FIRST, PAINT SECOND. The blit is the slowest thing in
             // this loop — at 2x into a 4K panel it writes ~37 MB into
@@ -973,21 +1038,37 @@ pub fn serve(
             // `fb_create ... Back failed to attach FB: -110`, three frames
             // on the panel and then a stall). Request latency must never
             // include our painting time.
-            if produced && ring.flush_responses() {
-                unsafe { xenevtchn_notify(ev, req_port as c_uint) };
+            if produced {
+                let notify = ring.flush_responses();
+                let (rp, re, sp, se) = ring.snap();
+                trace(&format!(
+                    "flush notify={notify} hdr req_prod={rp} req_event={re} \
+                     rsp_prod={sp} rsp_event={se} req_cons={}",
+                    ring.req_cons
+                ));
+                if notify {
+                    unsafe { xenevtchn_notify(ev, req_port as c_uint) };
+                }
             }
 
             if present_after && let Some(fbc) = active_fb {
+                let pt = std::time::Instant::now();
                 present_fb(&mut sink, &fbs, &dbufs, fbc);
                 flips += 1;
-                if flips <= 3 || flips.is_multiple_of(300) {
-                    log(&format!("presented frame #{flips}"));
-                }
+                trace(&format!(
+                    "present #{flips} fb={fbc:#x} blit={}ms",
+                    pt.elapsed().as_millis()
+                ));
             }
             // Post flip-completion events and kick the evt channel.
             if !flip_ids.is_empty() {
                 for fbc in &flip_ids {
+                    let eid = event_ring.in_prod as u16;
                     event_ring.post_pg_flip(*fbc);
+                    trace(&format!(
+                        "evt pg_flip id={eid} fb={fbc:#x} in_prod={} in_cons={}",
+                        event_ring.in_prod, event_ring.in_cons()
+                    ));
                 }
                 unsafe { xenevtchn_notify(ev, evt_port as c_uint) };
             }

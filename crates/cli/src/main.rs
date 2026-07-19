@@ -561,10 +561,33 @@ fn main() -> ExitCode {
                 libc::signal(libc::SIGINT, h);
                 libc::signal(libc::SIGTERM, h);
             }
-            rotten_apple_presenter::displif_backend::spawn_escape_watcher(
-                quit.clone(),
-                |line| println!("    [presenter] {line}"),
-            );
+            // The presenter owns input exactly when it owns the panel.
+            //
+            // dom0's keyboard is the SAME keyboard the operator is typing
+            // into dom0's console with. Forwarding it un-grabbed delivers
+            // every keystroke to BOTH the console and the guest's login
+            // screen at once — so capture mode (a debug aid, run while the
+            // operator is still working) forwards nothing, and panel mode
+            // grabs, forwards, and swallows Ctrl+] on the way past.
+            if capture.is_none() {
+                let q = quit.clone();
+                std::thread::spawn(move || {
+                    match rotten_apple_presenter::kbdif_backend::serve_input(
+                        domid, 0, true, q,
+                        |line| println!("    [presenter] {line}"),
+                    ) {
+                        Ok(()) => {}
+                        Err(e) => println!("    [presenter] input unavailable: {e}"),
+                    }
+                });
+            } else {
+                // No input forwarding here, so the standalone watcher is
+                // what keeps Ctrl+] alive.
+                rotten_apple_presenter::displif_backend::spawn_escape_watcher(
+                    quit.clone(),
+                    |line| println!("    [presenter] {line}"),
+                );
+            }
             let quit_check = quit.clone();
             let log = |line: &str| println!("    [presenter] {line}");
             let outcome = match capture {

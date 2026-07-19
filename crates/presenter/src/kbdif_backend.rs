@@ -1,0 +1,505 @@
+//! The kbdif (vkbd) backend — dom0's physical keyboard, pointer and
+//! touchscreen, forwarded into the guest.
+//!
+//! Pixels without input is a picture, not a desktop: the operator cannot
+//! even type a password. This is the other half of the presentation
+//! authority. dom0 owns all hardware (the hardware-ownership doctrine), so
+//! the guest gets input the same way it gets pixels — over a PV ring.
+//!
+//! The protocol is refreshingly small next to displif: ONE granted page,
+//! ONE event channel, and a back→front ring of 40-octet events. Better
+//! still, kbdif keycodes ARE Linux input-event keycodes, so evdev codes
+//! pass through untranslated — no keymap, no layout guessing, and the
+//! operator's own layout (whatever it is) is preserved end to end.
+//!
+//! Covers all three input classes the hardware can offer:
+//!   * keyboard      → XENKBD_TYPE_KEY (keycode passthrough)
+//!   * pointer       → XENKBD_TYPE_MOTION (relative) + KEY for BTN_*,
+//!                     with the wheel riding rel_z
+//!   * touchscreen   → XENKBD_TYPE_MTOUCH (slot/contact tracking)
+//!
+//! GRABBING: while forwarding, the devices are EVIOCGRAB'd so dom0's own
+//! console does not also act on the keystrokes — the guest must not have
+//! to share the operator's typing with a login prompt behind it. The
+//! escape chord (Ctrl+]) is intercepted BEFORE forwarding and never
+//! reaches the guest, so the way out survives the grab; the grab itself
+//! dies with the process, so a crash cannot wedge the keyboard.
+
+use std::os::raw::{c_int, c_uint, c_void};
+
+use crate::metal::RealXenStore;
+use crate::XenStore;
+
+// ------------------------------------------------------------- kbdif wire
+
+const XENKBD_TYPE_MOTION: u8 = 1;
+const XENKBD_TYPE_KEY: u8 = 3;
+const XENKBD_TYPE_MTOUCH: u8 = 5;
+
+const XENKBD_MT_EV_DOWN: u8 = 0;
+const XENKBD_MT_EV_UP: u8 = 1;
+const XENKBD_MT_EV_MOTION: u8 = 2;
+const XENKBD_MT_EV_SYN: u8 = 3;
+
+/// Event slot size and the back→front ring's geometry (kbdif.h).
+const EVT: usize = 40;
+const IN_RING_OFFS: usize = 1024;
+const IN_RING_LEN: u32 = 2048 / 40; // 51
+
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+
+// evdev
+const EV_SYN: u16 = 0x00;
+const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
+const EV_ABS: u16 = 0x03;
+const REL_X: u16 = 0x00;
+const REL_Y: u16 = 0x01;
+const REL_WHEEL: u16 = 0x08;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const KEY_RIGHTBRACE: u16 = 27;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_RIGHTCTRL: u16 = 97;
+const EVIOCGRAB: c_ulong = 0x4004_4590;
+
+use std::os::raw::c_ulong;
+
+#[repr(C)]
+struct GnttabHandle {
+    _o: [u8; 0],
+}
+#[repr(C)]
+struct EvtchnHandle {
+    _o: [u8; 0],
+}
+
+#[link(name = "xengnttab")]
+unsafe extern "C" {
+    fn xengnttab_open(logger: *mut c_void, flags: c_uint) -> *mut GnttabHandle;
+    fn xengnttab_map_grant_ref(
+        h: *mut GnttabHandle, domid: c_uint, gref: c_uint, prot: c_int,
+    ) -> *mut c_void;
+    fn xengnttab_unmap(h: *mut GnttabHandle, start: *mut c_void, count: c_uint) -> c_int;
+}
+
+#[link(name = "xenevtchn")]
+unsafe extern "C" {
+    fn xenevtchn_open(logger: *mut c_void, flags: c_uint) -> *mut EvtchnHandle;
+    fn xenevtchn_bind_interdomain(
+        h: *mut EvtchnHandle, domid: c_uint, remote_port: c_uint,
+    ) -> c_int;
+    fn xenevtchn_notify(h: *mut EvtchnHandle, port: c_uint) -> c_int;
+}
+
+/// The back→front event ring on the shared vkbd page.
+struct InRing {
+    page: *mut u8,
+    in_prod: u32,
+}
+
+impl InRing {
+    /// Resync to the page's own producer index — same lesson as the displif
+    /// ring: a restarting backend that assumes 0 replays the ring.
+    fn new(page: *mut u8) -> Self {
+        let in_prod = unsafe { std::ptr::read_volatile(page.add(4) as *const u32) };
+        InRing { page, in_prod }
+    }
+
+    fn post(&mut self, evt: &[u8; EVT]) {
+        let slot = (self.in_prod % IN_RING_LEN) as usize;
+        let off = IN_RING_OFFS + slot * EVT;
+        // Safety: bounded slot inside the mapped 4K page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(evt.as_ptr(), self.page.add(off), EVT);
+        }
+        self.in_prod = self.in_prod.wrapping_add(1);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        // Publish in_prod (octet 4).
+        unsafe { std::ptr::write_volatile(self.page.add(4) as *mut u32, self.in_prod) };
+    }
+}
+
+pub fn key_event(keycode: u16, pressed: bool) -> [u8; EVT] {
+    let mut e = [0u8; EVT];
+    e[0] = XENKBD_TYPE_KEY;
+    e[1] = pressed as u8;
+    e[4..8].copy_from_slice(&(keycode as u32).to_le_bytes());
+    e
+}
+
+pub fn motion_event(rel_x: i32, rel_y: i32, rel_z: i32) -> [u8; EVT] {
+    let mut e = [0u8; EVT];
+    e[0] = XENKBD_TYPE_MOTION;
+    e[4..8].copy_from_slice(&rel_x.to_le_bytes());
+    e[8..12].copy_from_slice(&rel_y.to_le_bytes());
+    e[12..16].copy_from_slice(&rel_z.to_le_bytes());
+    e
+}
+
+pub fn mtouch_event(ev_type: u8, contact_id: u8, abs_x: i32, abs_y: i32) -> [u8; EVT] {
+    let mut e = [0u8; EVT];
+    e[0] = XENKBD_TYPE_MTOUCH;
+    e[1] = ev_type;
+    e[2] = contact_id;
+    // union begins at octet 8 (after type/event_type/contact_id/reserved[5])
+    e[8..12].copy_from_slice(&abs_x.to_le_bytes());
+    e[12..16].copy_from_slice(&abs_y.to_le_bytes());
+    e
+}
+
+// ------------------------------------------------------------- discovery
+
+/// An input device dom0 can forward, classified by what it reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDev {
+    pub path: String,
+    pub name: String,
+    pub keyboard: bool,
+    pub pointer: bool,
+    pub touch: bool,
+}
+
+/// Classify `/proc/bus/input/devices` blocks into forwardable devices.
+///
+/// Pure over the file's text so the parsing is testable: the EV bitmask
+/// says what a device can emit — 0x120013-style masks (SYN|KEY|MSC|LED|REP)
+/// are keyboards, EV_REL (bit 2) means a pointer, EV_ABS (bit 3) with
+/// multitouch axes means a touchscreen.
+pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
+    let mut out = Vec::new();
+    for block in text.split("\n\n") {
+        let mut name = String::new();
+        let mut handler = None;
+        let mut ev: u64 = 0;
+        let mut abs: u64 = 0;
+        for line in block.lines() {
+            if let Some(n) = line.strip_prefix("N: Name=") {
+                name = n.trim().trim_matches('"').to_string();
+            } else if let Some(h) = line.strip_prefix("H: Handlers=") {
+                for tok in h.split_whitespace() {
+                    if let Some(n) = tok.strip_prefix("event") {
+                        handler = Some(format!("/dev/input/event{n}"));
+                    }
+                }
+            } else if let Some(b) = line.strip_prefix("B: EV=") {
+                ev = u64::from_str_radix(b.trim(), 16).unwrap_or(0);
+            } else if let Some(b) = line.strip_prefix("B: ABS=") {
+                // The last word is the low 64 bits of the ABS bitmask.
+                abs = b.split_whitespace().last()
+                    .and_then(|w| u64::from_str_radix(w, 16).ok())
+                    .unwrap_or(0);
+            }
+        }
+        let Some(path) = handler else { continue };
+        let has_key = ev & (1 << EV_KEY) != 0;
+        let has_rel = ev & (1 << EV_REL) != 0;
+        let has_abs = ev & (1 << EV_ABS) != 0;
+        // A touchscreen reports the multi-touch position axes (0x35/0x36).
+        let touch = has_abs && abs & (1 << ABS_MT_POSITION_X) != 0;
+        // Buttons+relative motion = pointer. Lid/power buttons have EV_KEY
+        // but a tiny mask, so require the full keyboard signature for
+        // `keyboard` (REP bit 0x14 set) to avoid grabbing a power button.
+        let keyboard = has_key && ev & (1 << 0x14) != 0 && !has_rel;
+        if keyboard || has_rel || touch {
+            out.push(InputDev {
+                path, name, keyboard, pointer: has_rel, touch,
+            });
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------- serve
+
+const XBS_INITWAIT: &str = "2";
+const XBS_CONNECTED: &str = "4";
+
+/// Drive the vkbd XenBus handshake, then forward dom0's input into the
+/// guest until `quit`.
+pub fn serve_input(
+    domid: u32,
+    devid: u32,
+    grab: bool,
+    quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    log: impl Fn(&str),
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let mut xs = RealXenStore::open().map_err(|e| e.to_string())?;
+    let fe_dir = format!("/local/domain/{domid}/device/vkbd/{devid}");
+
+    if xs.read(&format!("{fe_dir}/state")).is_none() {
+        return Err(format!(
+            "no vkbd device at {fe_dir} — attach one first: \
+             xl vkb-attach {domid} backend-type=linux unique-id=ra-input"));
+    }
+    // Take the backend path from the FRONTEND rather than composing it:
+    // this Xen names the backend `vinput` while the frontend lives under
+    // `vkbd`, and older toolstacks used `vkbd` for both. The frontend's
+    // own `backend` node is the only non-guessing answer.
+    let be_dir = xs
+        .read(&format!("{fe_dir}/backend"))
+        .ok_or_else(|| format!("{fe_dir}/backend is missing — cannot find the backend dir"))?
+        .trim()
+        .to_string();
+
+    // Advertise what we can drive, then wait for the frontend to publish
+    // its ring. Absolute pointer stays OFF: dom0 forwards a relative mouse,
+    // and claiming abs without sending POS events would strand the cursor.
+    let _ = xs.write(&format!("{be_dir}/feature-abs-pointer"), "0");
+    let _ = xs.write(&format!("{be_dir}/feature-multi-touch"), "1");
+    xs.write(&format!("{be_dir}/state"), XBS_INITWAIT).map_err(|e| e.to_string())?;
+
+    let (gref, port) = {
+        let mut waited = 0;
+        loop {
+            if quit.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let g = xs.read(&format!("{fe_dir}/page-gref"))
+                .or_else(|| xs.read(&format!("{fe_dir}/page-ref")))
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let p = xs.read(&format!("{fe_dir}/event-channel"))
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            if let (Some(g), Some(p)) = (g, p) {
+                break (g, p);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            waited += 1;
+            if waited == 25 {
+                log("vkbd: frontend has not published its ring yet — still waiting");
+            }
+        }
+    };
+    log(&format!("vkbd: frontend ring gref={gref} evtchn={port}"));
+
+    // Safety: open grant/event devices and map the single shared page.
+    let (gt, ev) = unsafe {
+        (xengnttab_open(std::ptr::null_mut(), 0), xenevtchn_open(std::ptr::null_mut(), 0))
+    };
+    if gt.is_null() || ev.is_null() {
+        return Err("vkbd: xengnttab_open/xenevtchn_open failed".into());
+    }
+    let page = unsafe { xengnttab_map_grant_ref(gt, domid, gref, PROT_READ | PROT_WRITE) };
+    if page.is_null() {
+        return Err("vkbd: failed to map the shared page".into());
+    }
+    let local_port = unsafe { xenevtchn_bind_interdomain(ev, domid, port) };
+    if local_port < 0 {
+        return Err("vkbd: failed to bind the event channel".into());
+    }
+    xs.write(&format!("{be_dir}/state"), XBS_CONNECTED).map_err(|e| e.to_string())?;
+
+    let mut ring = InRing::new(page as *mut u8);
+
+    // Open every forwardable device dom0 has.
+    let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
+    let devs = parse_input_devices(&text);
+    let mut files: Vec<(InputDev, std::fs::File)> = Vec::new();
+    for d in devs {
+        match std::fs::File::open(&d.path) {
+            Ok(f) => {
+                if grab {
+                    use std::os::unix::io::AsRawFd;
+                    unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1 as c_long) };
+                }
+                log(&format!(
+                    "vkbd: forwarding {} ({}{}{})", d.path, d.name,
+                    if d.keyboard { ", keyboard" } else { "" },
+                    if d.touch { ", touch" } else if d.pointer { ", pointer" } else { "" },
+                ));
+                files.push((d, f));
+            }
+            Err(e) => log(&format!("vkbd: cannot open {}: {e}", d.path)),
+        }
+    }
+    if files.is_empty() {
+        log("vkbd: dom0 has NO forwardable input devices — the guest will \
+             have no keyboard (load psmouse / i2c-hid in dom0)");
+    }
+
+    // Poll them all; translate; post.
+    use std::os::unix::io::AsRawFd;
+    let mut pfds: Vec<libc::pollfd> = files.iter()
+        .map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+        .collect();
+    let mut ctrl = false;
+    let (mut rel_x, mut rel_y, mut rel_z) = (0i32, 0i32, 0i32);
+    let mut slot: u8 = 0;
+    let (mut mt_x, mut mt_y) = (0i32, 0i32);
+    let mut mt_dirty = false;
+    let mut buf = [0u8; 24]; // struct input_event on 64-bit
+
+    while !quit.load(Ordering::Relaxed) {
+        if pfds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
+        if n <= 0 {
+            continue;
+        }
+        let mut posted = false;
+        for i in 0..pfds.len() {
+            if pfds[i].revents & libc::POLLIN == 0 {
+                continue;
+            }
+            // Drain what's ready from this device.
+            loop {
+                let got = unsafe {
+                    libc::read(pfds[i].fd, buf.as_mut_ptr() as *mut c_void, 24)
+                };
+                if got != 24 {
+                    break;
+                }
+                let etype = u16::from_ne_bytes([buf[16], buf[17]]);
+                let code = u16::from_ne_bytes([buf[18], buf[19]]);
+                let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                match etype {
+                    EV_KEY => {
+                        // Track ctrl and swallow the escape chord — it is
+                        // dom0's way out and must never reach the guest.
+                        if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL {
+                            ctrl = value != 0;
+                        }
+                        if ctrl && code == KEY_RIGHTBRACE && value == 1 {
+                            log("vkbd: Ctrl+] — detaching");
+                            quit.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if value == 2 {
+                            continue; // autorepeat: the frontend repeats
+                        }
+                        ring.post(&key_event(code, value == 1));
+                        posted = true;
+                    }
+                    EV_REL => {
+                        match code {
+                            REL_X => rel_x += value,
+                            REL_Y => rel_y += value,
+                            REL_WHEEL => rel_z += value,
+                            _ => {}
+                        }
+                    }
+                    EV_ABS => match code {
+                        ABS_MT_SLOT => slot = value as u8,
+                        ABS_MT_POSITION_X => { mt_x = value; mt_dirty = true }
+                        ABS_MT_POSITION_Y => { mt_y = value; mt_dirty = true }
+                        ABS_MT_TRACKING_ID => {
+                            let e = if value < 0 {
+                                mtouch_event(XENKBD_MT_EV_UP, slot, 0, 0)
+                            } else {
+                                mtouch_event(XENKBD_MT_EV_DOWN, slot, mt_x, mt_y)
+                            };
+                            ring.post(&e);
+                            posted = true;
+                        }
+                        _ => {}
+                    },
+                    EV_SYN => {
+                        if rel_x != 0 || rel_y != 0 || rel_z != 0 {
+                            ring.post(&motion_event(rel_x, rel_y, rel_z));
+                            rel_x = 0; rel_y = 0; rel_z = 0;
+                            posted = true;
+                        }
+                        if mt_dirty {
+                            ring.post(&mtouch_event(XENKBD_MT_EV_MOTION, slot, mt_x, mt_y));
+                            ring.post(&mtouch_event(XENKBD_MT_EV_SYN, slot, 0, 0));
+                            mt_dirty = false;
+                            posted = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if posted {
+            unsafe { xenevtchn_notify(ev, local_port as c_uint) };
+        }
+    }
+
+    // Grabs die with the fds; unmap the page explicitly.
+    unsafe { xengnttab_unmap(gt, page, 1) };
+    log("vkbd: input forwarding stopped");
+    Ok(())
+}
+
+use std::os::raw::c_long;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_wire_exact() {
+        // KEY: type, pressed, keycode at octet 4 (KEY_A = 30).
+        let e = key_event(30, true);
+        assert_eq!(e[0], XENKBD_TYPE_KEY);
+        assert_eq!(e[1], 1);
+        assert_eq!(u32::from_le_bytes([e[4], e[5], e[6], e[7]]), 30);
+        assert_eq!(e.len(), 40);
+        // MOTION: rel_x/rel_y/rel_z at 4/8/12, signed.
+        let e = motion_event(-3, 7, -1);
+        assert_eq!(e[0], XENKBD_TYPE_MOTION);
+        assert_eq!(i32::from_le_bytes([e[4], e[5], e[6], e[7]]), -3);
+        assert_eq!(i32::from_le_bytes([e[8], e[9], e[10], e[11]]), 7);
+        assert_eq!(i32::from_le_bytes([e[12], e[13], e[14], e[15]]), -1);
+        // MTOUCH: union starts at octet 8, after the 5 reserved bytes.
+        let e = mtouch_event(XENKBD_MT_EV_DOWN, 2, 100, 200);
+        assert_eq!(e[0], XENKBD_TYPE_MTOUCH);
+        assert_eq!(e[1], XENKBD_MT_EV_DOWN);
+        assert_eq!(e[2], 2);
+        assert_eq!(i32::from_le_bytes([e[8], e[9], e[10], e[11]]), 100);
+        assert_eq!(i32::from_le_bytes([e[12], e[13], e[14], e[15]]), 200);
+    }
+
+    #[test]
+    fn classifies_dom0s_real_input_devices() {
+        // Verbatim shapes from the operator's dom0 (2026-07-19) plus a
+        // synthetic touchscreen.
+        let text = "\
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name=\"Lid Switch\"
+H: Handlers=event0
+B: EV=21
+
+I: Bus=0019 Vendor=0000 Product=0003 Version=0000
+N: Name=\"Power Button\"
+H: Handlers=kbd event1
+B: EV=3
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab54
+N: Name=\"AT Translated Set 2 keyboard\"
+H: Handlers=sysrq kbd event3
+B: EV=120013
+
+I: Bus=0011 Vendor=0002 Product=0001 Version=0000
+N: Name=\"PS/2 Generic Mouse\"
+H: Handlers=mouse0 event6
+B: EV=7
+
+I: Bus=0018 Vendor=04f3 Product=0033 Version=0100
+N: Name=\"Fake Touchscreen\"
+H: Handlers=event7
+B: EV=b
+B: ABS=260800000000003";
+        let devs = parse_input_devices(text);
+        let by = |n: &str| devs.iter().find(|d| d.name == n).cloned();
+        // The keyboard is forwarded; lid/power buttons are NOT (a stray
+        // power button grab would be a very bad day).
+        let kbd = by("AT Translated Set 2 keyboard").expect("keyboard forwarded");
+        assert!(kbd.keyboard && !kbd.pointer);
+        assert_eq!(kbd.path, "/dev/input/event3");
+        assert!(by("Lid Switch").is_none());
+        assert!(by("Power Button").is_none());
+        // Pointer: EV_REL present.
+        let mouse = by("PS/2 Generic Mouse").expect("mouse forwarded");
+        assert!(mouse.pointer && !mouse.keyboard);
+        // Touch: EV_ABS with the multi-touch X axis in the low ABS word.
+        let ts = by("Fake Touchscreen").expect("touchscreen forwarded");
+        assert!(ts.touch);
+    }
+}

@@ -1655,6 +1655,16 @@ const DOM0_SEED_MODULES: &[&str] = &[
     "i8042", "atkbd", "serio_raw",
     "usbhid", "hid", "hid_generic",
     "i2c_hid", "i2c_hid_acpi",
+    // Pointer + touch, forwarded to the guest over vkbd (kbdif_backend).
+    // psmouse brings up the PS/2 touchpad; the I2C-HID touchpads and
+    // touchscreens on modern laptops hang off the Intel LPSS I2C
+    // controllers, so the BUS driver must ride along or i2c_hid has
+    // nothing to bind to — the host's lsmod closure misses these whenever
+    // the host happened to have the panel/touchpad idle at lift time
+    // (metal 2026-07-19: dom0 had a keyboard and nothing else).
+    "psmouse", "hid_multitouch",
+    "i2c_designware_core", "i2c_designware_platform", "i2c_designware_pci",
+    "intel_lpss", "intel_lpss_pci", "intel_lpss_acpi",
     // wired NICs (common Intel/Realtek laptop + dock)
     "e1000e", "igc", "igb", "r8169",
     // USB-ethernet (dock dongles)

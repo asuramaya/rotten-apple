@@ -484,6 +484,8 @@ pub struct FbdevSink {
     prev_vt: i32,
     /// Whether we currently hold the panel (VT switched + KD_GRAPHICS).
     holding: bool,
+    /// Scratch for one magnified output row (see the scaling path).
+    row_buf: Vec<u8>,
 }
 
 const KDSETMODE: c_ulong = 0x4B3A;
@@ -550,7 +552,7 @@ impl FbdevSink {
         }
         Ok(FbdevSink {
             mem: mem as *mut u8, len, fb_stride, fb_w, fb_h, vt,
-            target_vt, prev_vt, holding: false,
+            target_vt, prev_vt, holding: false, row_buf: Vec::new(),
         })
     }
 
@@ -593,26 +595,75 @@ impl FbdevSink {
     }
 }
 
+/// Largest whole-number magnification of `w`x`h` that still fits `fb_w`x`fb_h`.
+///
+/// INTEGER only, deliberately: the guest is driven at exactly half the
+/// panel (1920x1200 into 3840x2400) precisely so each source pixel becomes
+/// a clean 2x2 block. A fractional scale would need filtering and would
+/// soften text on a HiDPI panel — the one thing a desktop must not do.
+fn integer_scale(w: u32, h: u32, fb_w: u32, fb_h: u32) -> u32 {
+    if w == 0 || h == 0 {
+        return 1;
+    }
+    (fb_w / w).min(fb_h / h).max(1)
+}
+
 impl Sink for FbdevSink {
     fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
         // First real frame earns the panel.
         self.take_panel();
-        let w = (width as usize).min(self.fb_w as usize);
-        let h = (height as usize).min(self.fb_h as usize);
-        let row_bytes = w * 4;
+        let scale = integer_scale(width, height, self.fb_w, self.fb_h) as usize;
+        let w = (width as usize).min(self.fb_w as usize / scale);
+        let h = (height as usize).min(self.fb_h as usize / scale);
+        // Centre whatever we end up drawing.
+        let off_x = (self.fb_w as usize - w * scale) / 2;
+        let off_y = (self.fb_h as usize - h * scale) / 2;
+
+        if scale == 1 {
+            let row_bytes = w * 4;
+            for y in 0..h {
+                let s = y * src_stride;
+                let d = (off_y + y) * self.fb_stride + off_x * 4;
+                if s + row_bytes > src.len() || d + row_bytes > self.len {
+                    break;
+                }
+                // Safety: both ranges bounds-checked above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(s), self.mem.add(d), row_bytes);
+                }
+            }
+            return;
+        }
+
+        // Magnified: expand one source row into a scaled row, then emit it
+        // `scale` times. One allocation for the whole frame, not per row.
+        let out_row_bytes = w * scale * 4;
+        if self.row_buf.len() < out_row_bytes {
+            self.row_buf.resize(out_row_bytes, 0);
+        }
         for y in 0..h {
             let s = y * src_stride;
-            let d = y * self.fb_stride;
-            if s + row_bytes > src.len() || d + row_bytes > self.len {
+            if s + w * 4 > src.len() {
                 break;
             }
-            // Safety: both ranges bounds-checked above.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(s),
-                    self.mem.add(d),
-                    row_bytes,
-                );
+            for x in 0..w {
+                let px = &src[s + x * 4..s + x * 4 + 4];
+                let base = x * scale * 4;
+                for k in 0..scale {
+                    self.row_buf[base + k * 4..base + k * 4 + 4].copy_from_slice(px);
+                }
+            }
+            for k in 0..scale {
+                let d = (off_y + y * scale + k) * self.fb_stride + off_x * 4;
+                if d + out_row_bytes > self.len {
+                    break;
+                }
+                // Safety: destination bounds-checked immediately above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.row_buf.as_ptr(), self.mem.add(d), out_row_bytes);
+                }
             }
         }
     }
@@ -1058,6 +1109,22 @@ mod tests {
         assert_eq!(rd_u32(&r, 8), 0); // edid_sz
         let neg = make_resp(1, 0x99, -38, None);
         assert_eq!(i32::from_le_bytes([neg[4], neg[5], neg[6], neg[7]]), -38);
+    }
+
+    #[test]
+    fn integer_scale_doubles_a_half_panel_guest_and_never_fractionally() {
+        // The whole reason the guest runs at 1920x1200: exactly 2x into
+        // the operator's 3840x2400 panel, so every pixel is a clean 2x2.
+        assert_eq!(integer_scale(1920, 1200, 3840, 2400), 2);
+        // A guest already at panel size is 1:1, not magnified.
+        assert_eq!(integer_scale(3840, 2400, 3840, 2400), 1);
+        // Odd ratios floor to whole numbers — never fractional blur.
+        assert_eq!(integer_scale(1600, 1000, 3840, 2400), 2);
+        assert_eq!(integer_scale(1280, 800, 3840, 2400), 3);
+        // A guest LARGER than the panel is clamped to 1 (clipped, not shrunk).
+        assert_eq!(integer_scale(5120, 2880, 3840, 2400), 1);
+        // Degenerate input must not divide by zero.
+        assert_eq!(integer_scale(0, 0, 3840, 2400), 1);
     }
 
     #[test]

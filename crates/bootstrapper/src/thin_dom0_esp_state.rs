@@ -59,10 +59,15 @@ pub const STATE_IMG_NAME: &str = "state.img";
 pub const GUEST_ESP_IMG_NAME: &str = "guest-esp.img";
 pub const OUTBOX_IMG_NAME: &str = "outbox.img";
 
-/// dom0's persistent state image. 384 MiB: logs are small, swtpm NVRAM is
-/// a few MiB per guest, the node key is 32 bytes. Sized to leave the ESP
-/// (1 GiB here, 911 MiB free) comfortable room for the boot artifacts.
-pub const STATE_IMG_MB: u64 = 384;
+/// dom0's persistent state image. 128 MiB: measured fill after 13 metal
+/// boots was 3.5 MiB (logs + wpa conf; swtpm NVRAM is a few MiB per
+/// guest, the node key is 32 bytes). The original 384 was sized when the
+/// ESP had 911 MiB free; the initrd has since grown to ~161 MiB and the
+/// promote's stage-then-rename needs that much FREE — the 2026-07-18 lift
+/// ENOSPC'd mid-promote on a full ESP. The live image was rebuilt at this
+/// size (contents byte-verified) on 2026-07-19; create-if-missing means
+/// this constant only shapes fresh installs.
+pub const STATE_IMG_MB: u64 = 128;
 /// The guest's synthetic ESP. 128 MiB — FAT32 needs ~33 MiB minimum, and
 /// the real ESP's `\EFI\ubuntu\` + `\EFI\BOOT\` are ~22 MiB together.
 pub const GUEST_ESP_IMG_MB: u64 = 128;
@@ -391,13 +396,18 @@ mod tests {
 
     #[test]
     fn images_fit_the_esp_with_room_for_boot_artifacts() {
-        // The real ESP here is 1 GiB with ~911 MiB free and RA's boot
-        // artifacts (xen.efi + vmlinuz + initrd) are ~144 MiB of that.
-        // Pin that the two images can't silently grow past the budget.
-        let total = STATE_IMG_MB + GUEST_ESP_IMG_MB;
-        assert!(total <= 640,
-                "state.img + guest-esp.img = {total} MiB — too fat for a \
-                 1 GiB ESP that also carries the boot artifacts");
+        // The real ESP is 1075 MiB. Boot artifacts (xen.efi + vmlinuz +
+        // initrd) are ~202 MiB as of 2026-07-19, vendor dirs ~27 MiB, and
+        // lift's stage-then-rename promote transiently needs ANOTHER
+        // initrd-sized copy (~161 MiB) FREE — the 2026-07-18 lift ENOSPC'd
+        // mid-promote when the images ate the headroom. Pin the full image
+        // budget: 1075 - 512 - 229 = 334 MiB floor of free space, which
+        // covers the promote transient with margin even as the initrd grows.
+        let total = STATE_IMG_MB + GUEST_ESP_IMG_MB + OUTBOX_IMG_MB;
+        assert!(total <= 512,
+                "state.img + guest-esp.img + outbox.img = {total} MiB — too \
+                 fat for a 1 GiB ESP that also carries the boot artifacts \
+                 AND the promote's initrd-sized staging transient");
         assert!(GUEST_ESP_IMG_MB >= 33,
                 "FAT32 needs ~33 MiB minimum; mkfs.vfat -F 32 would refuse");
     }

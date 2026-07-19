@@ -52,6 +52,19 @@ enum Commands {
         probe: bool,
     },
 
+    /// displif backend daemon (dom0, #19 increment 1): drives the XenBus
+    /// handshake for a vdispl device against the guest's drm_xen_front,
+    /// to Connected — the point where the guest grows a real /dev/dri
+    /// card. Pair with `xl vdispl-attach <domid> connectors='0:WxH'`.
+    /// Frame presentation is the next increment.
+    Presenter {
+        /// Frontend domain id (the guest showing the desktop).
+        domid: u32,
+        /// vdispl device id (default 0, the first display device).
+        #[arg(long, default_value_t = 0)]
+        devid: u32,
+    },
+
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
     /// fingerprint. Bootstraps the keypair on first run (writes to
     /// /var/lib/rotten-apple/node.key, mode 0600). Use this to wire
@@ -502,6 +515,21 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("fbview: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Presenter { domid, devid } => {
+            println!("==> presenter backend for domid {domid} devid {devid}");
+            match rotten_apple_presenter::metal::run_backend(
+                domid,
+                devid,
+                || false,
+                |line| println!("    [presenter] {line}"),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("presenter: {e}");
                     ExitCode::FAILURE
                 }
             }

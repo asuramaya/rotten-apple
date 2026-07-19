@@ -1,0 +1,205 @@
+//! The metal half of the presenter: a real [`XenStore`] over libxenstore,
+//! and the backend daemon loop that drives [`Handshake`] against a live
+//! `drm_xen_front` in the guest.
+//!
+//! Scope note (#19, increment 1): this file takes the handshake to
+//! `Connected` on real hardware — the point where the guest's DRM device
+//! materializes. Grant-mapping the framebuffers (libxengnttab), the event
+//! ring (libxenevtchn), and the KMS sink are the next increments; the
+//! traits in `lib.rs` are the seams they plug into.
+//!
+//! Polling, not watches: `Handshake::advance` is idempotent by design, so a
+//! 200ms poll is correct (just fractionally lazier than `xs_watch`). The
+//! watch upgrade is mechanical and can come with the ring work.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_uint, c_ulong, c_void};
+
+use crate::{Handshake, Step, XenStore, XenStoreError};
+
+#[repr(C)]
+struct XsHandle {
+    _opaque: [u8; 0],
+}
+
+// libxenstore.so.4 — present in dom0 (xen-utils pulls it) and as a dev
+// symlink on the build host. XBT_NULL (transaction 0) everywhere: the
+// handshake is single-writer per node and needs no transactions.
+#[link(name = "xenstore")]
+unsafe extern "C" {
+    fn xs_open(flags: c_ulong) -> *mut XsHandle;
+    fn xs_close(h: *mut XsHandle);
+    fn xs_read(
+        h: *mut XsHandle,
+        t: c_uint,
+        path: *const c_char,
+        len: *mut c_uint,
+    ) -> *mut c_void;
+    fn xs_write(
+        h: *mut XsHandle,
+        t: c_uint,
+        path: *const c_char,
+        data: *const c_void,
+        len: c_uint,
+    ) -> bool;
+    fn xs_directory(
+        h: *mut XsHandle,
+        t: c_uint,
+        path: *const c_char,
+        num: *mut c_uint,
+    ) -> *mut *mut c_char;
+}
+
+unsafe extern "C" {
+    fn free(p: *mut c_void);
+}
+
+const XBT_NULL: c_uint = 0;
+
+/// [`XenStore`] over the live xenstored. Root-only in practice: the
+/// backend writes under `backend/vdispl/...`, which unprivileged handles
+/// cannot touch.
+pub struct RealXenStore {
+    h: *mut XsHandle,
+}
+
+impl RealXenStore {
+    pub fn open() -> Result<Self, XenStoreError> {
+        // Safety: xs_open(0) returns NULL on failure, checked below.
+        let h = unsafe { xs_open(0) };
+        if h.is_null() {
+            return Err(XenStoreError(
+                "xs_open failed — is xenstored running and are we root?".into(),
+            ));
+        }
+        Ok(RealXenStore { h })
+    }
+}
+
+impl Drop for RealXenStore {
+    fn drop(&mut self) {
+        unsafe { xs_close(self.h) }
+    }
+}
+
+// Safety: libxenstore handles are internally locked (a socket + mutex);
+// we only ever use this from one thread at a time anyway.
+unsafe impl Send for RealXenStore {}
+
+impl XenStore for RealXenStore {
+    fn read(&self, path: &str) -> Option<String> {
+        let cpath = CString::new(path).ok()?;
+        let mut len: c_uint = 0;
+        // Safety: valid handle + NUL-terminated path; result is a malloc'd
+        // buffer of `len` bytes (not NUL-terminated) freed below.
+        unsafe {
+            let p = xs_read(self.h, XBT_NULL, cpath.as_ptr(), &mut len);
+            if p.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(p as *const u8, len as usize);
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            free(p);
+            Some(s)
+        }
+    }
+
+    fn write(&mut self, path: &str, value: &str) -> Result<(), XenStoreError> {
+        let cpath = CString::new(path)
+            .map_err(|_| XenStoreError(format!("NUL in path {path:?}")))?;
+        // Safety: valid handle; data pointer + explicit length.
+        let ok = unsafe {
+            xs_write(
+                self.h,
+                XBT_NULL,
+                cpath.as_ptr(),
+                value.as_ptr() as *const c_void,
+                value.len() as c_uint,
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(XenStoreError(format!(
+                "xs_write {path} failed: {}",
+                std::io::Error::last_os_error()
+            )))
+        }
+    }
+
+    fn directory(&self, path: &str) -> Vec<String> {
+        let Ok(cpath) = CString::new(path) else { return Vec::new() };
+        let mut num: c_uint = 0;
+        // Safety: result is ONE malloc'd block — an array of pointers into
+        // the same allocation — freed with a single free() (libxenstore's
+        // documented contract).
+        unsafe {
+            let list = xs_directory(self.h, XBT_NULL, cpath.as_ptr(), &mut num);
+            if list.is_null() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(num as usize);
+            for i in 0..num as usize {
+                let entry = *list.add(i);
+                if !entry.is_null() {
+                    out.push(CStr::from_ptr(entry).to_string_lossy().into_owned());
+                }
+            }
+            free(list as *mut c_void);
+            out
+        }
+    }
+}
+
+/// Drive the backend handshake for one vdispl device until it connects,
+/// then hold the connection until the frontend closes (or `should_quit`).
+/// Status lines go through `log` so the caller owns presentation.
+pub fn run_backend(
+    frontend_domid: u32,
+    devid: u32,
+    should_quit: impl Fn() -> bool,
+    log: impl Fn(&str),
+) -> Result<(), XenStoreError> {
+    let mut xs = RealXenStore::open()?;
+    let mut hs = Handshake::new(frontend_domid, devid);
+    let mut last: Option<Step> = None;
+    let mut announced_connect = false;
+    loop {
+        if should_quit() {
+            log("quit requested — leaving backend state as-is");
+            return Ok(());
+        }
+        let step = hs.advance(&mut xs)?;
+        if last.as_ref() != Some(&step) {
+            match &step {
+                Step::Progressed(s) => log(&format!("backend → {s:?}")),
+                Step::WaitingForFrontend(s) => {
+                    log(&format!("waiting for frontend to reach {s:?}"))
+                }
+                Step::Connected(conns) => {
+                    if !announced_connect {
+                        announced_connect = true;
+                        log(&format!("CONNECTED — {} connector(s):", conns.len()));
+                        for c in conns {
+                            log(&format!(
+                                "  connector {}: {}x{} req-ring-ref={} evtchn={}",
+                                c.index,
+                                c.resolution.width,
+                                c.resolution.height,
+                                c.req_ring_ref,
+                                c.req_event_channel
+                            ));
+                        }
+                        log("holding the link (frame processing is the next increment)");
+                    }
+                }
+                Step::FrontendClosed => {
+                    log("frontend closed — backend done");
+                    return Ok(());
+                }
+            }
+            last = Some(step);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}

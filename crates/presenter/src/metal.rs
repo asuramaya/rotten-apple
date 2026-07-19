@@ -151,25 +151,45 @@ impl XenStore for RealXenStore {
     }
 }
 
-/// Drive the backend handshake for one vdispl device until it connects,
-/// then hold the connection until the frontend closes (or `should_quit`).
-/// Status lines go through `log` so the caller owns presentation.
+/// Drive the backend handshake for one vdispl device to Connected, then
+/// hand off to the displif serve loop, which grant-maps the guest's
+/// framebuffer and presents it via `sink` until the frontend closes (or
+/// `should_quit`). Status lines go through `log`.
 pub fn run_backend(
     frontend_domid: u32,
     devid: u32,
+    sink: impl crate::displif_backend::Sink,
     should_quit: impl Fn() -> bool,
     log: impl Fn(&str),
 ) -> Result<(), XenStoreError> {
     let mut xs = RealXenStore::open()?;
+
+    // Already connected (e.g. a previous presenter drove the handshake then
+    // exited, leaving the frontend's rings live)? Skip straight to serving —
+    // re-driving the handshake from Unknown would regress the backend state
+    // node and risk a frontend reconnect. The rings persist with the device.
+    let be_dir = crate::protocol::backend_dir(frontend_domid, devid);
+    let fe_dir = crate::protocol::frontend_dir(frontend_domid, devid);
+    let both_connected = xs.read(&format!("{be_dir}/state")).as_deref() == Some("4")
+        && xs.read(&format!("{fe_dir}/state")).as_deref() == Some("4");
+    if both_connected {
+        log("device already Connected — serving the live rings directly");
+        drop(xs);
+        return crate::displif_backend::serve(
+            frontend_domid, devid, sink, &should_quit, &log,
+        )
+        .map_err(XenStoreError);
+    }
+
     let mut hs = Handshake::new(frontend_domid, devid);
     let mut last: Option<Step> = None;
-    let mut announced_connect = false;
     loop {
         if should_quit() {
             log("quit requested — leaving backend state as-is");
             return Ok(());
         }
         let step = hs.advance(&mut xs)?;
+        let connected = matches!(step, Step::Connected(_));
         if last.as_ref() != Some(&step) {
             match &step {
                 Step::Progressed(s) => log(&format!("backend → {s:?}")),
@@ -177,20 +197,13 @@ pub fn run_backend(
                     log(&format!("waiting for frontend to reach {s:?}"))
                 }
                 Step::Connected(conns) => {
-                    if !announced_connect {
-                        announced_connect = true;
-                        log(&format!("CONNECTED — {} connector(s):", conns.len()));
-                        for c in conns {
-                            log(&format!(
-                                "  connector {}: {}x{} req-ring-ref={} evtchn={}",
-                                c.index,
-                                c.resolution.width,
-                                c.resolution.height,
-                                c.req_ring_ref,
-                                c.req_event_channel
-                            ));
-                        }
-                        log("holding the link (frame processing is the next increment)");
+                    log(&format!("CONNECTED — {} connector(s):", conns.len()));
+                    for c in conns {
+                        log(&format!(
+                            "  connector {}: {}x{} req-ring-ref={} evtchn={}",
+                            c.index, c.resolution.width, c.resolution.height,
+                            c.req_ring_ref, c.req_event_channel
+                        ));
                     }
                 }
                 Step::FrontendClosed => {
@@ -199,6 +212,15 @@ pub fn run_backend(
                 }
             }
             last = Some(step);
+        }
+        if connected {
+            // Hand the live link to the serve loop — it owns the ring,
+            // event channels, grant maps, and the panel until close/quit.
+            drop(xs);
+            return crate::displif_backend::serve(
+                frontend_domid, devid, sink, &should_quit, &log,
+            )
+            .map_err(XenStoreError);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }

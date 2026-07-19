@@ -850,6 +850,7 @@ dependencies = [
  "rotten-apple-instances",
  "rotten-apple-manifest",
  "rotten-apple-orchestratord",
+ "rotten-apple-presenter",
  "rotten-apple-signing",
  "rotten-apple-staging",
 ]
@@ -981,6 +982,9 @@ dependencies = [
 [[package]]
 name = "rotten-apple-presenter"
 version = "0.0.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rotten-apple-signing"

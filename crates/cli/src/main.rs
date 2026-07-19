@@ -63,6 +63,10 @@ enum Commands {
         /// vdispl device id (default 0, the first display device).
         #[arg(long, default_value_t = 0)]
         devid: u32,
+        /// VT to take over for the desktop (KD_GRAPHICS). Default 2 keeps
+        /// the cockpit on tty1; the presenter restores it on exit.
+        #[arg(long, default_value_t = 2)]
+        vt: i32,
     },
 
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
@@ -519,12 +523,49 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Presenter { domid, devid } => {
-            println!("==> presenter backend for domid {domid} devid {devid}");
+        Commands::Presenter { domid, devid, vt } => {
+            println!("==> presenter backend for domid {domid} devid {devid} (VT{vt})");
+            // THREE independent ways out, because a presenter that owns the
+            // panel and cannot be dismissed costs the operator a power-cycle
+            // (metal 2026-07-19, the black-screen incident):
+            //   1. the sink seizes the panel only on a real frame (see
+            //      FbdevSink's safety invariant) — no frame, no takeover;
+            //   2. Ctrl+] from dom0's keyboard, watched below;
+            //   3. SIGINT/SIGTERM, so `pkill` over SSH always works.
+            // All three land on the same flag, and FbdevSink::drop hands the
+            // VT back on every one of them.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, OnceLock};
+            static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+            let quit = Arc::new(AtomicBool::new(false));
+            let _ = QUIT.set(quit.clone());
+            extern "C" fn stop(_: i32) {
+                if let Some(q) = QUIT.get() {
+                    q.store(true, Ordering::Relaxed);
+                }
+            }
+            unsafe {
+                let h = stop as *const () as usize;
+                libc::signal(libc::SIGINT, h);
+                libc::signal(libc::SIGTERM, h);
+            }
+            rotten_apple_presenter::displif_backend::spawn_escape_watcher(
+                quit.clone(),
+                |line| println!("    [presenter] {line}"),
+            );
+            let sink = match rotten_apple_presenter::displif_backend::FbdevSink::open(vt) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("presenter: cannot open panel (VT{vt}/fb0): {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let quit_check = quit.clone();
             match rotten_apple_presenter::metal::run_backend(
                 domid,
                 devid,
-                || false,
+                sink,
+                move || quit_check.load(Ordering::Relaxed),
                 |line| println!("    [presenter] {line}"),
             ) {
                 Ok(()) => ExitCode::SUCCESS,

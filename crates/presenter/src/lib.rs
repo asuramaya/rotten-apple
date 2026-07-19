@@ -33,6 +33,7 @@
 //! channel, and a KMS `FrameSink` — is metal-verify-only (QEMU has no panel)
 //! and is built once the handshake below is proven. The traits are the seam.
 
+pub mod displif_backend;
 pub mod metal;
 pub mod protocol;
 

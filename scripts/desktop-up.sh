@@ -60,6 +60,40 @@ if dom0 "xenstore-ls /local/domain/$domid/device/vdispl >/dev/null 2>&1"; then
 fi
 dom0 "xl vdispl-attach $GUEST_NAME connectors='0:${W}x${H}' >/dev/null 2>&1 || true"
 
+# INPUT IS NOT OPTIONAL. Attaching only the display is what trapped the
+# operator on 2026-07-20 (ruling 1b3c4cfa): the guest got a login screen it
+# could not be typed into. The presenter now refuses the panel without an
+# escape hatch, but a desktop with no keyboard is still useless — so attach
+# vkbd here, and verify it below.
+if ! dom0 "xenstore-ls /local/domain/$domid/device/vkbd >/dev/null 2>&1"; then
+    echo "==> attaching vkbd (keyboard/pointer/touch)"
+    dom0 "xl vkb-attach $GUEST_NAME backend-type=linux unique-id=ra-input \
+          >/dev/null 2>&1 || true"
+fi
+if dom0 "xenstore-ls /local/domain/$domid/device/vkbd >/dev/null 2>&1"; then
+    echo "    vkbd present"
+else
+    echo "!! vkbd did NOT attach — the guest would have a display it cannot be"
+    echo "!! typed into. Refusing to continue; fix the vkb-attach first."
+    exit 1
+fi
+
+# DECIDE BEFORE STARTING ANYTHING. The 2026-07-20 trap was made worse by
+# this check living AFTER the presenter spawn: the script refused to touch
+# gdm and exited, but left a presenter running that then seized the panel.
+# Never leave a live presenter behind a refusal — check first, spawn second.
+if loginctl list-sessions --no-legend 2>/dev/null | grep -qE 'seat0.*(wayland|x11)|greeter' \
+   && systemctl is-active --quiet gdm3; then
+    active_user=$(loginctl list-sessions --no-legend | awk '$3!="gdm-greeter" && $3!="" {print $3; exit}')
+    if [ -n "${active_user:-}" ] && [ "${1:-}" != "--restart-session" ]; then
+        echo "!! a session for '$active_user' is live. The fresh presenter needs the"
+        echo "!! compositor reborn under it. Re-run with --restart-session to log it out,"
+        echo "!! or log out manually and the greeter will appear on the panel."
+        echo "   (nothing was started — the panel is untouched.)"
+        exit 1
+    fi
+fi
+
 echo "==> starting presenter"
 dom0 "mv /var/lib/rotten-apple/log/presenter.log \
          /var/lib/rotten-apple/log/presenter-\$(date +%H%M%S).log 2>/dev/null || true
@@ -68,19 +102,17 @@ dom0 "mv /var/lib/rotten-apple/log/presenter.log \
       sleep 4
       grep -q CONNECTED /var/lib/rotten-apple/log/presenter.log && echo '    handshake CONNECTED'"
 
-# The compositor must be born under the presenter so every dbuf is
-# mappable. If a session is live, restarting gdm kills it — refuse unless
-# the operator says so.
-if loginctl list-sessions --no-legend 2>/dev/null | grep -qE 'seat0.*(wayland|x11)|greeter' \
-   && systemctl is-active --quiet gdm3; then
-    active_user=$(loginctl list-sessions --no-legend | awk '$3!="gdm-greeter" && $3!="" {print $3; exit}')
-    if [ -n "${active_user:-}" ] && [ "${1:-}" != "--restart-session" ]; then
-        echo "!! a session for '$active_user' is live. The fresh presenter needs the"
-        echo "!! compositor reborn under it. Re-run with --restart-session to log it out,"
-        echo "!! or log out manually and the greeter will appear on the panel."
-        exit 1
-    fi
+# The presenter refuses the panel unless it armed a Super+Shift+Esc watcher.
+# If it refused, say so HERE rather than letting the operator discover a
+# desktop they cannot dismiss (or, now, one that never appears).
+if dom0 "grep -q 'REFUSING the panel' /var/lib/rotten-apple/log/presenter.log 2>/dev/null"; then
+    echo "!! the presenter REFUSED the panel: no keyboard in dom0 to watch for"
+    echo "!! Super+Shift+Esc. dom0 needs psmouse / i2c-hid / usbhid loaded."
+    echo "!! Frames are served but the console is left alone (this is the safe"
+    echo "!! outcome — it is what prevents another power cycle)."
+    exit 1
 fi
+
 echo "==> restarting gdm3 under the presenter"
 printf '%s\n' "${SUDO_PASS:-}" | sudo -S systemctl restart gdm3 2>/dev/null \
     || sudo systemctl restart gdm3

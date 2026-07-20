@@ -551,6 +551,14 @@ pub struct FbdevSink {
     /// immediately — without it the panel shows console leftovers until the
     /// guest happens to redraw. (src bytes, stride, w, h)
     last: Option<(Vec<u8>, usize, u32, u32)>,
+    /// NO ESCAPE, NO TAKEOVER (ruling 1b3c4cfa). Set only when a
+    /// Super+Shift+Esc watcher is proven armed on at least one real
+    /// keyboard. While false the panel is NEVER seized, no matter how many
+    /// frames arrive — a screen the operator cannot dismiss costs them a
+    /// power cycle, and that has now happened twice.
+    escape_armed: bool,
+    /// Log the refusal once, not once per frame.
+    warned_no_escape: bool,
 }
 
 const KDSETMODE: c_ulong = 0x4B3A;
@@ -609,7 +617,17 @@ impl FbdevSink {
             fb, len, fb_stride, fb_w, fb_h, vt,
             target_vt, prev_vt, holding: false, row_buf: Vec::new(),
             want, last: None,
+            // Refuses the panel until arm_escape() proves a hatch exists.
+            escape_armed: false,
+            warned_no_escape: false,
         })
+    }
+
+    /// Declare that a Super+Shift+Esc watcher is armed on `keyboards` real
+    /// keyboards. Until this is called with a non-zero count the sink will
+    /// not take the panel (see `escape_armed`).
+    pub fn arm_escape(&mut self, keyboards: usize) {
+        self.escape_armed = keyboards > 0;
     }
 
     /// Seize the panel: switch to the target VT and put it in graphics mode
@@ -617,6 +635,19 @@ impl FbdevSink {
     /// frame only — never speculatively.
     fn take_panel(&mut self) {
         if self.holding {
+            return;
+        }
+        // NO ESCAPE, NO TAKEOVER (ruling 1b3c4cfa). Without a proven chord
+        // watcher the operator's only exit is a power cycle — refuse.
+        if !self.escape_armed {
+            if !self.warned_no_escape {
+                self.warned_no_escape = true;
+                eprintln!(
+                    "    [presenter] REFUSING the panel: no Super+Shift+Esc \
+                     watcher is armed, so the screen could not be dismissed. \
+                     Frames are being served but the console is left alone."
+                );
+            }
             return;
         }
         // Safety: activate + wait for the target VT, then claim it.
@@ -777,72 +808,109 @@ impl Drop for FbdevSink {
 ///
 /// Reads evdev WITHOUT EVIOCGRAB on purpose: grabbing would starve whatever
 /// else needs keys, and an escape hatch must never be able to wedge the
-/// keyboard it is protecting. Spawns a detached thread; failure to find a
-/// keyboard is logged, never fatal.
+/// keyboard it is protecting.
+///
+/// ALWAYS SPAWN THIS — unconditionally, even when the input forwarder is
+/// also running. Trap incident #2 (2026-07-20, ruling 1b3c4cfa) cost the
+/// operator a power cycle precisely because the watcher was spawned only
+/// when forwarding was DISABLED: the forwarder was attempted, failed on a
+/// missing vkbd device, and left zero escape hatch behind a seized panel.
+/// The hatch must be the most INDEPENDENT component, never the most
+/// dependent. Coexistence is safe by EVIOCGRAB semantics: while the
+/// forwarder holds the grab this watcher is starved and the forwarder owns
+/// the chord; if the forwarder never starts or dies, this watcher sees the
+/// events and owns it. Both do the same idempotent `want=false`.
+///
+/// Watches EVERY keyboard-capable device, not just the first — dom0 may
+/// have an internal PS/2 keyboard, a dock keyboard, or only one of them.
+///
+/// Returns the number of keyboards actually armed. ZERO means there is no
+/// escape path, and the caller MUST NOT let the panel be seized
+/// ("no escape, no takeover").
 pub fn spawn_escape_watcher(
     want: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    log: impl Fn(&str) + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        // The full-keyboard evdev node: EV mask 120013 (SYN|KEY|MSC|LED|REP)
-        // distinguishes a real keyboard from power buttons and lid switches.
-        let dev = (|| {
-            let text = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
-            for block in text.split("\n\n") {
-                if !block.lines().any(|l| {
-                    l.starts_with("B: EV=") && l.trim_end().ends_with("120013")
-                }) {
-                    continue;
+    log: impl Fn(&str) + Send + Clone + 'static,
+) -> usize {
+    let devs = keyboard_evdev_nodes();
+    if devs.is_empty() {
+        log("NO keyboard evdev found — Super+Shift+Esc unavailable; the panel \
+             will NOT be taken (escape out-of-band: ssh root@dom0 \
+             pkill -TERM rotten-apple)");
+        return 0;
+    }
+    let mut armed = 0usize;
+    for dev in devs {
+        let Ok(file) = std::fs::File::open(&dev) else {
+            log(&format!("cannot open {dev} — not watching it"));
+            continue;
+        };
+        armed += 1;
+        let want = want.clone();
+        let log = log.clone();
+        log(&format!("Super+Shift+Esc armed on {dev}"));
+        std::thread::spawn(move || {
+            let mut f = std::io::BufReader::new(file);
+            let mut ev = [0u8; 24]; // struct input_event, 64-bit
+            let (mut meta, mut shift) = (false, false);
+            loop {
+                use std::io::Read as _;
+                if f.read_exact(&mut ev).is_err() {
+                    return;
                 }
-                for line in block.lines() {
-                    if let Some(h) = line.strip_prefix("H: Handlers=") {
-                        for tok in h.split_whitespace() {
-                            if let Some(n) = tok.strip_prefix("event") {
-                                return Some(format!("/dev/input/event{n}"));
-                            }
-                        }
+                let etype = u16::from_ne_bytes([ev[16], ev[17]]);
+                let code = u16::from_ne_bytes([ev[18], ev[19]]);
+                let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+                if etype != 1 || value == 2 {
+                    continue; // not a key, or autorepeat
+                }
+                match code {
+                    125 | 126 => meta = value == 1,        // Meta_L / Meta_R
+                    42 | 54 => shift = value == 1,         // Shift_L / Shift_R
+                    1 if meta && shift && value == 1 => {  // Esc
+                        log("Super+Shift+Esc — panel returns to the console \
+                             (presenter keeps serving; SIGUSR1 re-takes)");
+                        want.store(false, std::sync::atomic::Ordering::Relaxed);
+                        // Keep watching: the chord works after a re-take.
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    armed
+}
+
+/// Every keyboard-capable evdev node in /proc/bus/input/devices.
+///
+/// EV mask must carry the REP bit (autorepeat) — that is what separates a
+/// real keyboard from a power button or lid switch, which also advertise
+/// EV_KEY and would otherwise be "armed" while delivering no chord.
+fn keyboard_evdev_nodes() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string("/proc/bus/input/devices") else {
+        return out;
+    };
+    for block in text.split("\n\n") {
+        let is_keyboard = block.lines().any(|l| {
+            l.strip_prefix("B: EV=")
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+                // bit 0 SYN, 1 KEY, 20 REP — require KEY and REP.
+                .is_some_and(|m| m & (1 << 1) != 0 && m & (1 << 20) != 0)
+        });
+        if !is_keyboard {
+            continue;
+        }
+        for line in block.lines() {
+            if let Some(h) = line.strip_prefix("H: Handlers=") {
+                for tok in h.split_whitespace() {
+                    if let Some(n) = tok.strip_prefix("event") {
+                        out.push(format!("/dev/input/event{n}"));
                     }
                 }
             }
-            None
-        })();
-        let Some(dev) = dev else {
-            log("no keyboard evdev found — Super+Shift+Esc release unavailable \
-                 (use: ssh root@dom0 pkill -TERM rotten-apple)");
-            return;
-        };
-        let Ok(file) = std::fs::File::open(&dev) else {
-            log(&format!("cannot open {dev} — Super+Shift+Esc release unavailable"));
-            return;
-        };
-        log(&format!("Super+Shift+Esc releases the panel (watching {dev})"));
-        let mut f = std::io::BufReader::new(file);
-        let mut ev = [0u8; 24]; // struct input_event, 64-bit
-        let (mut meta, mut shift) = (false, false);
-        loop {
-            use std::io::Read as _;
-            if f.read_exact(&mut ev).is_err() {
-                return;
-            }
-            let etype = u16::from_ne_bytes([ev[16], ev[17]]);
-            let code = u16::from_ne_bytes([ev[18], ev[19]]);
-            let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
-            if etype != 1 || value == 2 {
-                continue; // not a key, or autorepeat
-            }
-            match code {
-                125 | 126 => meta = value == 1,        // Meta_L / Meta_R
-                42 | 54 => shift = value == 1,         // Shift_L / Shift_R
-                1 if meta && shift && value == 1 => {  // Esc
-                    log("Super+Shift+Esc — panel returns to the console \
-                         (presenter keeps serving; SIGUSR1 re-takes)");
-                    want.store(false, std::sync::atomic::Ordering::Relaxed);
-                    // Keep watching: the chord works again after a re-take.
-                }
-                _ => {}
-            }
         }
-    });
+    }
+    out
 }
 
 // ----------------------------------------------------------------- serve loop

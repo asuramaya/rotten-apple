@@ -628,6 +628,27 @@ fn main() -> ExitCode {
                 libc::signal(libc::SIGTERM, h);
                 libc::signal(libc::SIGUSR1, retake as *const () as usize);
             }
+            // ARM THE ESCAPE HATCH FIRST — unconditionally, before anything
+            // can take the panel (ruling 1b3c4cfa). Trap incident #2 cost a
+            // power cycle because the watcher was spawned ONLY when input
+            // forwarding was off: forwarding was attempted, failed on a
+            // missing vkbd, and the panel was seized with no way out. The
+            // hatch must never depend on another subsystem succeeding.
+            // Coexistence with the forwarder is safe by EVIOCGRAB semantics
+            // (see spawn_escape_watcher).
+            let escape_armed = rotten_apple_presenter::displif_backend::spawn_escape_watcher(
+                want.clone(),
+                |line| println!("    [presenter] {line}"),
+            );
+            if escape_armed == 0 && capture.is_none() {
+                eprintln!("presenter: REFUSING to run a panel session — no keyboard");
+                eprintln!("could be watched for Super+Shift+Esc, so the screen could");
+                eprintln!("not be dismissed. dom0 needs an input driver (psmouse/");
+                eprintln!("i2c-hid/usbhid). Use --capture <dir> to prove frames without");
+                eprintln!("the panel, or --no-input to serve while leaving it alone.");
+                return ExitCode::from(2);
+            }
+
             // The presenter owns input exactly when it owns the panel.
             //
             // dom0's keyboard is the SAME keyboard the operator is typing
@@ -646,17 +667,20 @@ fn main() -> ExitCode {
                         |line| println!("    [presenter] {line}"),
                     ) {
                         Ok(()) => {}
-                        Err(e) => println!("    [presenter] input unavailable: {e}"),
+                        // NOT fatal, and NOT silent: the panel is still
+                        // dismissable (the watcher above is armed), but the
+                        // guest will have no keyboard/mouse — say so loudly
+                        // so nobody mistakes a dead desktop for a hung one.
+                        Err(e) => {
+                            println!("    [presenter] INPUT UNAVAILABLE: {e}");
+                            println!("    [presenter] the guest will not receive keyboard \
+                                      or mouse. Super+Shift+Esc still releases the panel.");
+                        }
                     }
                 });
-            } else {
-                // No input forwarding here, so the standalone watcher is
-                // what keeps Super+Shift+Esc alive.
-                rotten_apple_presenter::displif_backend::spawn_escape_watcher(
-                    want.clone(),
-                    |line| println!("    [presenter] {line}"),
-                );
             }
+            // (No else-branch: the watcher is armed unconditionally above.
+            // That coupling is exactly what trapped the operator.)
             let quit_check = quit.clone();
             let log = |line: &str| println!("    [presenter] {line}");
             let outcome = match capture {
@@ -679,10 +703,16 @@ fn main() -> ExitCode {
                     match rotten_apple_presenter::displif_backend::FbdevSink::open(
                         vt, want.clone(),
                     ) {
-                        Ok(sink) => rotten_apple_presenter::metal::run_backend(
-                            domid, devid, sink,
-                            move || quit_check.load(Ordering::Relaxed), log,
-                        ),
+                        Ok(mut sink) => {
+                            // Prove the hatch to the sink; without this it
+                            // refuses the panel no matter how many frames
+                            // arrive ("no escape, no takeover").
+                            sink.arm_escape(escape_armed);
+                            rotten_apple_presenter::metal::run_backend(
+                                domid, devid, sink,
+                                move || quit_check.load(Ordering::Relaxed), log,
+                            )
+                        }
                         Err(e) => {
                             eprintln!("presenter: cannot open panel (VT{vt}/fb0): {e}");
                             return ExitCode::FAILURE;

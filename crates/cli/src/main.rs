@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod build_dom0;
 mod enroll;
 mod submit;
 
@@ -194,6 +195,51 @@ enum Commands {
         /// cleans its own outbox; dom0 never writes here).
         #[arg(long)]
         clean: bool,
+    },
+
+    /// Build a new dom0 boot cpio from INSIDE the guest (dev-from-inside,
+    /// #20). Default is a fast REPACK: unpack the current dom0 image, swap
+    /// in a freshly-built rotten-apple binary, repack — seconds, no mirror.
+    /// Fetch the current image once from dom0 over dropbear (the command
+    /// prints how). Follow with `seal` + `submit`.
+    BuildDom0 {
+        /// The current dom0 cpio to repack (fetch from dom0:
+        /// /boot/efi/EFI/xen/initrd.cpio.gz over dropbear).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Binary to bake in. Default: the running executable (so a dev
+        /// `cargo build --release && target/release/rotten-apple build-dom0`
+        /// bakes what they just built).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Output cpio path. Default: /run/rotten-apple/build/thin-dom0.cpio.gz.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Full rebuild via mmdebstrap from lift-inputs.json (suite/module
+        /// changes). Not wired yet — repack is the dev loop.
+        #[arg(long)]
+        full: bool,
+    },
+
+    /// Seal a SHA256SUMS with the master key — the mudra-shaped signer for
+    /// dev-from-inside (#20). Shells to `ssh-keygen -Y sign` under the
+    /// rotten-apple-stage namespace; never holds key material, and the one
+    /// act it will not do is the touch (that is the operator's hand). Run
+    /// it wherever the key and ssh-keygen meet: bare metal, or inside the
+    /// guest once dom0 usbip-exports the YubiKey. Writes SHA256SUMS.sig.
+    Seal {
+        /// The SHA256SUMS to sign (submit prints its path). The signature
+        /// is written beside it as SHA256SUMS.sig.
+        sums: PathBuf,
+        /// SSHSIG namespace. Default rotten-apple-stage (the boot-asset
+        /// gate); rotten-apple-release for distribution artifacts.
+        #[arg(long, default_value = rotten_apple_signing::NS_STAGE)]
+        namespace: String,
+        /// Signing key handle (ssh-keygen -f). Default: the canonical fleet
+        /// key home's first handle (~/.ssh/asuramaya-master/id_asuramaya_master_1),
+        /// overridable by MUDRA_SIGN_KEY for parity with the mudra desk.
+        #[arg(long)]
+        key: Option<PathBuf>,
     },
 
     /// Operate on profile manifests.
@@ -497,6 +543,9 @@ fn main() -> ExitCode {
             ),
         Commands::Submit { assets, kind, label, device, sig, clean } =>
             submit::cmd_submit(assets, kind, label, device, sig, clean),
+        Commands::BuildDom0 { from, binary, out, full } =>
+            build_dom0::cmd_build_dom0(from, binary, out, full),
+        Commands::Seal { sums, namespace, key } => submit::cmd_seal(sums, namespace, key),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

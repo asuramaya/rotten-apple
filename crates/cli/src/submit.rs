@@ -197,6 +197,74 @@ fn submit_mounted(
     ExitCode::SUCCESS
 }
 
+/// `rotten-apple seal` — the mudra-shaped signer for dev-from-inside.
+///
+/// Signs a candidate's SHA256SUMS with the master key under the
+/// rotten-apple-stage namespace, producing SHA256SUMS.sig for the outbox.
+/// Delegates the crypto to the signing crate's seal (which shells to
+/// ssh-keygen -Y sign against the FIDO2-resident key) — this function is
+/// only resolution, the touch prompt, and next-step guidance.
+pub fn cmd_seal(sums: PathBuf, namespace: String, key: Option<PathBuf>) -> ExitCode {
+    use rotten_apple_signing::sign::{seal, SealError, SealRequest};
+
+    // Key handle: --key, else MUDRA_SIGN_KEY (parity with the mudra desk),
+    // else the canonical fleet home's first handle.
+    let key_handle = key
+        .or_else(|| std::env::var_os("MUDRA_SIGN_KEY").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            rotten_apple_signing::enroll::default_key_home()
+                .join(format!("{}_1", rotten_apple_signing::enroll::KEY_STEM))
+        });
+
+    if !sums.is_file() {
+        eprintln!("seal: no such file: {}", sums.display());
+        eprintln!("Pass the SHA256SUMS a `submit` (or `build-dom0`) produced.");
+        return ExitCode::from(2);
+    }
+    if !key_handle.is_file() {
+        eprintln!("seal: signing key not found at {}.", key_handle.display());
+        eprintln!("This machine cannot reach the master key. Either:");
+        eprintln!("  - run seal where the key lives (bare metal, or the guest");
+        eprintln!("    once dom0 usbip-exports the YubiKey), or");
+        eprintln!("  - pass --key <handle> / set MUDRA_SIGN_KEY.");
+        return ExitCode::from(2);
+    }
+
+    let req = SealRequest {
+        key_handle: key_handle.clone(),
+        namespace: namespace.clone(),
+        message: sums.clone(),
+    };
+    println!("==> sealing {} under {namespace}", sums.display());
+    println!("    key: {}", key_handle.display());
+    let r = seal(&req, || {
+        println!();
+        println!("    👆 TOUCH YOUR KEY NOW");
+        let _ = std::io::stdout().flush();
+    });
+    match r {
+        Ok(sig) => {
+            println!();
+            println!("sealed: {}", sig.display());
+            println!("Now ride it with the candidate:");
+            println!("  sudo rotten-apple submit <assets…> --sig {}", sig.display());
+            println!("(or drop the .sig at dom0's");
+            println!("/var/lib/rotten-apple/staging/pending/<id>/ over dropbear.)");
+            ExitCode::SUCCESS
+        }
+        Err(e @ SealError::ToolMissing) => {
+            eprintln!();
+            eprintln!("seal: {e}");
+            ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!();
+            eprintln!("seal: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 /// fsync every file in `dir`, then the directory itself.
 fn sync_dir_tree(dir: &Path) -> std::io::Result<()> {
     for ent in std::fs::read_dir(dir)?.flatten() {

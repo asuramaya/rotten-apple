@@ -32,8 +32,10 @@
 //! the workspace — never a production signing path.
 
 pub mod enroll;
+pub mod sign;
 pub mod sshsig;
 pub mod testkit;
+pub use sign::{seal, SealError, SealRequest};
 pub use sshsig::{verify_file_pure, verify_pure};
 
 use std::path::Path;

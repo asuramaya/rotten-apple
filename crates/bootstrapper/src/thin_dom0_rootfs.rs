@@ -154,11 +154,14 @@ impl RootfsSpec {
             // for sealed LUKS unseal (#7) and node-key sealing.
             "swtpm",                 // software TPM emulator (vTPM per guest)
             "tpm2-tools",            // tpm2_* CLI against the physical TPM
-            // The seal transport (ruling 48060f6a): dom0 usbipd-exports the
-            // physical YubiKey; the guest attaches it and signs in-place, so
-            // dev-from-inside never needs a bare-metal seal. usbip ships in
-            // linux-tools; the usbip-host/vhci-hcd modules ride the closure.
-            "usbip",
+            // NOTE: the usbip USERSPACE (`usbip`/`usbipd`) is deliberately
+            // NOT here — it has no standalone apt package (it ships inside
+            // linux-tools-common, which is version-locked and heavy), so
+            // an --include would abort mmdebstrap. The usbip_host/vhci_hcd
+            // MODULES ride the closure below (they can't be added from
+            // inside; the binary can). When the usbipd verb is built
+            // (ruling 48060f6a), copy the binary into the cpio directly,
+            // the way the rotten-apple binary is baked — never via apt.
             // udev intentionally NOT included: pulls systemd transitively
             // and ThinDom0 doesn't need it. cockpit reads /sys directly
             // for GPU + IOMMU enumeration; libxl uses xenstored, not udev.
@@ -2353,8 +2356,8 @@ mod tests {
         let spec = sample_spec();
         let pkgs = spec.packages();
         let has = |name: &str| pkgs.iter().any(|p| p == name);
-        assert!(pkgs.len() <= 17,
-                "package list should stay under ~17 ({} got)", pkgs.len());
+        assert!(pkgs.len() <= 16,
+                "package list should stay under ~16 ({} got)", pkgs.len());
         assert!(has("busybox-static"), "busybox is the floor");
         assert!(has("xen-utils-common"), "xen control plane required");
         assert!(has("xen-utils-4.20"),
@@ -2365,7 +2368,10 @@ mod tests {
         assert!(has("iptables"), "iptables required — ships iptables-legacy, the NAT actuator");
         assert!(has("swtpm"), "swtpm rides every lift — vTPM (#6), unbuildable from inside");
         assert!(has("tpm2-tools"), "tpm2-tools rides every lift — sealed LUKS (#7)");
-        assert!(has("usbip"), "usbip is the seal transport (ruling 48060f6a)");
+        assert!(!has("usbip"),
+                "usbip has no apt package (lives in linux-tools-common) — it \
+                 would abort mmdebstrap; the modules ride the closure, the \
+                 binary is copied in when the usbipd verb is built");
         assert!(!has("systemd"), "systemd is forbidden in ThinDom0 — use busybox-init");
         assert!(!has("udev"), "udev pulls systemd; ThinDom0 reads /sys directly via cockpit");
         assert!(!has("openssh-server"),

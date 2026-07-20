@@ -198,6 +198,24 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
     // running executable stays version-consistent.
     refresh_binary_owned(&root, binary)?;
 
+    // The seal transport's binaries: RAM-pushed usbip tools die on every
+    // reboot (the operator re-bridged by hand twice on 2026-07-20). If the
+    // image lacks them and this build host carries the kernel-matched pair
+    // — the guest runs the same kernel as dom0, so it does — bake them
+    // exactly as the lift would (ruling 77393fd: from linux-tools, never
+    // apt). Kernel-gated derive-from-host, not a vendored blob.
+    if !root.join("usr/local/sbin/usbipd").is_file()
+        && let Some(kver) = read_lift_input(&root, "kernel_release")
+    {
+        rotten_apple_bootstrapper::thin_dom0_rootfs::bake_usbip_tools(
+            &root,
+            Path::new("/usr/lib/linux-tools"),
+            &kver,
+            &|step: &str, msg: String| println!("    [{step}] {msg}"),
+        )
+        .map_err(|e| format!("bake usbip tools: {e}"))?;
+    }
+
     // Prune the installed-but-never-run trees (python, systemd units, udev
     // rules, and the GPU drivers dom0 does not paint with). Doing it here
     // means the dev loop carries the slimming without a full mmdebstrap
@@ -235,21 +253,21 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
     Ok(())
 }
 
-/// Pull `framebuffer_gpu_driver` out of the image's own
+/// Pull one string value out of the image's own
 /// `/etc/rotten-apple/lift-inputs.json`.
 ///
-/// Hand-rolled rather than pulling serde into the CLI for one string: the
-/// file is machine-written by the lift, one flat object, so a scan for the
-/// key and the next quoted value is sufficient and cannot mis-parse
+/// Hand-rolled rather than pulling serde into the CLI for a few strings:
+/// the file is machine-written by the lift, one flat object, so a scan for
+/// the key and the next quoted value is sufficient and cannot mis-parse
 /// anything the lift actually writes. A missing file or a JSON `null`
-/// yields None, which the prune treats as "keep every GPU driver".
-fn read_framebuffer_driver(root: &Path) -> Option<String> {
-    const KEY: &str = "\"framebuffer_gpu_driver\"";
+/// yields None.
+fn read_lift_input(root: &Path, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
     let text = std::fs::read_to_string(root.join("etc/rotten-apple/lift-inputs.json")).ok()?;
-    let after = text.split_once(KEY)?.1;
+    let after = text.split_once(needle.as_str())?.1;
     let after = after.split_once(':')?.1;
-    // Either `null` or `"i915"` — take the first quoted token before the
-    // next comma/brace so a null can never be read as a driver name.
+    // Either `null` or `"value"` — take the first quoted token before the
+    // next comma/brace so a null can never be read as a value.
     let end = after.find([',', '}'])?;
     let value = after[..end].trim();
     if value == "null" {
@@ -257,6 +275,12 @@ fn read_framebuffer_driver(root: &Path) -> Option<String> {
     }
     let v = value.trim_matches('"').trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// `framebuffer_gpu_driver` from the image's provenance. None = "keep
+/// every GPU driver" (the prune's only safe answer).
+fn read_framebuffer_driver(root: &Path) -> Option<String> {
+    read_lift_input(root, "framebuffer_gpu_driver")
 }
 
 /// Install the baked binary as the guest's own CLI. Temp + rename in the

@@ -289,6 +289,12 @@ fn seal_outbox_candidate(
         eprintln!("seal: reaching the outbox needs the mount — run: sudo rotten-apple seal");
         return ExitCode::from(2);
     }
+    // The key first, the mount second: fail before touching the outbox
+    // when there is nothing to sign WITH.
+    if let Err(e) = ensure_key_attached() {
+        eprintln!("seal: {e}");
+        return ExitCode::from(2);
+    }
     let device = PathBuf::from(OUTBOX_BY_LABEL);
     if let Err(e) = mount_outbox_rw(&device) {
         eprintln!("seal: {e}");
@@ -297,6 +303,110 @@ fn seal_outbox_candidate(
     let code = seal_mounted(namespace, key_handle, label);
     umount_outbox();
     code
+}
+
+/// dom0's usbipd, reachable on the guest bridge.
+const DOM0_USBIP_HOST: &str = "10.42.0.1";
+
+/// Make the master key reachable before signing. The guest sees no USB
+/// except what dom0 lends it: if no Yubico device is visible, attach one
+/// from dom0's usbip exports. dom0's usb-key-export watcher keeps any
+/// plugged key exported WHEREVER it lands — busids are discovered fresh
+/// on both sides, never remembered (the operator moving the key twice on
+/// 2026-07-20 is why nothing here may hardcode a location).
+fn ensure_key_attached() -> Result<(), String> {
+    if guest_sees_yubico() {
+        return Ok(());
+    }
+    let _ = Command::new("modprobe").arg("vhci-hcd").output();
+    let list = Command::new("usbip")
+        .args(["list", "-r", DOM0_USBIP_HOST])
+        .output()
+        .map_err(|e| format!("spawn usbip: {e} (is linux-tools installed?)"))?;
+    let text = String::from_utf8_lossy(&list.stdout).into_owned();
+    let busids = parse_exported_yubico_busids(&text);
+    if busids.is_empty() {
+        return Err(format!(
+            "no YubiKey visible in the guest, and dom0 ({DOM0_USBIP_HOST}) \
+             exports none.\nIs a key plugged in? A dom0 with the usb-key-export \
+             watcher exports it\nautomatically wherever it lands; on an older \
+             dom0, bind it by hand:\n  ssh root@{DOM0_USBIP_HOST} \
+             \"usbip bind -b <busid of the 1050:* device>\""
+        ));
+    }
+    for b in &busids {
+        let _ = Command::new("usbip")
+            .args(["attach", "-r", DOM0_USBIP_HOST, "-b", b])
+            .output();
+    }
+    // Enumeration and the hidraw nodes take a beat.
+    for _ in 0..10 {
+        if guest_sees_yubico() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !guest_sees_yubico() {
+        return Err("attached dom0's exported key but it never enumerated — \
+                    check dmesg for vhci_hcd errors"
+            .into());
+    }
+    grant_hidraw_to_invoker();
+    println!("    (YubiKey attached from dom0: {})", busids.join(", "));
+    Ok(())
+}
+
+fn guest_sees_yubico() -> bool {
+    std::fs::read_dir("/sys/bus/usb/devices")
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("idVendor"))
+                    .is_ok_and(|v| v.trim() == "1050")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Busids of Yubico devices in `usbip list -r` output. The line shape:
+/// `        1-3: Yubico.com : unknown product (1050:0402)`
+fn parse_exported_yubico_busids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if !line.contains("(1050:") {
+            continue;
+        }
+        if let Some((busid, _)) = line.trim_start().split_once(':') {
+            let b = busid.trim();
+            if !b.is_empty()
+                && b.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.')
+            {
+                out.push(b.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// FIDO access for the human: logind grants uaccess only to graphical
+/// seats, and the operator's session may be a console — ACL the hidraw
+/// nodes to the invoking user. (The durable fix is a udev rule; this
+/// keeps one rune one rune.)
+fn grant_hidraw_to_invoker() {
+    let Some(user) = std::env::var_os("SUDO_USER") else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir("/dev") else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("hidraw") {
+            let _ = Command::new("setfacl")
+                .arg("-m")
+                .arg(format!("u:{}:rw", user.to_string_lossy()))
+                .arg(e.path())
+                .output();
+        }
+    }
 }
 
 fn seal_mounted(namespace: &str, key_handle: &Path, label: Option<String>) -> ExitCode {
@@ -498,6 +608,29 @@ mod tests {
 
         // No candidates dir at all: empty, not an error.
         assert!(find_committed_candidates(Path::new("/nonexistent-outbox")).is_empty());
+    }
+
+    #[test]
+    fn yubico_busids_parse_from_usbip_list_and_nothing_else_does() {
+        // Shape captured live 2026-07-20 (dom0 has no usb.ids, so the
+        // vendor renders as "unknown"). The parser must key on the VID in
+        // parentheses, never the vendor STRING, and must skip the path/
+        // interface continuation lines and non-Yubico exports.
+        let text = "Exportable USB devices\n\
+                    ======================\n\
+                     - 10.42.0.1\n\
+                    \x20       1-3: unknown vendor : unknown product (1050:0402)\n\
+                    \x20          : /sys/devices/pci0000:00/0000:00:14.0/usb1/1-3\n\
+                    \x20          : (Defined at Interface level) (00/00/00)\n\
+                    \x20       7-2.3.2.4.3: unknown vendor : unknown product (1050:0402)\n\
+                    \x20          : /sys/devices/pci0000:00/usb7/7-2.3.2.4.3\n\
+                    \x20       2-1: Corsair : ST100 (1b1c:0a34)\n";
+        assert_eq!(
+            parse_exported_yubico_busids(text),
+            vec!["1-3".to_string(), "7-2.3.2.4.3".to_string()],
+            "both direct-port and hub-deep busids, never the Corsair"
+        );
+        assert!(parse_exported_yubico_busids("usbip: error: failed to open\n").is_empty());
     }
 
     #[test]

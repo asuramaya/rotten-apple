@@ -932,6 +932,16 @@ if [ -x /etc/rotten-apple/console-log-cap.sh ]; then
     setsid /etc/rotten-apple/console-log-cap.sh </dev/null >/dev/null 2>&1 &
 fi
 
+# The seal transport's dom0 half: keep any plugged Yubico key exported
+# over usbip so the guest's `seal` can attach it — WHEREVER it is plugged
+# (dock, hub, direct; the busid renumbers on every move, so it is
+# resolved fresh each pass, never remembered). Inert without the baked
+# usbip tools. The operator moving the key mid-session (2026-07-20) is
+# what turned this from a hand ritual into a watcher.
+if [ -x /etc/rotten-apple/usb-key-export.sh ]; then
+    setsid /etc/rotten-apple/usb-key-export.sh </dev/null >/dev/null 2>&1 &
+fi
+
 # Pin dom0 to its assigned E-core (skipped if cmdline didn't carry one).
 # `timeout` guard is LOAD-BEARING: on the real laptop this xl call blocks
 # indefinitely connecting to xenstore (xenstored not ready after the blind
@@ -1793,6 +1803,38 @@ while true; do
 done
 "#;
 
+const USB_KEY_EXPORT_SH: &str = r#"#!/bin/sh
+# rotten-apple usb-key-export (busybox ash). Started by /init.
+#
+# dom0 owns ALL USB, but the master keys must reach the guest's seal desk
+# WHEREVER the operator plugs them — dock, hub, or direct port. The busid
+# renumbers on every move and every replug clears the usbip binding, so
+# nothing here is remembered: each pass rediscovers Yubico devices
+# (idVendor 1050) and keeps them bound to usbip-host for the guest to
+# attach. Interim exposure note: usbipd listens on xenbr0 (10.42.0.1),
+# reachable by every guest; envelope gating is task #26's remainder.
+PATH="/usr/local/sbin:/usr/local/bin:$PATH"
+command -v usbipd >/dev/null 2>&1 || exit 0
+command -v usbip  >/dev/null 2>&1 || exit 0
+modprobe usbip_host 2>/dev/null
+LOG=/var/lib/rotten-apple/log/usb-key-export.log
+while true; do
+    pidof usbipd >/dev/null 2>&1 || usbipd -D 2>/dev/null
+    for v in /sys/bus/usb/devices/*/idVendor; do
+        [ -f "$v" ] || continue
+        [ "$(cat "$v")" = "1050" ] || continue
+        d=$(dirname "$v")
+        b=$(basename "$d")
+        drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
+        [ "$drv" = "usbip-host" ] && continue
+        if usbip bind -b "$b" >/dev/null 2>&1; then
+            echo "$(date -u '+%H:%M:%S') exported $b (Yubico $(cat "$d/idProduct" 2>/dev/null))" >> "$LOG"
+        fi
+    done
+    sleep 3
+done
+"#;
+
 const WPA_ACTION_SH: &str = r#"#!/bin/sh
 # rotten-apple wpa_cli -a hook (busybox ash).
 LOG=/var/lib/rotten-apple/log/wpa-action.log
@@ -1905,6 +1947,10 @@ fn render_wpa_action() -> String {
     WPA_ACTION_SH.to_string()
 }
 
+fn render_usb_key_export() -> String {
+    USB_KEY_EXPORT_SH.to_string()
+}
+
 fn render_hotplug_block() -> String {
     HOTPLUG_BLOCK_SH.to_string()
 }
@@ -1958,6 +2004,12 @@ pub const BINARY_OWNED_ARTIFACTS: &[BakedArtifact] = &[
         path: "etc/rotten-apple/wpa-action.sh",
         mode: 0o755,
         render: render_wpa_action,
+    },
+    BakedArtifact {
+        name: "usb-key-export.sh",
+        path: "etc/rotten-apple/usb-key-export.sh",
+        mode: 0o755,
+        render: render_usb_key_export,
     },
     // The Xen hotplug scripts REPLACE the distro's: stock block/vif-bridge
     // are #!/bin/bash built for a udev-ful dom0 — in this busybox rootfs
@@ -2015,6 +2067,50 @@ pub fn write_binary_owned_artifacts(
         BINARY_OWNED_ARTIFACTS.iter().map(|a| a.name).collect::<Vec<_>>().join(", "),
     ));
     Ok(())
+}
+
+/// Bake the usbip userspace pair (usbipd exporter + usbip bind tool) into
+/// the image from the build host's kernel-matched linux-tools. There is
+/// no standalone `usbip` apt package (ruling 77393fd — the bare name in
+/// an --include list aborts mmdebstrap); the real ELFs live under
+/// `<tools_root>/<kernel_release>/` and link only libudev.so.1 + libc,
+/// both already in the image. Derive-from-host: the lookup is keyed on
+/// the IMAGE's kernel, which the lift host and the guest share — so both
+/// the lift and an in-guest repack can bake them. Missing tools are a
+/// loud note, never a failed build: the usb-key-export watcher simply
+/// stays inert (and the seal transport needs a manual bridge, the hand
+/// ritual this exists to end).
+pub fn bake_usbip_tools(
+    workdir: &Path,
+    tools_root: &Path,
+    kernel_release: &str,
+    log: &impl Fn(&str, String),
+) -> Result<bool, RootfsError> {
+    let src = tools_root.join(kernel_release);
+    let tools = ["usbip", "usbipd"];
+    if !tools.iter().all(|t| src.join(t).is_file()) {
+        log("bake", format!(
+            "usbip tools not found under {} — usb-key-export ships inert",
+            src.display()
+        ));
+        return Ok(false);
+    }
+    let dst_dir = workdir.join("usr/local/sbin");
+    std::fs::create_dir_all(&dst_dir).map_err(|e| RootfsError::Step {
+        step: "mkdir usr/local/sbin", detail: e.to_string(),
+    })?;
+    for t in tools {
+        let dst = dst_dir.join(t);
+        std::fs::copy(src.join(t), &dst).map_err(|e| RootfsError::Step {
+            step: "bake usbip tool", detail: format!("{t}: {e}"),
+        })?;
+        set_executable(&dst)?;
+    }
+    log("bake", format!(
+        "→ usr/local/sbin/usbip + usbipd (kernel-matched, from {})",
+        src.display()
+    ));
+    Ok(true)
 }
 
 const DOM0_SEED_MODULES: &[&str] = &[
@@ -2425,6 +2521,15 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // set is a registry instead of scattered writes (thread b93d0499).
     write_binary_owned_artifacts(&spec.workdir, &log)?;
 
+    // 4b. The seal transport's binaries — kernel-matched harvest, so the
+    // usb-key-export watcher has hands (task #26).
+    bake_usbip_tools(
+        &spec.workdir,
+        Path::new("/usr/lib/linux-tools"),
+        &spec.kernel_release,
+        &log,
+    )?;
+
     // 5. Manifests.
     let etc_dir = spec.workdir.join("etc/rotten-apple");
     std::fs::create_dir_all(&etc_dir).map_err(|e| RootfsError::Step {
@@ -2709,6 +2814,55 @@ mod tests {
         let init = std::fs::read_to_string(t.join("init")).unwrap();
         assert_eq!(init, render_init_script());
         assert!(init.contains("console-log-cap.sh"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_key_export_watcher_starts_at_boot_and_hardcodes_nothing() {
+        // 2026-07-20: the operator moved the YubiKey and the seal
+        // transport died — the bridge was a hand-bound busid, and every
+        // replug clears the binding. The watcher is the fix; a busid
+        // literal anywhere in it would be the same bug waiting.
+        let init = render_init_script();
+        assert!(init.contains("usb-key-export.sh"),
+                "/init must start the exporter — a hand ritual dies with the session");
+        assert!(USB_KEY_EXPORT_SH.contains("1050"),
+                "discovery keys on Yubico's idVendor");
+        assert!(USB_KEY_EXPORT_SH.contains("idVendor"),
+                "discovery must walk sysfs, not remember devices");
+        assert!(!USB_KEY_EXPORT_SH.contains("\"1-"),
+                "no busid literal, ever — busids renumber on every move");
+        assert!(USB_KEY_EXPORT_SH.contains("command -v usbipd"),
+                "inert without the baked tools, never crashing the boot");
+    }
+
+    #[test]
+    fn usbip_tools_bake_only_from_a_kernel_matched_source() {
+        let t = std::env::temp_dir().join(format!("ra-usbip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let tools = t.join("linux-tools");
+        let work = t.join("work");
+        std::fs::create_dir_all(tools.join("7.0.0-27-generic")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let log = |_: &str, _: String| {};
+
+        // Wrong kernel: nothing baked, no failure — the watcher stays inert.
+        assert!(!bake_usbip_tools(&work, &tools, "6.8.0-1-generic", &log).unwrap());
+        assert!(!work.join("usr/local/sbin/usbipd").exists());
+
+        // One tool of two: still refuse — half a transport is a trap.
+        std::fs::write(tools.join("7.0.0-27-generic/usbip"), b"elf").unwrap();
+        assert!(!bake_usbip_tools(&work, &tools, "7.0.0-27-generic", &log).unwrap());
+
+        // Both present: baked, executable.
+        std::fs::write(tools.join("7.0.0-27-generic/usbipd"), b"elf").unwrap();
+        assert!(bake_usbip_tools(&work, &tools, "7.0.0-27-generic", &log).unwrap());
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["usbip", "usbipd"] {
+            let p = work.join("usr/local/sbin").join(tool);
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert!(mode & 0o111 != 0, "{tool} must be executable");
+        }
         let _ = std::fs::remove_dir_all(&t);
     }
 

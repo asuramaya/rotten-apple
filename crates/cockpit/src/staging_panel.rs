@@ -231,7 +231,18 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
             dim,
         )));
     }
-    for (i, e) in entries.iter().enumerate() {
+    // Window the list around the selection. Rendering every entry made the
+    // selected row scroll below the fold once a few candidates existed —
+    // unreachable, the same class of bug as the un-scrollable overlays
+    // (operator report 2026-07-20). Mirrors net_panel's windowing.
+    const LIST_ROWS: usize = 8;
+    let visible = LIST_ROWS.min(entries.len().max(1));
+    let top = selected.saturating_sub(visible.saturating_sub(1));
+    if top > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  ↑ {top} more above"), dim)));
+    }
+    for (i, e) in entries.iter().enumerate().skip(top).take(visible) {
         let marker = if i == selected { "▸ " } else { "  " };
         let sig_span = if e.has_sig {
             Span::styled("signed", Style::default().fg(Color::Green))
@@ -250,6 +261,11 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
             Style::default()
         };
         lines.push(Line::from(vec![Span::styled(row, style), sig_span]));
+    }
+    let shown_end = top + visible;
+    if entries.len() > shown_end {
+        lines.push(Line::from(Span::styled(
+            format!("  ↓ {} more below", entries.len() - shown_end), dim)));
     }
 
     if let Some(e) = entries.get(selected) {

@@ -2299,7 +2299,13 @@ enum Mode {
     /// as a focus bug the moment someone tried to page it (metal
     /// 2026-07-18). Nav keys scroll; Esc/Enter/q close.
     HelpOverlay { scroll: u16 },
-    HostResourcesOverlay,
+    /// `[H]`. Scrollable for the SAME reason the help overlay is: it
+    /// renders host totals plus a line per domain into a 22-row box, so it
+    /// outgrows the screen once a few guests exist — and any-key-dismiss
+    /// then reads as a focus bug the moment someone tries to page it
+    /// (operator report 2026-07-20: the help window got this fix and the
+    /// other popups never did).
+    HostResourcesOverlay { scroll: u16 },
     /// First-launch welcome shown once per user (marker file at
     /// `$XDG_CONFIG_HOME/rotten-apple/welcomed` or `~/.config/...`).
     /// Dismissed by any key; that keypress writes the marker so the
@@ -2747,8 +2753,20 @@ impl State {
                 }
                 None
             }
-            Mode::HostResourcesOverlay => {
-                self.mode = Mode::Normal;
+            Mode::HostResourcesOverlay { scroll } => {
+                // Same contract as the help overlay: nav keys scroll,
+                // only an explicit dismiss closes. An any-key dismiss
+                // makes paging impossible.
+                match k.code {
+                    KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char('d') => *scroll += 10,
+                    KeyCode::PageUp | KeyCode::Char('u') => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
+                    | KeyCode::Char('H') => self.mode = Mode::Normal,
+                    _ => {}
+                }
                 None
             }
             Mode::FirstRunWelcome => {
@@ -3175,7 +3193,7 @@ impl State {
                 self.mode = Mode::HelpOverlay { scroll: 0 }; None
             }
             KeyCode::Char('H') => {
-                self.mode = Mode::HostResourcesOverlay; None
+                self.mode = Mode::HostResourcesOverlay { scroll: 0 }; None
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.move_selection(1); None
@@ -3501,7 +3519,7 @@ fn render(f: &mut Frame, state: &mut State) {
     // Modal overlays
     match &state.mode {
         Mode::HelpOverlay { scroll } => render_help_overlay(f, area, *scroll),
-        Mode::HostResourcesOverlay => render_host_resources_overlay(f, area, state),
+        Mode::HostResourcesOverlay { scroll } => render_host_resources_overlay(f, area, state, *scroll),
         Mode::FirstRunWelcome => render_first_run_welcome(f, area, state),
         Mode::BalloonPrompt {
             handle, current_mb, max_mb, options_mb, selected_idx,
@@ -3592,7 +3610,7 @@ fn render_gpu_line(
     ])
 }
 
-fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State) {
+fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scroll: u16) {
     let w = area.width.min(80);
     let h = area.height.min(22);
     let overlay = centered_rect_abs(w, h, area);
@@ -3776,13 +3794,20 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State) {
 
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "  press any key to close",
+        "  j/k u/d scroll · Esc closes",
         Style::default().fg(Color::DarkGray))));
+
+    // Clamp so paging can never run off into blank space — the last
+    // screenful stays pinned, matching the help overlay's behaviour.
+    let inner_h = overlay.height.saturating_sub(2) as usize; // borders
+    let max_scroll = lines.len().saturating_sub(inner_h) as u16;
+    let scroll = scroll.min(max_scroll);
 
     let p = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL)
             .title(" host resources "))
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
     f.render_widget(p, overlay);
 }
 
@@ -4413,7 +4438,7 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "j/k u/d", " scroll");
             push(&mut primary, "Esc", " close");
         }
-        Mode::HostResourcesOverlay | Mode::FirstRunWelcome => {
+        Mode::HostResourcesOverlay { .. } | Mode::FirstRunWelcome => {
             push(&mut primary, "Esc", " or any key to dismiss");
         }
         Mode::ConfirmKill { .. }

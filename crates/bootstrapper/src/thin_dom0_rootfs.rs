@@ -905,14 +905,32 @@ stage "starting xenconsoled"
 # Log every guest's console to the state volume when we have one. The
 # guest's console transcript is the ONLY record of what ring 1 printed —
 # without it, "the screen was blank when I attached" is undiagnosable
-# (the LUKS prompt scrolls past before any human can attach). ~KBs per
-# boot, priceless the first time a guest dies before anyone is watching.
+# (the LUKS prompt scrolls past before any human can attach). Priceless
+# the first time a guest dies before anyone is watching.
+#
+# It MUST be capped. This once read "~KBs per boot" — true for a guest
+# that boots and goes quiet, wrong by three orders of magnitude when a
+# human runs a full-screen TUI on that console: every spinner frame,
+# status bar and per-second clock tick is captured. ~2.5 KB/s, ~216
+# MB/day, into a 104 MiB volume. On 2026-07-20 that filled it, and a full
+# state volume is not a quiet failure — xenconsoled then writes "No space
+# left on device" INTO the console byte stream, landing mid-escape in the
+# operator's redrawing terminal and corrupting it until they gave up and
+# drove the machine from a phone. Cap it, never remove it (ruling
+# 6c72ebdc).
 XENCONSOLED_LOG_ARGS=""
 if [ -d /var/lib/rotten-apple/log ]; then
     mkdir -p /var/lib/rotten-apple/log/console
     XENCONSOLED_LOG_ARGS="--log=guest --log-dir=/var/lib/rotten-apple/log/console"
 fi
 xenconsoled --pid-file /run/xenconsoled.pid $XENCONSOLED_LOG_ARGS </dev/null >/var/log/xen/xenconsoled.log 2>&1 &
+
+# The bound xenconsoled has no notion of (it has neither rotation nor a
+# max size). Truncating in place is safe with its fd still open — the
+# blocks are freed, which is what ENOSPC actually cares about.
+if [ -x /etc/rotten-apple/console-log-cap.sh ]; then
+    setsid /etc/rotten-apple/console-log-cap.sh </dev/null >/dev/null 2>&1 &
+fi
 
 # Pin dom0 to its assigned E-core (skipped if cmdline didn't carry one).
 # `timeout` guard is LOAD-BEARING: on the real laptop this xl call blocks
@@ -1741,6 +1759,40 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 /// between attempts, which reads as "associated but never got a lease"
 /// (metal 2026-07-18). Everything it does is logged to the state volume so
 /// the story is readable from the cockpit [N] panel.
+/// Bounds the guest console logs xenconsoled writes to the state volume.
+///
+/// xenconsoled has neither rotation nor a max size, and /init's original
+/// "~KBs per boot" assumption collapses the moment a human runs an
+/// interactive full-screen program on a guest console: ~2.5 KB/s of
+/// spinner frames, status bars and clock ticks, ~216 MB/day, into a
+/// 104 MiB volume. When it fills, xenconsoled writes its ENOSPC error
+/// INTO the console stream and corrupts the operator's terminal
+/// mid-redraw — the machine's own distress signal is what breaks the
+/// screen you would use to diagnose it (metal 2026-07-20, ruling
+/// 6c72ebdc).
+///
+/// 16 MiB keeps boot transcripts (KBs) with enormous margin while
+/// bounding the interactive case. Truncation is safe against
+/// xenconsoled's open fd: the blocks are freed, which is what ENOSPC
+/// measures.
+const CONSOLE_LOG_CAP_SH: &str = r#"#!/bin/sh
+# rotten-apple console-log cap (busybox ash). Started by /init.
+CAP=$((16 * 1024 * 1024))
+DIR=/var/lib/rotten-apple/log/console
+while true; do
+    for f in "$DIR"/*.log; do
+        [ -f "$f" ] || continue
+        sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+        if [ "$sz" -gt "$CAP" ]; then
+            : > "$f"
+            echo "$(date -u '+%H:%M:%S') capped $f at ${sz}B" \
+                >> /var/lib/rotten-apple/log/console-cap.log 2>/dev/null
+        fi
+    done
+    sleep 60
+done
+"#;
+
 const WPA_ACTION_SH: &str = r#"#!/bin/sh
 # rotten-apple wpa_cli -a hook (busybox ash).
 LOG=/var/lib/rotten-apple/log/wpa-action.log
@@ -2324,6 +2376,23 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
 
     // 5c-ter. wpa-action.sh — wpa_cli's event hook: dhclient bounced the
     // moment association lands (see the /init uplink block rationale).
+    std::fs::write(etc_dir.join("console-log-cap.sh"), CONSOLE_LOG_CAP_SH).map_err(|e| {
+        RootfsError::Step { step: "write console-log-cap.sh", detail: e.to_string() }
+    })?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            etc_dir.join("console-log-cap.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .map_err(|e| RootfsError::Step {
+            step: "chmod console-log-cap.sh", detail: e.to_string(),
+        })?;
+    }
+    log("bake", format!(
+        "→ {}/console-log-cap.sh (bounds xenconsoled's unrotated console logs)",
+        etc_dir.display()));
+
     std::fs::write(etc_dir.join("wpa-action.sh"), WPA_ACTION_SH).map_err(|e| {
         RootfsError::Step { step: "write wpa-action.sh", detail: e.to_string() }
     })?;
@@ -2508,6 +2577,29 @@ mod tests {
             kernel_release: "6.17.0-23-generic".to_string(),
             hardware_census: crate::hardware_census::Census::empty(),
         }
+    }
+
+    #[test]
+    fn console_logs_are_capped_or_they_take_the_operators_terminal_with_them() {
+        // 2026-07-20: xenconsoled has no rotation, /init assumed "~KBs per
+        // boot", and an interactive TUI on a guest console writes ~2.5
+        // KB/s forever. It filled the 104 MiB state volume — and a full
+        // state volume is not quiet: xenconsoled writes ENOSPC INTO the
+        // console byte stream, corrupting the operator's redrawing
+        // terminal until they drove the machine from a phone.
+        let init = render_init_script();
+        assert!(init.contains("console-log-cap.sh"),
+                "/init must start the cap alongside xenconsoled");
+        assert!(init.contains("--log-dir=/var/lib/rotten-apple/log/console"),
+                "console logging itself must stay — it is the only record of \
+                 a LUKS prompt that scrolls past before a human can attach");
+        // The cap must actually bound something, and must free BLOCKS
+        // (truncate in place) rather than unlink a file xenconsoled holds.
+        assert!(CONSOLE_LOG_CAP_SH.contains(": > \"$f\""),
+                "truncate in place — unlinking leaves xenconsoled writing to \
+                 a file nobody can see and frees nothing");
+        assert!(CONSOLE_LOG_CAP_SH.contains("CAP="),
+                "the cap must be an explicit bound");
     }
 
     #[test]

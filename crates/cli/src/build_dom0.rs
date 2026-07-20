@@ -101,21 +101,7 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
             return Err(format!("`{tool}` not on PATH (apt install cpio gzip)"));
         }
     }
-    // ROOT IS REQUIRED, and the failure mode if we skip this check is
-    // nasty: a dom0 cpio carries device nodes (/dev/console, /dev/null,
-    // …) whose recreation needs CAP_MKNOD. As a normal user cpio skips
-    // them with warnings — and a repack that silently dropped
-    // /dev/console produces an image that boots to nothing. Refuse up
-    // front rather than ship a subtly broken dom0 (metal 2026-07-20,
-    // caught by the first real dev-loop run).
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(
-            "build-dom0 must run as root — the dom0 image contains device \
-             nodes (/dev/console, /dev/null, …) that only root can recreate, \
-             and a repack without them boots to nothing. Re-run with sudo."
-                .into(),
-        );
-    }
+    let is_root = unsafe { libc::geteuid() } == 0;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -128,7 +114,21 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
         "set -e; gzip -dc {} | cpio -idm --quiet",
         shq(from),
     );
-    run_in("unpack cpio", &root, &unpack)?;
+    // A dom0 cpio carries device nodes (/dev/console, /dev/null, …) whose
+    // recreation needs CAP_MKNOD, so the unpack fails for a normal user.
+    // Say THAT rather than surfacing raw cpio noise — but only claim it
+    // when root is actually the missing ingredient, so an image without
+    // device nodes still repacks unprivileged (metal 2026-07-20).
+    run_in("unpack cpio", &root, &unpack).map_err(|e| {
+        if !is_root && e.contains("mknod") {
+            "build-dom0 needs root for this image — it contains device nodes \
+             (/dev/console, /dev/null, …) that only root can recreate, and a \
+             repack without them boots to nothing. Re-run with sudo."
+                .to_string()
+        } else {
+            e
+        }
+    })?;
 
     // Swap the binary. It MUST already be present in the image we're
     // repacking — a repack that silently ADDED it would mask an unpack
@@ -146,24 +146,33 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
     // Keep it executable (copy carried the mode, but be explicit).
     set_mode_755(&target)?;
 
-    // The unpack must have preserved the device nodes. cpio reports a
-    // missing-mknod as a WARNING and can still exit 0, so check the tree
-    // itself — an image without /dev/console boots to nothing, and that
-    // is not a failure anyone wants to discover at the panel.
-    let console = root.join("dev/console");
-    let have_console = std::fs::metadata(&console)
-        .map(|m| {
-            use std::os::unix::fs::FileTypeExt;
-            m.file_type().is_char_device()
-        })
+    // Belt and braces: cpio can report a missing-mknod as a WARNING and
+    // still exit 0, so verify the tree itself rather than trusting the
+    // exit status. Only meaningful for a real dom0 image — one that
+    // declares a /dev/console entry. An image without device nodes at
+    // all (a test fixture) is legitimately fine to repack unprivileged.
+    let declares_console = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("gzip -dc {} | cpio -t --quiet 2>/dev/null", shq(from)))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+            let l = l.trim_start_matches("./");
+            l == "dev/console"
+        }))
         .unwrap_or(false);
-    if !have_console {
-        return Err(
-            "unpacked tree has no dev/console character device — the unpack \
-             dropped device nodes (needs root). Refusing to repack a dom0 \
-             image that cannot boot."
-                .into(),
-        );
+    if declares_console {
+        use std::os::unix::fs::FileTypeExt;
+        let have_console = std::fs::metadata(root.join("dev/console"))
+            .map(|m| m.file_type().is_char_device())
+            .unwrap_or(false);
+        if !have_console {
+            return Err(
+                "the source image declares dev/console but the unpacked tree \
+                 has no such character device — device nodes were dropped \
+                 (needs root). Refusing to repack a dom0 image that cannot boot."
+                    .into(),
+            );
+        }
     }
 
     // Repack: (cd root && find . | cpio -o -H newc --quiet | gzip) > out

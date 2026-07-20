@@ -73,10 +73,18 @@ pub const STATE_IMG_MB: u64 = 128;
 pub const GUEST_ESP_IMG_MB: u64 = 128;
 /// The build-from-inside outbox (#20): the guest writes candidate boot
 /// assets here; dom0 scans it read-only and stages committed candidates.
-/// 192 MiB holds one full dom0-core candidate (cpio ~105 MB + kernel
-/// ~15 MB + slack) while leaving the ESP (395 MiB free as of 2026-07-16)
-/// enough headroom for promote's temp+rename transient on the live copy.
-pub const OUTBOX_IMG_MB: u64 = 192;
+///
+/// MUST hold one full dom0-core candidate, and THE INITRD GROWS: ~105 MB
+/// when this was first sized at 192 MiB, 178 MB by 2026-07-20 (TPM
+/// userspace + a widening module closure). At 192 MiB the ext4
+/// filesystem offers only ~164 MiB usable, so the first real
+/// dev-from-inside submit died with ENOSPC halfway through the copy and
+/// left a partial candidate wedged in a 100%-full outbox.
+///
+/// 288 MiB gives ~275 MiB usable: today's 178 MB image plus real
+/// headroom, while still leaving the ESP enough for promote's
+/// temp+rename transient (an initrd-sized copy) — see the budget test.
+pub const OUTBOX_IMG_MB: u64 = 288;
 
 /// Marker file at the root of `state.img`. `/init` proves it mounted the
 /// right filesystem by testing for this — the same contract the removable
@@ -197,9 +205,26 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
                  guest_esp.display(), GUEST_ESP_IMG_MB, inputs.esp_fs_uuid);
     }
 
-    if outbox.exists() {
+    // The outbox is KEPT if it already exists — but only when it is still
+    // big enough. It holds no durable state (the guest owns its own
+    // submissions and re-submits freely), and an UNDERSIZED outbox is a
+    // silent trap: the submit copies until ENOSPC, then wedges a partial
+    // candidate in a full filesystem. Since the initrd grows lift over
+    // lift, an old too-small outbox must be replaced, not preserved.
+    let outbox_too_small = outbox
+        .metadata()
+        .map(|m| m.len() < OUTBOX_IMG_MB * 1024 * 1024)
+        .unwrap_or(false);
+    if outbox.exists() && !outbox_too_small {
         println!("    [esp-state] {} already present — kept", outbox.display());
     } else {
+        if outbox_too_small {
+            println!("    [esp-state] {} is smaller than {} MiB — recreating \
+                      (an undersized outbox ENOSPCs mid-submit)",
+                     outbox.display(), OUTBOX_IMG_MB);
+            std::fs::remove_file(&outbox).map_err(|e| EspStateError(
+                format!("remove undersized outbox.img: {e}")))?;
+        }
         create_outbox_img(&outbox)?;
         println!("    [esp-state] created {} ({} MiB ext4)",
                  outbox.display(), OUTBOX_IMG_MB);
@@ -396,18 +421,31 @@ mod tests {
 
     #[test]
     fn images_fit_the_esp_with_room_for_boot_artifacts() {
-        // The real ESP is 1075 MiB. Boot artifacts (xen.efi + vmlinuz +
-        // initrd) are ~202 MiB as of 2026-07-19, vendor dirs ~27 MiB, and
-        // lift's stage-then-rename promote transiently needs ANOTHER
-        // initrd-sized copy (~161 MiB) FREE — the 2026-07-18 lift ENOSPC'd
-        // mid-promote when the images ate the headroom. Pin the full image
-        // budget: 1075 - 512 - 229 = 334 MiB floor of free space, which
-        // covers the promote transient with margin even as the initrd grows.
+        // Spell the constraint out rather than pinning a magic total: the
+        // initrd GROWS (161 MiB mid-July, 178 MiB by 2026-07-20), so a
+        // bare number silently stops meaning what it meant. The ESP must
+        // hold the images AND the boot artifacts AND still leave an
+        // initrd-sized hole free for promote's stage-then-rename — the
+        // 2026-07-18 lift ENOSPC'd mid-promote when the images ate it.
+        const ESP_MB: u64 = 1075;           // measured partition size
+        const INITRD_MB: u64 = 178;         // 2026-07-20; the growing term
+        const KERNEL_PLUS_XEN_MB: u64 = 17;
+        const VENDOR_EFI_MB: u64 = 27;      // \EFI\ubuntu, \EFI\Dell, …
+        let budget = ESP_MB
+            - INITRD_MB - KERNEL_PLUS_XEN_MB - VENDOR_EFI_MB
+            - INITRD_MB;                    // the promote transient
+
         let total = STATE_IMG_MB + GUEST_ESP_IMG_MB + OUTBOX_IMG_MB;
-        assert!(total <= 512,
-                "state.img + guest-esp.img + outbox.img = {total} MiB — too \
-                 fat for a 1 GiB ESP that also carries the boot artifacts \
-                 AND the promote's initrd-sized staging transient");
+        assert!(total <= budget,
+                "state.img + guest-esp.img + outbox.img = {total} MiB but only \
+                 {budget} MiB is free once the boot artifacts and the \
+                 promote's initrd-sized transient are accounted for");
+        // The outbox must fit a WHOLE dom0-core candidate after ext4
+        // overhead (~5%), or a submit ENOSPCs halfway and wedges a partial
+        // candidate in a 100%-full filesystem (metal 2026-07-20).
+        assert!(OUTBOX_IMG_MB * 95 / 100 > INITRD_MB,
+                "outbox {OUTBOX_IMG_MB} MiB cannot hold a {INITRD_MB} MiB \
+                 candidate once ext4 overhead is taken");
         assert!(GUEST_ESP_IMG_MB >= 33,
                 "FAT32 needs ~33 MiB minimum; mkfs.vfat -F 32 would refuse");
     }

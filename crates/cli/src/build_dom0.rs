@@ -101,6 +101,21 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
             return Err(format!("`{tool}` not on PATH (apt install cpio gzip)"));
         }
     }
+    // ROOT IS REQUIRED, and the failure mode if we skip this check is
+    // nasty: a dom0 cpio carries device nodes (/dev/console, /dev/null,
+    // …) whose recreation needs CAP_MKNOD. As a normal user cpio skips
+    // them with warnings — and a repack that silently dropped
+    // /dev/console produces an image that boots to nothing. Refuse up
+    // front rather than ship a subtly broken dom0 (metal 2026-07-20,
+    // caught by the first real dev-loop run).
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(
+            "build-dom0 must run as root — the dom0 image contains device \
+             nodes (/dev/console, /dev/null, …) that only root can recreate, \
+             and a repack without them boots to nothing. Re-run with sudo."
+                .into(),
+        );
+    }
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -130,6 +145,26 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
         .map_err(|e| format!("swap {BINARY_IN_CPIO}: {e}"))?;
     // Keep it executable (copy carried the mode, but be explicit).
     set_mode_755(&target)?;
+
+    // The unpack must have preserved the device nodes. cpio reports a
+    // missing-mknod as a WARNING and can still exit 0, so check the tree
+    // itself — an image without /dev/console boots to nothing, and that
+    // is not a failure anyone wants to discover at the panel.
+    let console = root.join("dev/console");
+    let have_console = std::fs::metadata(&console)
+        .map(|m| {
+            use std::os::unix::fs::FileTypeExt;
+            m.file_type().is_char_device()
+        })
+        .unwrap_or(false);
+    if !have_console {
+        return Err(
+            "unpacked tree has no dev/console character device — the unpack \
+             dropped device nodes (needs root). Refusing to repack a dom0 \
+             image that cannot boot."
+                .into(),
+        );
+    }
 
     // Repack: (cd root && find . | cpio -o -H newc --quiet | gzip) > out
     // `find .` from inside root yields the ./-prefixed member names the

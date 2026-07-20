@@ -204,7 +204,7 @@ fn submit_mounted(
         println!("  sudo rotten-apple seal        # PIN + touch; signs in place");
         println!("dom0 then verifies and promotes on its next outbox scan.");
         println!("(Manual fallback: sign SHA256SUMS under rotten-apple-stage and");
-        println!(" deliver it to /var/lib/rotten-apple/staging/pending/{id}/,");
+        println!(" deliver it to /esp/rotten-apple/pending/{id}/,");
         println!(" or at the cockpit press [S] then [a].)");
     }
     let _ = std::io::stdout().flush();
@@ -269,7 +269,7 @@ pub fn cmd_seal(
                     println!("Now ride it with the candidate:");
                     println!("  sudo rotten-apple submit <assets…> --sig {}", sig.display());
                     println!("(or drop the .sig at dom0's");
-                    println!("/var/lib/rotten-apple/staging/pending/<id>/ over dropbear.)");
+                    println!("/esp/rotten-apple/pending/<id>/ over dropbear.)");
                     ExitCode::SUCCESS
                 }
                 Err(code) => code,

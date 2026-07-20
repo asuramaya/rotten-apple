@@ -267,6 +267,24 @@ impl Staging {
         Ok(cand)
     }
 
+    /// Drop a promoted candidate's ASSET files, keeping the bookkeeping
+    /// (SHA256SUMS, KIND, the archived signature). The pending copy's job
+    /// ends at the live rename; its audit trail is the signed manifest,
+    /// not the bytes — and on a ~390 MB ESP a dead 143 MB twin of the
+    /// live initrd is a fill risk, which is exactly the failure class
+    /// that moved pending off the 104 MiB state volume (2026-07-20).
+    pub fn trim_promoted_assets(&self, id: &str) -> Result<(), StageError> {
+        let cand = self.get(id)?;
+        let dir = self.pending_root.join(id);
+        for (name, _) in &cand.assets {
+            let p = dir.join(name);
+            if p.is_file() {
+                std::fs::remove_file(&p).map_err(StageError::Io)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Are this pending candidate's assets ALREADY the live ones, byte for
     /// byte? True only when every asset named in its `SHA256SUMS` hashes
     /// identically at the live root. The cockpit's auto-promote uses this
@@ -718,6 +736,30 @@ mod tests {
         st.reject(&c.id).unwrap();
         assert!(st.list().unwrap().is_empty());
         assert!(matches!(st.get(&c.id), Err(StageError::NotFound(_))));
+    }
+
+    #[test]
+    fn trimming_a_promoted_candidate_keeps_the_audit_and_drops_the_bytes() {
+        // Pending lives on the ~390MB-free ESP after the state-volume
+        // ENOSPC (2026-07-20): a dead twin of a promoted 143MB initrd is
+        // a fill risk. The signed manifest IS the audit; the bytes are not.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("initrd.cpio.gz", b"rootfs"), ("vmlinuz", b"kernel")]);
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let c = st.stage(&src, "dom0-core").unwrap();
+
+        st.trim_promoted_assets(&c.id).unwrap();
+        let dir = tmp.path().join("pending").join(&c.id);
+        assert!(!dir.join("initrd.cpio.gz").exists(), "asset bytes dropped");
+        assert!(!dir.join("vmlinuz").exists(), "asset bytes dropped");
+        assert!(dir.join(SUMS).is_file(), "the signed manifest stays");
+        assert!(dir.join(KIND).is_file(), "bookkeeping stays");
+        // And the trimmed entry still lists (get() reads SUMS, not assets)
+        // so the panel can keep showing what went live.
+        assert_eq!(st.get(&c.id).unwrap().assets.len(), 2);
+        // assets_match_live still answers from the LIVE side only.
+        st.promote(&st.get(&c.id).unwrap()).unwrap_err(); // assets gone → promote refuses
     }
 
     #[test]

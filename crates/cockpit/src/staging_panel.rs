@@ -34,10 +34,15 @@ use crate::widgets::centered_rect_abs;
 
 /// Where the outbox is mounted for the duration of a scan.
 pub const OUTBOX_MNT: &str = "/run/rotten-apple/outbox";
-/// Pending candidates live on the state volume — dom0-private, survives
-/// reboot, and the guest can never reach it (TOCTOU: bytes are verified at
-/// stage time INTO here, and re-verified at promote FROM here).
-pub const PENDING_ROOT: &str = "/var/lib/rotten-apple/staging/pending";
+/// Pending candidates live on the ESP — dom0-private (the guest gets
+/// loop-attached images, never the raw ESP), survives reboot, and above
+/// all BIG ENOUGH: staging copies the whole candidate here (TOCTOU —
+/// bytes are verified INTO dom0-private space and re-verified at promote
+/// FROM it), and a candidate is ~143 MB. The first home was the state
+/// volume, which is 104 MiB total: the operator's first signed candidate
+/// ENOSPC'd mid-stage, filled the volume to 100%, and xenconsoled's
+/// error spew corrupted their console mid-ceremony (2026-07-20).
+pub const PENDING_ROOT: &str = "/esp/rotten-apple/pending";
 /// The live boot assets on this machine: the ESP's \EFI\xen — the copy the
 /// chainload entry actually boots (thin_dom0_efi rationale). /init leaves
 /// the ESP mounted at /esp for the life of dom0.
@@ -155,6 +160,12 @@ pub fn list_pending() -> Vec<Entry> {
 /// logged) and whether the promote actually happened. Fail-closed at
 /// every branch except a verified signature.
 pub fn authorize_entry(id: &str) -> (String, bool) {
+    // Already promoted: verifying again would only fail on the trimmed
+    // assets and read as a scary REFUSED for a candidate that already
+    // went live.
+    if Path::new(PENDING_ROOT).join(id).join(PROMOTED_MARKER).is_file() {
+        return (format!("{id}: already promoted — the next boot runs it"), false);
+    }
     let sig = Path::new(PENDING_ROOT).join(id).join(SIG);
     let (note, promoted) = if !sig.is_file() {
         (
@@ -193,6 +204,9 @@ fn mark_promoted(id: &str) {
         Path::new(PENDING_ROOT).join(id).join(PROMOTED_MARKER),
         b"",
     );
+    // The live rename already happened (or the assets already ARE live);
+    // the pending twin is now just ESP fill risk. Best-effort.
+    let _ = staging().trim_promoted_assets(id);
 }
 
 /// What one background staging pass did.

@@ -175,6 +175,31 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
         }
     }
 
+    // Prune the installed-but-never-run trees (python, systemd units, udev
+    // rules, and the GPU drivers dom0 does not paint with). Doing it here
+    // means the dev loop carries the slimming without a full mmdebstrap
+    // rebuild — the repack is the fast path, and a 178 MB image did not fit
+    // the outbox while a pruned one does.
+    //
+    // The GPU decision is DERIVED from the image's own lift-inputs.json
+    // rather than from the machine we happen to be running on: a guest
+    // repacking a dom0 image has no business reading its own framebuffer.
+    // That file records what the lift detected on the real host.
+    let fb_driver = read_framebuffer_driver(&root);
+    match &fb_driver {
+        Some(d) => println!("    framebuffer driver (from lift-inputs.json): {d}"),
+        None => println!(
+            "    no framebuffer driver recorded — keeping ALL GPU drivers \
+             (refusing to guess which one lights the panel)"
+        ),
+    }
+    rotten_apple_bootstrapper::thin_dom0_rootfs::prune_dead_weight(
+        &root,
+        fb_driver.as_deref(),
+        &|step: &str, msg: String| println!("    [{step}] {msg}"),
+    )
+    .map_err(|e| format!("prune: {e}"))?;
+
     // Repack: (cd root && find . | cpio -o -H newc --quiet | gzip) > out
     // `find .` from inside root yields the ./-prefixed member names the
     // kernel's initramfs unpacker expects.
@@ -185,6 +210,30 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
     run_in("repack cpio", &root, &repack)?;
     let _ = std::fs::remove_dir_all(&work);
     Ok(())
+}
+
+/// Pull `framebuffer_gpu_driver` out of the image's own
+/// `/etc/rotten-apple/lift-inputs.json`.
+///
+/// Hand-rolled rather than pulling serde into the CLI for one string: the
+/// file is machine-written by the lift, one flat object, so a scan for the
+/// key and the next quoted value is sufficient and cannot mis-parse
+/// anything the lift actually writes. A missing file or a JSON `null`
+/// yields None, which the prune treats as "keep every GPU driver".
+fn read_framebuffer_driver(root: &Path) -> Option<String> {
+    const KEY: &str = "\"framebuffer_gpu_driver\"";
+    let text = std::fs::read_to_string(root.join("etc/rotten-apple/lift-inputs.json")).ok()?;
+    let after = text.split_once(KEY)?.1;
+    let after = after.split_once(':')?.1;
+    // Either `null` or `"i915"` — take the first quoted token before the
+    // next comma/brace so a null can never be read as a driver name.
+    let end = after.find([',', '}'])?;
+    let value = after[..end].trim();
+    if value == "null" {
+        return None;
+    }
+    let v = value.trim_matches('"').trim();
+    (!v.is_empty()).then(|| v.to_string())
 }
 
 // ---- small shell helpers (kept local; submit.rs has its own) ----------
@@ -243,6 +292,35 @@ mod tests {
     }
 
     #[test]
+    fn framebuffer_driver_is_read_from_the_images_own_provenance() {
+        // A mis-parse here silently drops the WRONG GPU driver — on a
+        // no-iGPU box that means a dom0 with no console. Pin the shapes.
+        let t = tempdir("ra-liftinputs").unwrap();
+        let dir = t.join("etc/rotten-apple");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("lift-inputs.json"),
+            r#"{"suite":"resolute","framebuffer_gpu_driver":"i915","wifi_driver":"iwlwifi"}"#).unwrap();
+        assert_eq!(read_framebuffer_driver(&t).as_deref(), Some("i915"));
+
+        // A headless host records null — must NOT be read as a driver name,
+        // because "keep everything" is the only safe answer.
+        std::fs::write(dir.join("lift-inputs.json"),
+            r#"{"framebuffer_gpu_driver":null,"wifi_driver":"iwlwifi"}"#).unwrap();
+        assert_eq!(read_framebuffer_driver(&t), None);
+
+        // Last key in the object (closes with brace, not comma).
+        std::fs::write(dir.join("lift-inputs.json"),
+            r#"{"suite":"resolute","framebuffer_gpu_driver":"amdgpu"}"#).unwrap();
+        assert_eq!(read_framebuffer_driver(&t).as_deref(), Some("amdgpu"));
+
+        // No file at all → None.
+        std::fs::remove_file(dir.join("lift-inputs.json")).unwrap();
+        assert_eq!(read_framebuffer_driver(&t), None);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
     fn repack_swaps_the_binary_and_preserves_the_rest() {
         if !(have("cpio") && have("gzip")) {
             eprintln!("skipping: cpio/gzip not present");
@@ -258,6 +336,15 @@ mod tests {
         std::fs::write(
             src_root.join("etc/rotten-apple/census.json"),
             b"{\"keep\":true}",
+        )
+        .unwrap();
+        // A real dom0 image carries libudev.so.1 (usbip links it). The
+        // prune refuses outright without it, by design — so the fixture
+        // must look like a real image, not a bare skeleton.
+        std::fs::create_dir_all(src_root.join("usr/lib/x86_64-linux-gnu")).unwrap();
+        std::fs::write(
+            src_root.join("usr/lib/x86_64-linux-gnu/libudev.so.1"),
+            b"solib",
         )
         .unwrap();
         let src_cpio = t.join("src.cpio.gz");

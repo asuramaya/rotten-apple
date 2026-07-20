@@ -1344,7 +1344,7 @@ const GPU_MODULE_DIRS: &[(&str, &[&str])] = &[
 /// `None` (headless, or detection failed) means KEEP EVERYTHING. Refusing
 /// to guess is the only safe answer when we cannot tell which GPU the
 /// operator's console depends on.
-fn dead_gpu_module_dirs(framebuffer_driver: Option<&str>) -> Vec<&'static str> {
+pub fn dead_gpu_module_dirs(framebuffer_driver: Option<&str>) -> Vec<&'static str> {
     let Some(keep) = framebuffer_driver else {
         return Vec::new();
     };
@@ -1362,7 +1362,7 @@ fn dead_gpu_module_dirs(framebuffer_driver: Option<&str>) -> Vec<&'static str> {
 /// different host GPU) is not an error. Leaves dpkg's database claiming
 /// these files exist — harmless, because dom0 never runs apt or dpkg; the
 /// image is fixed at build time.
-fn prune_dead_weight(
+pub fn prune_dead_weight(
     workdir: &Path,
     framebuffer_driver: Option<&str>,
     log: &impl Fn(&str, String),

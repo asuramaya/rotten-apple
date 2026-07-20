@@ -53,6 +53,16 @@ pub const SIG: &str = "SHA256SUMS.sig";
 pub const KIND: &str = "KIND";
 /// Subdirectory of the outbox filesystem holding candidate dirs.
 pub const OUTBOX_CANDIDATES: &str = "candidates";
+
+/// The only asset names a `dom0-core` candidate may carry — the files the
+/// ESP boot path actually loads (thin_dom0_efi: xen.efi reads xen.cfg,
+/// which names vmlinuz + initrd.cpio.gz). Promote copies assets BY NAME
+/// into the live root, so any other name would verify, promote, and then
+/// sit beside the real boot set as a file NOTHING boots — a signed update
+/// the next reboot silently ignores. Caught 2026-07-20: four candidates
+/// were staged as "dom0-pruned.cpio.gz" before anything ever promoted.
+pub const DOM0_CORE_ASSET_NAMES: &[&str] =
+    &["xen.efi", "vmlinuz", "initrd.cpio.gz", "xen.cfg"];
 /// Empty marker the guest writes LAST; dom0 ignores candidate dirs without it.
 pub const COMMIT: &str = "COMMIT";
 

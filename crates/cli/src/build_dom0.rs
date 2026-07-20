@@ -30,8 +30,12 @@ use std::process::{Command, ExitCode};
 
 /// The path inside the cpio that IS the rotten-apple binary.
 const BINARY_IN_CPIO: &str = "usr/local/bin/rotten-apple";
-/// Where build-dom0 drops its product by default.
-const DEFAULT_OUT: &str = "/run/rotten-apple/build/thin-dom0.cpio.gz";
+/// Where build-dom0 drops its product by default. The basename is
+/// LOAD-BEARING: submit uses it as the asset name, promote copies by
+/// name to the live ESP dir, and the boot path loads exactly
+/// `initrd.cpio.gz` — any other name ships a file nothing boots
+/// (near-miss, 2026-07-20).
+const DEFAULT_OUT: &str = "/run/rotten-apple/build/initrd.cpio.gz";
 
 pub fn cmd_build_dom0(
     from: Option<PathBuf>,

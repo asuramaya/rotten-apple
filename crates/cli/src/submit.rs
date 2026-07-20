@@ -55,6 +55,10 @@ pub fn cmd_submit(
             eprintln!("submit: asset name not allowed: {name}");
             return ExitCode::from(2);
         }
+        if let Err(e) = check_asset_name_for_kind(&kind, &name) {
+            eprintln!("submit: {e}");
+            return ExitCode::from(2);
+        }
         if names.contains(&name) {
             eprintln!("submit: duplicate asset basename: {name}");
             return ExitCode::from(2);
@@ -563,6 +567,27 @@ fn passwd_home(user: &str, passwd: &str) -> Option<String> {
     None
 }
 
+/// Names a candidate of `kind` may carry. dom0-core is a CLOSED set —
+/// promote copies assets BY NAME into the live ESP dir, and xen.cfg only
+/// loads the canonical names, so anything else would verify, promote, and
+/// then be a file NOTHING boots (caught 2026-07-20: four candidates were
+/// staged as "dom0-pruned.cpio.gz" before anything ever promoted). Other
+/// kinds (daemon:*) stay free-form.
+fn check_asset_name_for_kind(kind: &str, name: &str) -> Result<(), String> {
+    if kind == "dom0-core"
+        && !rotten_apple_staging::DOM0_CORE_ASSET_NAMES.contains(&name)
+    {
+        return Err(format!(
+            "a dom0-core asset must be named what the boot path boots \
+             ({}) — got {name:?}. Promote copies by name to the live ESP \
+             dir; a stray name becomes a file the next boot silently \
+             ignores. Rename it (the dom0 rootfs is initrd.cpio.gz).",
+            rotten_apple_staging::DOM0_CORE_ASSET_NAMES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// fsync every file in `dir`, then the directory itself.
 fn sync_dir_tree(dir: &Path) -> std::io::Result<()> {
     for ent in std::fs::read_dir(dir)?.flatten() {
@@ -608,6 +633,23 @@ mod tests {
 
         // No candidates dir at all: empty, not an error.
         assert!(find_committed_candidates(Path::new("/nonexistent-outbox")).is_empty());
+    }
+
+    #[test]
+    fn dom0_core_assets_must_carry_the_names_the_boot_path_loads() {
+        // The near-miss of 2026-07-20: a signed "dom0-pruned.cpio.gz"
+        // would have promoted beside the real initrd and the reboot would
+        // have silently run the OLD image. The gate is at submit — the
+        // last moment a rename is cheap.
+        assert!(check_asset_name_for_kind("dom0-core", "initrd.cpio.gz").is_ok());
+        assert!(check_asset_name_for_kind("dom0-core", "vmlinuz").is_ok());
+        assert!(check_asset_name_for_kind("dom0-core", "xen.efi").is_ok());
+        assert!(check_asset_name_for_kind("dom0-core", "xen.cfg").is_ok());
+        let e = check_asset_name_for_kind("dom0-core", "dom0-pruned.cpio.gz");
+        assert!(e.is_err(), "the exact stray name that nearly shipped");
+        assert!(e.unwrap_err().contains("initrd.cpio.gz"), "the fix must be named");
+        // Other kinds stay free-form.
+        assert!(check_asset_name_for_kind("daemon:orchestratord", "orchestratord").is_ok());
     }
 
     #[test]

@@ -723,6 +723,9 @@ fn run_active(
                 } else {
                     let _ = cmd_tx.send(Cmd::CreateFromManifest(
                         state.config.manifest_path.clone()));
+                    // Arm the desktop to follow as soon as the guest is
+                    // up. A lifted machine boots to its own desktop.
+                    state.desktop_autolaunch = manifest_name.clone();
                     state.toast = Some((Instant::now(),
                         format!("autostart firing: {}",
                             state.config.manifest_path.display()),
@@ -734,6 +737,27 @@ fn run_active(
                 // libxl/daemon comes up slowly at first boot.
                 state.autostart_deadline = Some(
                     Instant::now() + std::time::Duration::from_secs(1));
+            }
+        }
+
+        // Desktop auto-launch: fire once the armed guest is actually
+        // running. Waiting on observed state (rather than a timer) means
+        // a slow create can't make us attach devices to a domain that
+        // does not exist yet.
+        if let Some(want) = state.desktop_autolaunch.clone() {
+            let domid = state.snapshot.as_ref().and_then(|snap| {
+                snap.domains.iter()
+                    .find(|d| d.name == want
+                        && matches!(d.state, GuestState::Running | GuestState::Idle))
+                    .and_then(|d| handle_to_domid(&d.handle))
+            });
+            if let Some(domid) = domid {
+                state.desktop_autolaunch = None; // fire-once
+                let _ = cmd_tx.send(Cmd::LaunchDesktop { domid });
+                state.toast = Some((Instant::now(),
+                    format!("{want} is up — putting its desktop on the panel \
+                             (Super+Shift+Esc returns here)"),
+                    ToastKind::Info));
             }
         }
 
@@ -1209,6 +1233,15 @@ enum Cmd {
     /// daemon mode — the direct/libxl worker rejects with an error toast
     /// since the engine lives in orchestratord.
     SetPolicy { domid: u32, min_mb: u64, max_mb: u64, cooldown_s: u64 },
+    /// `[D]` — put this guest's desktop on the panel. Attaches the
+    /// display (vdispl) and input (vkbd) devices if missing, then starts
+    /// the presenter. If a presenter is already serving, SIGUSR1 re-takes
+    /// the panel instead of starting a second one.
+    ///
+    /// Both devices, always: attaching the display alone gives the guest
+    /// a screen it cannot be typed into, which is exactly what trapped
+    /// the operator on 2026-07-20 (ruling 1b3c4cfa).
+    LaunchDesktop { domid: u32 },
     Shutdown,
 }
 
@@ -1710,6 +1743,7 @@ fn dispatch_daemon(
 ) {
     let entry = match &cmd {
         Cmd::Refresh | Cmd::Shutdown => return,
+        Cmd::LaunchDesktop { domid } => launch_desktop(*domid),
         Cmd::PromoteXenDefault => promote_xen_default(),
         // CreateInstance is two operations: (1) write the overlay +
         // manifest locally via the instances crate, (2) tell the daemon
@@ -1842,6 +1876,8 @@ fn available_base_choices() -> Vec<String> {
 fn cmd_to_rpc(cmd: &Cmd) -> Option<(String, Value)> {
     match cmd {
         Cmd::Refresh | Cmd::Shutdown | Cmd::PromoteXenDefault => None,
+        // Local dom0 action (attach devices + spawn presenter), not an RPC.
+        Cmd::LaunchDesktop { .. } => None,
         // CreateInstance is multi-step — local file write then RPC. The
         // dispatcher handles it inline, so the pure-mapping fn returns
         // None here. Tests on cmd_to_rpc still work; the integration
@@ -1898,6 +1934,7 @@ fn handle_to_domid(h: &GuestHandle) -> Option<u32> {
 /// as the prefix of the error toast.
 fn action_label(cmd: &Cmd) -> String {
     match cmd {
+        Cmd::LaunchDesktop { domid } => format!("desktop on panel (domid {domid})"),
         Cmd::Start(h) => format!("start {h}"),
         Cmd::Stop { handle, force: true }  => format!("destroy {handle}"),
         Cmd::Stop { handle, force: false } => format!("shutdown {handle}"),
@@ -1910,6 +1947,106 @@ fn action_label(cmd: &Cmd) -> String {
             format!("policy domain {domid}: min={min_mb}M max={max_mb}M cd={cooldown_s}s"),
         Cmd::Refresh | Cmd::Shutdown | Cmd::PromoteXenDefault =>
             String::new(),
+    }
+}
+
+/// The panel mode a vdispl connector is attached at.
+///
+/// Derived from dom0's actual panel, never hardcoded: the largest whole
+/// division of the framebuffer that fits inside `xen_drm_front`'s
+/// hardcoded 4095x2047 mode cap. Attaching ABOVE that cap makes the
+/// frontend create one mode DRM then prunes, leaving a connector that is
+/// `connected` with ZERO modes — mutter never modesets and not a single
+/// frame is ever produced (root cause, metal 2026-07-19). Halving keeps
+/// the integer-scale relationship the sink needs for a crisp 2x blit.
+fn panel_connector_mode() -> (u32, u32) {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let (mut w, mut h) = read("/sys/class/graphics/fb0/virtual_size")
+        .and_then(|s| {
+            let (a, b) = s.trim().split_once(',')?;
+            Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
+        })
+        .unwrap_or((1920, 1200));
+    while w > 4095 || h > 2047 {
+        w /= 2;
+        h /= 2;
+    }
+    (w.max(640), h.max(480))
+}
+
+/// `[D]` — put a guest's desktop on the panel.
+///
+/// Attaches BOTH devices (display AND input) then starts the presenter.
+/// If a presenter is already serving, SIGUSR1 re-takes the panel rather
+/// than starting a second one — panel possession is a toggled state, not
+/// a process lifetime (ruling 58b0d7e3).
+///
+/// Attaching the display without the input is what trapped the operator
+/// on 2026-07-20: a login screen that cannot be typed into. Both, always.
+fn launch_desktop(domid: u32) -> EventEntry {
+    use std::process::Command;
+
+    // Already serving? Re-take the panel and we're done.
+    let running = Command::new("pgrep")
+        .args(["-f", "[b]in/rotten-apple presenter"])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false);
+    if running {
+        let _ = Command::new("pkill")
+            .args(["-USR1", "-f", "[b]in/rotten-apple presenter"])
+            .status();
+        return EventEntry::success("desktop: panel re-taken (presenter was already serving)");
+    }
+
+    let name = format!("{domid}");
+    let dev_dir = format!("/local/domain/{domid}/device");
+    let has_dev = |kind: &str| {
+        Command::new("xenstore-ls")
+            .arg(format!("{dev_dir}/{kind}"))
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+
+    // Display, at a mode the frontend will actually accept.
+    if !has_dev("vdispl") {
+        let (w, h) = panel_connector_mode();
+        let _ = Command::new("xl")
+            .args(["vdispl-attach", &name, &format!("connectors=0:{w}x{h}")])
+            .output();
+    }
+    // Input. Without this the guest gets a screen it cannot be typed into.
+    if !has_dev("vkbd") {
+        let _ = Command::new("xl")
+            .args(["vkb-attach", &name, "backend-type=linux", "unique-id=ra-input"])
+            .output();
+    }
+    if !has_dev("vdispl") {
+        return EventEntry::error(
+            "desktop: vdispl did not attach — no display device for the guest");
+    }
+    if !has_dev("vkbd") {
+        return EventEntry::error(
+            "desktop: vkbd did not attach — refusing, a desktop with no keyboard \
+             is a trap (see ruling 1b3c4cfa)");
+    }
+
+    // Start the presenter detached, logging to the state volume so a
+    // failure is forensically readable after a reboot.
+    let log = "/var/lib/rotten-apple/log/presenter.log";
+    let spawned = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "setsid /usr/local/bin/rotten-apple presenter {domid} >> {log} 2>&1 < /dev/null &"
+        ))
+        .status();
+    match spawned {
+        Ok(s) if s.success() => EventEntry::success(&format!(
+            "desktop: presenter started for domid {domid} — \
+             Super+Shift+Esc returns to the cockpit")),
+        Ok(s) => EventEntry::error(&format!("desktop: presenter spawn exited {s}")),
+        Err(e) => EventEntry::error(&format!("desktop: presenter spawn failed: {e}")),
     }
 }
 
@@ -2095,6 +2232,7 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                 }
             }
         }
+        Cmd::LaunchDesktop { domid } => launch_desktop(domid),
         Cmd::PromoteXenDefault => promote_xen_default(),
         // The engine lives in orchestratord; in direct/libxl mode there
         // is no engine to talk to. Surface a clear toast instead of
@@ -2152,6 +2290,18 @@ struct State {
     /// guest auto-spawns without keypress. User can press Esc/q to
     /// cancel during the countdown.
     autostart_deadline: Option<Instant>,
+    /// Guest name whose DESKTOP should be put on the panel as soon as it
+    /// is running — the operator's chosen ship default (2026-07-20): a
+    /// lifted machine boots to its own desktop, not to a hypervisor
+    /// console. Armed when autostart fires, cleared once the desktop
+    /// launch is dispatched (fire-once).
+    ///
+    /// It waits for the guest to actually reach a running state rather
+    /// than racing the create, and starting the presenter here means the
+    /// display backend exists BEFORE the guest's compositor does, so
+    /// every dbuf it creates is mappable (the ordering hygiene from
+    /// ruling 1b3c4cfa).
+    desktop_autolaunch: Option<String>,
     /// Name of the guest this machine exists to run — the user's own desktop.
     /// Read from the manifest ONCE at startup (Profile::load is file I/O and
     /// this is consulted every frame). Needed even when the guest does not
@@ -2646,6 +2796,7 @@ impl State {
             event_verbosity: EventVerbosity::All,
             pending_console_attach: None,
             autostart_deadline,
+            desktop_autolaunch: None,
             primary_guest,
             last_create_error: None,
         }
@@ -3243,6 +3394,35 @@ impl State {
                     None => {}
                 }
                 None
+            }
+            // [D]esktop — put the selected guest on the panel. dom0 has no
+            // desktop of its own to show, so it is refused explicitly
+            // rather than failing somewhere deeper.
+            KeyCode::Char('D') => {
+                let sel = self.selected_domain().map(|d| d.handle.clone());
+                match sel {
+                    Some(h) if is_dom0(&h) => {
+                        self.toast(ToastKind::Error,
+                            "dom0 has no desktop of its own — select a guest".into());
+                        None
+                    }
+                    Some(h) => match handle_to_domid(&h) {
+                        Some(domid) => {
+                            self.toast(ToastKind::Info,
+                                "launching desktop on the panel…".into());
+                            Some(Cmd::LaunchDesktop { domid })
+                        }
+                        None => {
+                            self.toast(ToastKind::Error,
+                                "that guest is not running — start it first".into());
+                            None
+                        }
+                    },
+                    None => {
+                        self.toast(ToastKind::Error, "no guest selected".into());
+                        None
+                    }
+                }
             }
             KeyCode::Char('b') => {
                 if let Some(d) = self.selected_domain() {
@@ -4528,6 +4708,11 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
                     let running = matches!(d.state,
                         GuestState::Running | GuestState::Idle);
                     if running {
+                        // The desktop is the product — offer it FIRST,
+                        // before the terminal. An operator who can't find
+                        // how to get their desktop onto the panel has no
+                        // way to discover the capability exists at all.
+                        push(&mut primary, "D", "esktop on panel");
                         push(&mut primary, "t", "erminal");
                         push(&mut primary, "x", " shut down");
                     }
@@ -4731,6 +4916,10 @@ fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
         body("            always says exactly what Enter will do. Always safe."),
         Line::raw(""),
         head("IF YOU WANT MORE"),
+        key("D", "put its DESKTOP on this laptop's screen — your real"),
+        body("            Ubuntu desktop, mouse and keyboard and all."),
+        body("            Super+Shift+Esc brings you back here, and the"),
+        body("            desktop keeps running while you are away."),
         key("t", "its text console (Ctrl-] comes back here)"),
         key("x", "shut it down politely"),
         key("X", "force-kill it — unsaved work in the guest is lost"),

@@ -395,6 +395,10 @@ struct Fb {
 /// KMS atomic-flip sink can replace fbdev later without touching protocol.
 pub trait Sink {
     fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32);
+    /// Called once per serve-loop pass (~200ms) regardless of guest traffic.
+    /// Panel-owning sinks honor possession changes here, so a release does
+    /// not wait for the next frame of an idle desktop.
+    fn tick(&mut self) {}
 }
 
 /// A sink that CANNOT touch the panel: it counts frames, measures whether
@@ -538,6 +542,15 @@ pub struct FbdevSink {
     holding: bool,
     /// Scratch for one magnified output row (see the scaling path).
     row_buf: Vec<u8>,
+    /// Panel POSSESSION, not process lifetime (ruling 58b0d7e3): cleared by
+    /// Super+Shift+Esc, raised by SIGUSR1/cockpit. While false the sink
+    /// neither blits nor holds the VT — but the serve loop keeps answering
+    /// the guest, so the dbuf maps survive and re-entry is instant.
+    want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Last frame presented, kept so a re-take can repaint an IDLE desktop
+    /// immediately — without it the panel shows console leftovers until the
+    /// guest happens to redraw. (src bytes, stride, w, h)
+    last: Option<(Vec<u8>, usize, u32, u32)>,
 }
 
 const KDSETMODE: c_ulong = 0x4B3A;
@@ -549,7 +562,11 @@ use std::os::raw::c_ulong;
 
 impl FbdevSink {
     /// Take over `target_vt` for graphics and map the panel framebuffer.
-    pub fn open(target_vt: i32) -> std::io::Result<Self> {
+    /// `want` gates panel possession — see the field's doc.
+    pub fn open(
+        target_vt: i32,
+        want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<Self> {
         let read1 = |p: &str| -> std::io::Result<String> {
             Ok(std::fs::read_to_string(p)?.trim().to_string())
         };
@@ -591,6 +608,7 @@ impl FbdevSink {
         Ok(FbdevSink {
             fb, len, fb_stride, fb_w, fb_h, vt,
             target_vt, prev_vt, holding: false, row_buf: Vec::new(),
+            want, last: None,
         })
     }
 
@@ -646,10 +664,10 @@ fn integer_scale(w: u32, h: u32, fb_w: u32, fb_h: u32) -> u32 {
     (fb_w / w).min(fb_h / h).max(1)
 }
 
-impl Sink for FbdevSink {
-    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
-        // First real frame earns the panel.
-        self.take_panel();
+impl FbdevSink {
+    /// The raw scaled blit to /dev/fb0. Possession decisions happen in
+    /// Sink::present/tick — never call this while not holding the panel.
+    fn blit(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
         let scale = integer_scale(width, height, self.fb_w, self.fb_h) as usize;
         let w = (width as usize).min(self.fb_w as usize / scale);
         let h = (height as usize).min(self.fb_h as usize / scale);
@@ -704,6 +722,43 @@ impl Sink for FbdevSink {
     }
 }
 
+impl Sink for FbdevSink {
+    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
+        // Remember the frame regardless of possession, so a re-take can
+        // repaint an idle desktop without waiting for the guest to redraw.
+        match &mut self.last {
+            Some((buf, st, w, h)) => {
+                buf.clear();
+                buf.extend_from_slice(src);
+                (*st, *w, *h) = (src_stride, width, height);
+            }
+            None => self.last = Some((src.to_vec(), src_stride, width, height)),
+        }
+        if !self.want.load(std::sync::atomic::Ordering::Relaxed) {
+            self.release_panel(); // idempotent; serve keeps answering
+            return;
+        }
+        // First wanted frame earns the panel (safety invariant above).
+        self.take_panel();
+        self.blit(src, src_stride, width, height);
+    }
+
+    fn tick(&mut self) {
+        let want = self.want.load(std::sync::atomic::Ordering::Relaxed);
+        if !want && self.holding {
+            // Prompt release — an idle desktop produces no frame to carry
+            // the decision, so the loop's heartbeat does.
+            self.release_panel();
+        } else if want && !self.holding
+            && let Some((buf, st, w, h)) = self.last.take()
+        {
+            self.take_panel();
+            self.blit(&buf, st, w, h);
+            self.last = Some((buf, st, w, h));
+        }
+    }
+}
+
 impl Drop for FbdevSink {
     fn drop(&mut self) {
         // Hand the panel back to the console, so a dying presenter never
@@ -712,14 +767,20 @@ impl Drop for FbdevSink {
     }
 }
 
-/// Watch dom0's keyboard for the Ctrl+] detach chord and set `quit`.
+/// Watch dom0's keyboard for the Super+Shift+Esc break-glass chord and
+/// CLEAR `want` (release the panel back to the console — it does NOT quit;
+/// the presenter keeps serving so the desktop survives, ruling 58b0d7e3).
+///
+/// Super+Shift+Esc, deliberately absurd: Ctrl+] was a real chord inside the
+/// guest (telnet/screen escape) and the grabbed forwarder was stealing it
+/// from the operator's own terminals. This is the ONLY key dom0 swallows.
 ///
 /// Reads evdev WITHOUT EVIOCGRAB on purpose: grabbing would starve whatever
 /// else needs keys, and an escape hatch must never be able to wedge the
 /// keyboard it is protecting. Spawns a detached thread; failure to find a
 /// keyboard is logged, never fatal.
 pub fn spawn_escape_watcher(
-    quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    want: std::sync::Arc<std::sync::atomic::AtomicBool>,
     log: impl Fn(&str) + Send + 'static,
 ) {
     std::thread::spawn(move || {
@@ -746,18 +807,18 @@ pub fn spawn_escape_watcher(
             None
         })();
         let Some(dev) = dev else {
-            log("no keyboard evdev found — Ctrl+] detach unavailable \
+            log("no keyboard evdev found — Super+Shift+Esc release unavailable \
                  (use: ssh root@dom0 pkill -TERM rotten-apple)");
             return;
         };
         let Ok(file) = std::fs::File::open(&dev) else {
-            log(&format!("cannot open {dev} — Ctrl+] detach unavailable"));
+            log(&format!("cannot open {dev} — Super+Shift+Esc release unavailable"));
             return;
         };
-        log(&format!("Ctrl+] detaches the desktop (watching {dev})"));
+        log(&format!("Super+Shift+Esc releases the panel (watching {dev})"));
         let mut f = std::io::BufReader::new(file);
         let mut ev = [0u8; 24]; // struct input_event, 64-bit
-        let mut ctrl = false;
+        let (mut meta, mut shift) = (false, false);
         loop {
             use std::io::Read as _;
             if f.read_exact(&mut ev).is_err() {
@@ -770,11 +831,13 @@ pub fn spawn_escape_watcher(
                 continue; // not a key, or autorepeat
             }
             match code {
-                29 | 97 => ctrl = value == 1,          // Ctrl_L / Ctrl_R
-                27 if ctrl && value == 1 => {          // ']'
-                    log("Ctrl+] — detaching, panel returns to the console");
-                    quit.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return;
+                125 | 126 => meta = value == 1,        // Meta_L / Meta_R
+                42 | 54 => shift = value == 1,         // Shift_L / Shift_R
+                1 if meta && shift && value == 1 => {  // Esc
+                    log("Super+Shift+Esc — panel returns to the console \
+                         (presenter keeps serving; SIGUSR1 re-takes)");
+                    want.store(false, std::sync::atomic::Ordering::Relaxed);
+                    // Keep watching: the chord works again after a re-take.
                 }
                 _ => {}
             }
@@ -908,6 +971,10 @@ pub fn serve(
                     ));
                 }
             }
+
+            // Possession heartbeat: honor release/re-take even when the
+            // guest is idle and no frame will carry the decision.
+            sink.tick();
 
             // Frontend closing? (state 5/6) → stop.
             if let Some(s) = xs.read(&format!("{fe_dir}/state"))

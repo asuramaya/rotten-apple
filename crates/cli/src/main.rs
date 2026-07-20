@@ -543,29 +543,41 @@ fn main() -> ExitCode {
                 None => println!(
                     "==> presenter backend for domid {domid} devid {devid} (VT{vt})"),
             }
-            // THREE independent ways out, because a presenter that owns the
-            // panel and cannot be dismissed costs the operator a power-cycle
-            // (metal 2026-07-19, the black-screen incident):
-            //   1. the sink seizes the panel only on a real frame (see
-            //      FbdevSink's safety invariant) — no frame, no takeover;
-            //   2. Ctrl+] from dom0's keyboard, watched below;
-            //   3. SIGINT/SIGTERM, so `pkill` over SSH always works.
-            // All three land on the same flag, and FbdevSink::drop hands the
-            // VT back on every one of them.
+            // The presenter is a resident service (ruling 58b0d7e3): panel
+            // POSSESSION and process LIFETIME are separate controls.
+            //   - Super+Shift+Esc (break-glass, the only key dom0 swallows)
+            //     clears `want`: panel + input return to the console, but
+            //     the backend keeps serving so the guest desktop survives
+            //     and its dbuf maps are never lost.
+            //   - SIGUSR1 raises `want`: panel re-taken, last frame
+            //     repainted instantly (cockpit's desktop key sends this).
+            //   - SIGINT/SIGTERM quit outright, so `pkill` over SSH always
+            //     works; the sink's Drop hands the VT back on every exit.
+            //   - The sink still seizes the panel only on a real frame —
+            //     no frame, no takeover (the black-screen incident rule).
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::{Arc, OnceLock};
             static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+            static WANT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
             let quit = Arc::new(AtomicBool::new(false));
+            let want = Arc::new(AtomicBool::new(true));
             let _ = QUIT.set(quit.clone());
+            let _ = WANT.set(want.clone());
             extern "C" fn stop(_: i32) {
                 if let Some(q) = QUIT.get() {
                     q.store(true, Ordering::Relaxed);
+                }
+            }
+            extern "C" fn retake(_: i32) {
+                if let Some(w) = WANT.get() {
+                    w.store(true, Ordering::Relaxed);
                 }
             }
             unsafe {
                 let h = stop as *const () as usize;
                 libc::signal(libc::SIGINT, h);
                 libc::signal(libc::SIGTERM, h);
+                libc::signal(libc::SIGUSR1, retake as *const () as usize);
             }
             // The presenter owns input exactly when it owns the panel.
             //
@@ -574,12 +586,14 @@ fn main() -> ExitCode {
             // every keystroke to BOTH the console and the guest's login
             // screen at once — so capture mode (a debug aid, run while the
             // operator is still working) forwards nothing, and panel mode
-            // grabs, forwards, and swallows Ctrl+] on the way past.
+            // grabs while `want` holds and swallows Super+Shift+Esc on the
+            // way past.
             if capture.is_none() && !no_input {
                 let q = quit.clone();
+                let w = want.clone();
                 std::thread::spawn(move || {
                     match rotten_apple_presenter::kbdif_backend::serve_input(
-                        domid, 0, true, q,
+                        domid, 0, w, q,
                         |line| println!("    [presenter] {line}"),
                     ) {
                         Ok(()) => {}
@@ -588,9 +602,9 @@ fn main() -> ExitCode {
                 });
             } else {
                 // No input forwarding here, so the standalone watcher is
-                // what keeps Ctrl+] alive.
+                // what keeps Super+Shift+Esc alive.
                 rotten_apple_presenter::displif_backend::spawn_escape_watcher(
-                    quit.clone(),
+                    want.clone(),
                     |line| println!("    [presenter] {line}"),
                 );
             }
@@ -613,7 +627,9 @@ fn main() -> ExitCode {
                     }
                 }
                 None => {
-                    match rotten_apple_presenter::displif_backend::FbdevSink::open(vt) {
+                    match rotten_apple_presenter::displif_backend::FbdevSink::open(
+                        vt, want.clone(),
+                    ) {
                         Ok(sink) => rotten_apple_presenter::metal::run_backend(
                             domid, devid, sink,
                             move || quit_check.load(Ordering::Relaxed), log,

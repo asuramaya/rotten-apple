@@ -61,9 +61,13 @@ const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
-const KEY_RIGHTBRACE: u16 = 27;
-const KEY_LEFTCTRL: u16 = 29;
-const KEY_RIGHTCTRL: u16 = 97;
+// The break-glass chord (ruling 58b0d7e3): Super+Shift+Esc, chosen because
+// nothing inside a guest uses it — unlike Ctrl+], which telnet/screen do.
+const KEY_ESC: u16 = 1;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_LEFTMETA: u16 = 125;
+const KEY_RIGHTMETA: u16 = 126;
 const EVIOCGRAB: c_ulong = 0x4004_4590;
 
 use std::os::raw::c_ulong;
@@ -220,10 +224,16 @@ const XBS_CONNECTED: &str = "4";
 
 /// Drive the vkbd XenBus handshake, then forward dom0's input into the
 /// guest until `quit`.
+///
+/// `want` is panel possession (ruling 58b0d7e3): input goes exactly where
+/// the pixels go. While set, the devices are EVIOCGRAB'd and forwarded;
+/// when it clears (Super+Shift+Esc, the break-glass chord) they are
+/// ungrabbed and the console gets its keyboard back, but the connection
+/// keeps serving so SIGUSR1 re-takes instantly.
 pub fn serve_input(
     domid: u32,
     devid: u32,
-    grab: bool,
+    want: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     log: impl Fn(&str),
 ) -> Result<(), String> {
@@ -314,9 +324,8 @@ pub fn serve_input(
                     let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL, 0);
                     libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
                 }
-                if grab {
-                    unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1 as c_long) };
-                }
+                // Grabbing happens in the loop below, on `want` transitions
+                // — possession is a state, not a lifetime.
                 log(&format!(
                     "vkbd: forwarding {} ({}{}{})", d.path, d.name,
                     if d.keyboard { ", keyboard" } else { "" },
@@ -337,7 +346,8 @@ pub fn serve_input(
     let mut pfds: Vec<libc::pollfd> = files.iter()
         .map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
         .collect();
-    let mut ctrl = false;
+    let mut grabbed = false;
+    let (mut meta, mut shift) = (false, false);
     let (mut rel_x, mut rel_y, mut rel_z) = (0i32, 0i32, 0i32);
     let mut slot: u8 = 0;
     let (mut mt_x, mut mt_y) = (0i32, 0i32);
@@ -346,6 +356,33 @@ pub fn serve_input(
     let mut sent: u64 = 0;
 
     while !quit.load(Ordering::Relaxed) {
+        // Possession transition: grab exactly while the panel is wanted.
+        let want_now = want.load(Ordering::Relaxed);
+        if want_now != grabbed {
+            for (_, f) in &files {
+                let arg: c_long = if want_now { 1 } else { 0 };
+                unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, arg) };
+            }
+            if want_now {
+                log("vkbd: input grabbed — forwarding to the guest");
+            } else {
+                // The guest saw the chord's modifiers go down; release
+                // them so it is not left holding stuck keys.
+                if meta {
+                    ring.post(&key_event(KEY_LEFTMETA, false));
+                }
+                if shift {
+                    ring.post(&key_event(KEY_LEFTSHIFT, false));
+                }
+                if meta || shift {
+                    unsafe { xenevtchn_notify(ev, local_port as c_uint) };
+                }
+                (rel_x, rel_y, rel_z) = (0, 0, 0);
+                mt_dirty = false;
+                log("vkbd: input released to the console (SIGUSR1 re-takes)");
+            }
+            grabbed = want_now;
+        }
         if pfds.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
@@ -372,21 +409,29 @@ pub fn serve_input(
                 let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
                 match etype {
                     EV_KEY => {
-                        // Track ctrl and swallow the escape chord — it is
-                        // dom0's way out and must never reach the guest.
-                        if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL {
-                            ctrl = value != 0;
+                        // Track the break-glass chord and swallow it — the
+                        // ONLY key dom0 ever takes from the guest (ruling
+                        // 58b0d7e3; Ctrl+] retired: it is a real chord
+                        // inside guest terminals and the grab was stealing
+                        // it from the operator's own sessions).
+                        match code {
+                            KEY_LEFTMETA | KEY_RIGHTMETA => meta = value != 0,
+                            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => shift = value != 0,
+                            _ => {}
                         }
-                        if ctrl && code == KEY_RIGHTBRACE && value == 1 {
-                            log("vkbd: Ctrl+] — detaching");
-                            quit.store(true, Ordering::Relaxed);
-                            break;
+                        if meta && shift && code == KEY_ESC && value == 1 {
+                            log("vkbd: Super+Shift+Esc — panel and input \
+                                 return to the console (SIGUSR1 re-takes)");
+                            want.store(false, Ordering::Relaxed);
+                            continue;
                         }
                         if value == 2 {
                             continue; // autorepeat: the frontend repeats
                         }
-                        ring.post(&key_event(code, value == 1));
-                        posted = true;
+                        if grabbed {
+                            ring.post(&key_event(code, value == 1));
+                            posted = true;
+                        }
                     }
                     EV_REL => {
                         match code {
@@ -401,27 +446,33 @@ pub fn serve_input(
                         ABS_MT_POSITION_X => { mt_x = value; mt_dirty = true }
                         ABS_MT_POSITION_Y => { mt_y = value; mt_dirty = true }
                         ABS_MT_TRACKING_ID => {
-                            let e = if value < 0 {
-                                mtouch_event(XENKBD_MT_EV_UP, slot, 0, 0)
-                            } else {
-                                mtouch_event(XENKBD_MT_EV_DOWN, slot, mt_x, mt_y)
-                            };
-                            ring.post(&e);
-                            posted = true;
+                            if grabbed {
+                                let e = if value < 0 {
+                                    mtouch_event(XENKBD_MT_EV_UP, slot, 0, 0)
+                                } else {
+                                    mtouch_event(XENKBD_MT_EV_DOWN, slot, mt_x, mt_y)
+                                };
+                                ring.post(&e);
+                                posted = true;
+                            }
                         }
                         _ => {}
                     },
                     EV_SYN => {
                         if rel_x != 0 || rel_y != 0 || rel_z != 0 {
-                            ring.post(&motion_event(rel_x, rel_y, rel_z));
+                            if grabbed {
+                                ring.post(&motion_event(rel_x, rel_y, rel_z));
+                                posted = true;
+                            }
                             rel_x = 0; rel_y = 0; rel_z = 0;
-                            posted = true;
                         }
                         if mt_dirty {
-                            ring.post(&mtouch_event(XENKBD_MT_EV_MOTION, slot, mt_x, mt_y));
-                            ring.post(&mtouch_event(XENKBD_MT_EV_SYN, slot, 0, 0));
+                            if grabbed {
+                                ring.post(&mtouch_event(XENKBD_MT_EV_MOTION, slot, mt_x, mt_y));
+                                ring.post(&mtouch_event(XENKBD_MT_EV_SYN, slot, 0, 0));
+                                posted = true;
+                            }
                             mt_dirty = false;
-                            posted = true;
                         }
                     }
                     _ => {}

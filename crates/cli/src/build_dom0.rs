@@ -76,8 +76,29 @@ pub fn cmd_build_dom0(
         eprintln!("build-dom0: source cpio not found: {}", from.display());
         return ExitCode::from(2);
     }
+    // Absolute from here on: the unpack/repack shells run inside a temp
+    // workdir, so a cwd-relative --from resolved THERE and died with
+    // "No such file" pointing at a file that plainly exists (2026-07-20).
+    let from = from
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {}: {e}", from.display()));
+    let from = match from {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("build-dom0: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
+    // Same cwd hazard as --from: the repack shell redirects into --out
+    // from inside the temp workdir, so a relative path must be anchored
+    // to the invoker's cwd first.
     let out = out.unwrap_or_else(|| PathBuf::from(DEFAULT_OUT));
+    let out = if out.is_absolute() {
+        out
+    } else {
+        std::env::current_dir().unwrap_or_default().join(out)
+    };
     match repack_with_binary(&from, &binary, &out) {
         Ok(()) => {}
         Err(e) => {

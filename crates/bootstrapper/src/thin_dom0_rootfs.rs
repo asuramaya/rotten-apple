@@ -1311,15 +1311,52 @@ const DEAD_WEIGHT: &[&str] = &[
     "usr/lib/udev",
 ];
 
-/// Kernel-module subtrees to drop: drivers for hardware dom0 must never
-/// bind. The module closure is seeded with every module the HOST had
-/// loaded (runtime request_module pulls are invisible to modules.dep), so
-/// the host's GPU driver rides along — 25 MB of nvidia on this machine.
-/// dom0 drives the panel with the iGPU and the dGPU exists to be handed
-/// to a guest, so binding it in dom0 is not merely wasteful, it is wrong.
-const DEAD_MODULE_DIRS: &[&str] = &["nvidia", "nvidia-580-open", "nouveau", "amdgpu"];
+/// GPU driver module subtrees this prune knows how to drop, keyed by the
+/// driver name the GPU detector reports. Only those dom0 is NOT using for
+/// its own console are removed — see [`dead_gpu_module_dirs`].
+const GPU_MODULE_DIRS: &[(&str, &[&str])] = &[
+    ("i915", &["i915"]),
+    ("xe", &["xe"]),
+    ("nvidia", &["nvidia", "nvidia-580-open"]),
+    ("nouveau", &["nouveau"]),
+    ("amdgpu", &["amdgpu"]),
+    ("radeon", &["radeon"]),
+];
 
-/// Delete [`DEAD_WEIGHT`] and [`DEAD_MODULE_DIRS`] from a staged rootfs.
+/// Which GPU module trees are dead weight, GIVEN the driver dom0 actually
+/// paints its own console with.
+///
+/// DERIVED, never hardcoded. The first cut of this listed nvidia
+/// unconditionally, reasoning that "dom0 uses the iGPU and the dGPU is for
+/// passthrough" — true of this Dell and FALSE of a desktop whose only GPU
+/// is the discrete card. Ruling 2e08a612 says it outright: **no-iGPU
+/// machines invert the topology**. Dropping the only driver that can light
+/// the panel would ship a blind machine — in a change whose entire purpose
+/// is portability.
+///
+/// Keep whatever `framebuffer_gpu_driver` detected (on this Dell `i915`;
+/// dom0's fb0 reports `i915drmfb`), drop the rest. That is also more than
+/// a saving: a vendor driver bound in dom0 stands in the way of
+/// `xen-pciback` claiming that card, which is exactly what the dGPU is for
+/// once an iGPU exists — nvidia was in fact found loaded in dom0 with
+/// nvidia_drm at zero users, doing nothing but holding the card.
+///
+/// `None` (headless, or detection failed) means KEEP EVERYTHING. Refusing
+/// to guess is the only safe answer when we cannot tell which GPU the
+/// operator's console depends on.
+fn dead_gpu_module_dirs(framebuffer_driver: Option<&str>) -> Vec<&'static str> {
+    let Some(keep) = framebuffer_driver else {
+        return Vec::new();
+    };
+    GPU_MODULE_DIRS
+        .iter()
+        .filter(|(driver, _)| *driver != keep)
+        .flat_map(|(_, dirs)| dirs.iter().copied())
+        .collect()
+}
+
+/// Delete [`DEAD_WEIGHT`] and the unused GPU driver trees from a staged
+/// rootfs.
 ///
 /// Best-effort per entry: a tree that isn't there (different suite,
 /// different host GPU) is not an error. Leaves dpkg's database claiming
@@ -1327,6 +1364,7 @@ const DEAD_MODULE_DIRS: &[&str] = &["nvidia", "nvidia-580-open", "nouveau", "amd
 /// image is fixed at build time.
 fn prune_dead_weight(
     workdir: &Path,
+    framebuffer_driver: Option<&str>,
     log: &impl Fn(&str, String),
 ) -> Result<(), RootfsError> {
     let mut freed_kb: u64 = 0;
@@ -1350,9 +1388,10 @@ fn prune_dead_weight(
     }
     // Module trees live under a versioned dir; resolve whatever is there
     // rather than assuming the running kernel's version.
+    let dead_gpus = dead_gpu_module_dirs(framebuffer_driver);
     if let Ok(rd) = std::fs::read_dir(workdir.join("usr/lib/modules")) {
         for kver in rd.flatten() {
-            for gpu in DEAD_MODULE_DIRS {
+            for gpu in &dead_gpus {
                 let rel = format!(
                     "usr/lib/modules/{}/kernel/{gpu}",
                     kver.file_name().to_string_lossy()
@@ -2395,7 +2434,7 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     }
 
     // 5.9 Prune trees that are installed but never RUN.
-    prune_dead_weight(&spec.workdir, &log)?;
+    prune_dead_weight(&spec.workdir, spec.framebuffer_gpu_driver.as_deref(), &log)?;
 
     // 6. Output dir for the cpio.
     if let Some(parent) = spec.output_cpio.parent() {
@@ -2472,6 +2511,35 @@ mod tests {
     }
 
     #[test]
+    fn a_no_igpu_machine_keeps_the_only_driver_that_can_light_its_panel() {
+        // The operator's catch, 2026-07-20: the first cut of this dropped
+        // nvidia UNCONDITIONALLY — right for a laptop with an iGPU, and it
+        // would SHIP A BLIND MACHINE for a desktop whose only GPU is the
+        // discrete card. Ruling 2e08a612 states it: no-iGPU machines
+        // invert the topology.
+
+        // Laptop: dom0 paints with i915, so the discrete drivers are dead.
+        let dead = dead_gpu_module_dirs(Some("i915"));
+        assert!(dead.contains(&"nvidia"), "nvidia is dead weight when i915 drives dom0");
+        assert!(!dead.contains(&"i915"), "never drop the driver dom0 is using");
+
+        // Desktop, NVIDIA only: nvidia is load-bearing.
+        let dead = dead_gpu_module_dirs(Some("nvidia"));
+        assert!(!dead.contains(&"nvidia"),
+                "dropping nvidia on a no-iGPU box leaves dom0 with no console");
+        assert!(dead.contains(&"i915"));
+
+        // AMD desktop: same inversion, different vendor.
+        let dead = dead_gpu_module_dirs(Some("amdgpu"));
+        assert!(!dead.contains(&"amdgpu"));
+        assert!(dead.contains(&"nvidia"));
+
+        // Headless or detection failed: refuse to guess, keep everything.
+        assert!(dead_gpu_module_dirs(None).is_empty(),
+                "with no detected framebuffer driver, remove no GPU driver at all");
+    }
+
+    #[test]
     fn prune_drops_dead_weight_but_never_the_shared_library() {
         // The trap this test exists for: /usr/lib/udev (rules, hwdb.bin)
         // is DEAD, but libudev.so.1 is LIVE — usbip links it and usbip is
@@ -2495,7 +2563,7 @@ mod tests {
         mk("usr/local/bin/rotten-apple", 512);
 
         let noop = |_: &str, _: String| {};
-        prune_dead_weight(&root, &noop).expect("prune should succeed");
+        prune_dead_weight(&root, Some("i915"), &noop).expect("prune should succeed");
 
         for gone in [
             "usr/lib/python3.14", "usr/lib/systemd", "usr/lib/udev",
@@ -2522,7 +2590,7 @@ mod tests {
             .join(format!("ra-prune-bad.{}.{}", std::process::id(), line!()));
         std::fs::create_dir_all(root.join("usr/lib")).unwrap();
         let noop = |_: &str, _: String| {};
-        let r = prune_dead_weight(&root, &noop);
+        let r = prune_dead_weight(&root, Some("i915"), &noop);
         assert!(r.is_err(), "a rootfs without libudev.so.1 must be refused");
         let _ = std::fs::remove_dir_all(&root);
     }

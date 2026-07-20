@@ -2066,6 +2066,31 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         .map_err(|e| RootfsError::Step {
             step: "write census.json", detail: e.to_string(),
         })?;
+
+    // Lift inputs: the harvest this rootfs was built FROM, serialized so a
+    // build-from-inside rebuild (#20) can REPRODUCE it. The guest cannot
+    // re-harvest — its lsmod lists guest modules, its census would describe
+    // xen stubs — so an in-guest `submit --build` pulls this file (+
+    // census.json) from dom0 over dropbear and feeds build_rootfs the
+    // machine's real truth. Keys mirror RootfsSpec field names.
+    let lift_inputs = serde_json::json!({
+        "lift_inputs_version": 1,
+        "suite": spec.suite,
+        "xen_version": spec.xen_version,
+        "mirror": spec.mirror,
+        "kernel_release": spec.kernel_release,
+        "framebuffer_gpu_driver": spec.framebuffer_gpu_driver,
+        "wifi_driver": spec.wifi_driver,
+        "wifi_module_holders": spec.wifi_module_holders,
+        "host_loaded_modules": spec.host_loaded_modules,
+    });
+    std::fs::write(
+        etc_dir.join("lift-inputs.json"),
+        serde_json::to_string_pretty(&lift_inputs).unwrap_or_else(|_| "{}".into()),
+    )
+    .map_err(|e| RootfsError::Step {
+        step: "write lift-inputs.json", detail: e.to_string(),
+    })?;
     if !spec.hardware_census.edid_blobs.is_empty() {
         let edid_dir = etc_dir.join("edid");
         std::fs::create_dir_all(&edid_dir).map_err(|e| RootfsError::Step {

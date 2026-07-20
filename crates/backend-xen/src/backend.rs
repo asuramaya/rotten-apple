@@ -100,11 +100,23 @@ impl HypervisorBackend for XenBackend {
     ///      must call `start_guest` to actually run it.
     ///   5. Return the domid as a GuestHandle.
     fn create_guest(&self, profile: &Profile) -> Result<GuestHandle> {
+        // Host truth BEFORE the ctx borrow below — physinfo() takes its
+        // own borrow_mut and would panic the RefCell from inside it.
+        let host = self.physinfo().ok();
+
         let mut ctx = self.ctx.borrow_mut();
         let raw_ctx = ctx.raw_mut();
 
         let mode_sel = select_mode(profile, &LsblkProbe);
         let mut plan = DomainConfigPlan::from_profile(profile, mode_sel.mode)?;
+
+        // Growth ceilings, derived from the host unless the manifest pins
+        // them (open_host_headroom). Without this the guest is forever
+        // capped at its boot allocation while the host idles on free
+        // memory — 44 GB unreachable on 2026-07-20's measurement.
+        if let Some(h) = &host {
+            plan.open_host_headroom(profile, h.total_memory_mb, h.total_pcpus);
+        }
 
         // Manifest disk identities (by-id) → device nodes that exist in
         // THIS dom0. No udev here, so /dev/disk/by-id is empty and libxl

@@ -107,6 +107,14 @@ fn deser_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     parse_size_bytes(&s).map_err(serde::de::Error::custom)
 }
 
+fn deser_opt_size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let s: Option<String> = Option::deserialize(d)?;
+    match s {
+        None => Ok(None),
+        Some(s) => parse_size_bytes(&s).map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
 fn deser_opt_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let s: Option<String> = Option::deserialize(d)?;
     match s {
@@ -171,9 +179,23 @@ pub struct Resources {
     pub memory_idle_bytes: u64,
     #[serde(rename = "memory_minimum", deserialize_with = "deser_size")]
     pub memory_minimum_bytes: u64,
+    /// Balloon-up CEILING (libxl max_memkb): the growth headroom above
+    /// `memory_active` registered with Xen at create — after that it is a
+    /// domain-recreate. Absent = the plan DERIVES it from the host at
+    /// create time (see DomainConfigPlan::open_host_headroom); this field
+    /// exists for the operator to demand more (or pin less). Costs guest
+    /// RAM even while ballooned down: the kernel's memmap is ~1.5% of the
+    /// SPAN, which is why the derived default is bounded, not host-total.
+    #[serde(rename = "memory_max", deserialize_with = "deser_opt_size", default)]
+    pub memory_max_bytes: Option<u64>,
     pub vcpus_active: u32,
     pub vcpus_idle: u32,
     pub vcpus_minimum: u32,
+    /// vCPU ceiling (libxl max_vcpus). Absent = every host logical CPU
+    /// (idle vCPUs cost ~nothing under credit2, and the guest can always
+    /// offline its own from /sys). Explicit to pin a guest smaller.
+    #[serde(default)]
+    pub vcpus_max: Option<u32>,
     #[serde(default = "default_true")]
     pub prefer_p_cores: bool,
     #[serde(default = "default_true")]
@@ -628,6 +650,22 @@ impl Profile {
         }
         if r.vcpus_idle > r.vcpus_active {
             issues.push("resources: vcpus_idle exceeds vcpus_active".into());
+        }
+        // The maxima are CEILINGS above active — a max below active would
+        // register a Xen limit the boot allocation itself violates.
+        if let Some(max) = r.memory_max_bytes
+            && max < r.memory_active_bytes
+        {
+            issues.push(format!(
+                "resources: memory_max ({max}) is below memory_active ({}) — \
+                 the ceiling must be at or above the boot allocation",
+                r.memory_active_bytes,
+            ));
+        }
+        if let Some(max) = r.vcpus_max
+            && max < r.vcpus_active
+        {
+            issues.push("resources: vcpus_max is below vcpus_active".into());
         }
 
         // ---- backend capability checks ----

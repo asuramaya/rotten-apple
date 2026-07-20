@@ -231,8 +231,10 @@ impl DomainConfigPlan {
             mode,
             max_vcpus: profile.resources.vcpus_active,
             target_memkb,
-            // We only balloon DOWN; max == target keeps the guest from
-            // requesting growth beyond its declared active size.
+            // Pure default: max == target (balloon DOWN only). The real
+            // create path opens growth headroom above this with
+            // `open_host_headroom` — kept out of from_profile so the plan
+            // stays pure while the ceilings derive from the host.
             max_memkb: target_memkb,
             bootloader,
             kernel,
@@ -243,6 +245,48 @@ impl DomainConfigPlan {
             display,
             pci_devices,
         })
+    }
+
+    /// Open the growth ceilings (operator ask, 2026-07-20: "more ram when
+    /// it peaks, less when idle — a negotiation with the hypervisor").
+    /// Both ceilings are REGISTERED WITH XEN AT CREATE and cannot grow
+    /// afterwards — everything below them can move at runtime (balloon
+    /// for memory, guest-side online/offline for vCPUs).
+    ///
+    /// Explicit manifest maxima win. Absent ones DERIVE from the host:
+    /// - memory: min(2 × active, host_total − reserve), never below
+    ///   active. 2× bounds the guest kernel's memmap tax — struct page
+    ///   is allocated for the whole SPAN (~1.5%) and paid in guest RAM
+    ///   even while ballooned down; an unbounded ceiling would quietly
+    ///   eat a gigabyte of an idle guest.
+    /// - vcpus: every host logical CPU. Idle vCPUs cost ~nothing under
+    ///   credit2 and the guest can always offline its own from /sys —
+    ///   whereas toolstack vCPU hotplug on PVH (no qemu, no ACPI path)
+    ///   is not a bet a boot should depend on, so they all start online.
+    pub fn open_host_headroom(
+        &mut self,
+        profile: &Profile,
+        host_total_mb: u64,
+        host_logical_cpus: u32,
+    ) {
+        /// dom0's boot allocation (4096 until task #10 lowers it) plus
+        /// Xen + slack, carved out before a guest ceiling is derived.
+        const HOST_RESERVE_MB: u64 = 5120;
+
+        self.max_memkb = match profile.resources.memory_max_bytes {
+            Some(b) => (b / 1024).max(self.target_memkb),
+            None => {
+                let host_cap_kb =
+                    host_total_mb.saturating_sub(HOST_RESERVE_MB) * 1024;
+                (self.target_memkb * 2)
+                    .min(host_cap_kb)
+                    .max(self.target_memkb)
+            }
+        };
+        self.max_vcpus = match profile.resources.vcpus_max {
+            Some(n) => n.max(self.max_vcpus),
+            None => host_logical_cpus.max(self.max_vcpus),
+        };
     }
 }
 
@@ -886,6 +930,63 @@ mod tests {
             mode = "swtpm"
             [autostart]
         "#)
+    }
+
+    #[test]
+    fn headroom_derives_from_the_host_and_the_manifest_pins_win() {
+        // The operator's ask (2026-07-20): the guest sat at 16G/4vcpu
+        // while the host idled on 44G free — max was registered equal to
+        // target, so the ceiling was the boot allocation forever.
+        let p = ubuntu_profile(); // 8G active, 4 vcpus, no maxima
+        let mut plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert_eq!(plan.max_memkb, plan.target_memkb, "pure default: balloon-down only");
+
+        // This laptop's shape: 64G host, 20 logical CPUs.
+        plan.open_host_headroom(&p, 65220, 20);
+        assert_eq!(plan.max_memkb, plan.target_memkb * 2,
+                   "derived ceiling = 2×active (memmap tax bounds it)");
+        assert_eq!(plan.max_vcpus, 20, "derived vcpu ceiling = every host CPU");
+        assert_eq!(plan.target_memkb, 8 * 1024 * 1024, "target untouched");
+
+        // A small host: the reserve caps the ceiling below 2×active,
+        // but never below the boot allocation itself.
+        let mut small = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        small.open_host_headroom(&p, 10240, 4); // 10G host → 5G cap < 8G active
+        assert_eq!(small.max_memkb, small.target_memkb,
+                   "ceiling never sinks below the boot allocation");
+        assert_eq!(small.max_vcpus, 4, "vcpu ceiling never below active");
+
+        // Explicit manifest maxima pin the derivation.
+        let pinned = load(r#"
+            [profile]
+            name = "pinned"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "8G"
+            memory_idle = "4G"
+            memory_minimum = "2G"
+            memory_max = "48G"
+            vcpus_active = 4
+            vcpus_idle = 2
+            vcpus_minimum = 1
+            vcpus_max = 12
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1", mode = "rw-exclusive" }
+            [[network.interfaces]]
+            name = "primary"
+            mac = "auto"
+            egress = "any"
+            [gpu]
+            mode = "virtual"
+            [tpm]
+            mode = "none"
+            [autostart]
+        "#);
+        let mut plan = DomainConfigPlan::from_profile(&pinned, XenDomainMode::Pvh).unwrap();
+        plan.open_host_headroom(&pinned, 65220, 20);
+        assert_eq!(plan.max_memkb, 48 * 1024 * 1024, "explicit memory_max wins");
+        assert_eq!(plan.max_vcpus, 12, "explicit vcpus_max wins");
     }
 
     #[test]

@@ -259,6 +259,11 @@ enum Commands {
         /// overridable by MUDRA_SIGN_KEY for parity with the mudra desk.
         #[arg(long)]
         key: Option<PathBuf>,
+        /// Which enrolled master key you plugged in (1-4). Each handle is
+        /// bound to ONE physical key — `-n 4` signs with handle _4.
+        /// Shorthand for --key <key-home>/id_asuramaya_master_<n>.
+        #[arg(long, short = 'n', conflicts_with = "key")]
+        key_number: Option<u32>,
         /// Candidate label, only needed when the outbox holds several.
         #[arg(long)]
         label: Option<String>,
@@ -568,8 +573,8 @@ fn main() -> ExitCode {
         Commands::BuildDom0 { from, binary, out, full } =>
             build_dom0::cmd_build_dom0(from, binary, out, full),
         Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
-        Commands::Seal { sums, namespace, key, label } =>
-            submit::cmd_seal(sums, namespace, key, label),
+        Commands::Seal { sums, namespace, key, key_number, label } =>
+            submit::cmd_seal(sums, namespace, key, key_number, label),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

@@ -227,12 +227,16 @@ pub fn cmd_seal(
     sums: Option<PathBuf>,
     namespace: String,
     key: Option<PathBuf>,
+    key_number: Option<u32>,
     label: Option<String>,
 ) -> ExitCode {
-    // Key handle: --key, else MUDRA_SIGN_KEY (parity with the mudra desk),
-    // else the canonical fleet home's first handle — resolved for the
-    // human who typed sudo, not for root.
+    // Key handle: --key, else -n <number>, else MUDRA_SIGN_KEY (parity
+    // with the mudra desk), else the canonical fleet home's first handle
+    // — always resolved for the human who typed sudo, not for root.
     let key_handle = key
+        .or_else(|| {
+            key_number.map(|n| rotten_apple_signing::enroll::key_path(&invoker_key_home(), n))
+        })
         .or_else(|| std::env::var_os("MUDRA_SIGN_KEY").map(PathBuf::from))
         .unwrap_or_else(|| {
             invoker_key_home().join(format!("{}_1", rotten_apple_signing::enroll::KEY_STEM))
@@ -242,7 +246,7 @@ pub fn cmd_seal(
         eprintln!("This machine cannot reach the master key. Either:");
         eprintln!("  - run seal where the key lives (bare metal, or the guest");
         eprintln!("    once dom0 usbip-exports the YubiKey), or");
-        eprintln!("  - pass --key <handle> / set MUDRA_SIGN_KEY.");
+        eprintln!("  - pass -n <enrolled number> / --key <handle> / set MUDRA_SIGN_KEY.");
         return ExitCode::from(2);
     }
 
@@ -379,6 +383,25 @@ fn sign_one(path: &Path, namespace: &str, key_handle: &Path) -> Result<PathBuf, 
     r.map_err(|e| {
         eprintln!();
         eprintln!("seal: {e}");
+        // The wrong-physical-key signature: ssh-keygen surfaces the
+        // authenticator's "no such credential" as "invalid format". Each
+        // handle is bound to ONE physical key, so the fix is naming the
+        // key that is actually plugged in — say so, in those words,
+        // instead of leaving the operator to decode libfido2.
+        if e.to_string().contains("invalid format") {
+            let home = invoker_key_home();
+            let nums = rotten_apple_signing::enroll::enrolled_numbers(&home)
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!();
+            eprintln!("This usually means the INSERTED YubiKey is not the one this");
+            eprintln!("handle was enrolled from — each handle is bound to one");
+            eprintln!("physical key. Enrolled handles here: {nums}.");
+            eprintln!("Insert that key, or name the one you plugged in:");
+            eprintln!("  sudo rotten-apple seal -n <number-of-the-inserted-key>");
+        }
         ExitCode::from(3)
     })
 }

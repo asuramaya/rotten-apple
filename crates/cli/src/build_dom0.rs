@@ -82,6 +82,17 @@ pub fn cmd_build_dom0(
         }
     }
 
+    // Keep the guest's own CLI current: the binary that just went into the
+    // candidate is also what `sudo rotten-apple seal` (and every other verb
+    // run from a fresh shell) should resolve to. A stale /usr/local/bin
+    // copy cost the operator a manual patch on 2026-07-20 — updates must
+    // carry it themselves. Best-effort: a failed install never fails the
+    // build, but it fails LOUDLY.
+    match install_guest_cli(&binary) {
+        Ok(dst) => println!("installed: {} (guest CLI now matches the candidate)", dst.display()),
+        Err(e) => eprintln!("    WARNING: guest CLI not updated — {e}"),
+    }
+
     println!();
     println!("built: {}", out.display());
     println!("  (repack of {} with {})", from.display(), binary.display());
@@ -246,6 +257,22 @@ fn read_framebuffer_driver(root: &Path) -> Option<String> {
     }
     let v = value.trim_matches('"').trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Install the baked binary as the guest's own CLI. Temp + rename in the
+/// same directory: writing the destination in place would hit ETXTBSY
+/// whenever the running `rotten-apple` IS the installed one, and rename
+/// swaps a running binary safely.
+fn install_guest_cli(binary: &Path) -> Result<PathBuf, String> {
+    let dst = PathBuf::from("/usr/local/bin/rotten-apple");
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(format!("needs root to write {}", dst.display()));
+    }
+    let tmp = PathBuf::from("/usr/local/bin/.rotten-apple.staging");
+    std::fs::copy(binary, &tmp).map_err(|e| format!("copy to {}: {e}", tmp.display()))?;
+    set_mode_755(&tmp)?;
+    std::fs::rename(&tmp, &dst).map_err(|e| format!("rename into {}: {e}", dst.display()))?;
+    Ok(dst)
 }
 
 /// Refresh the binary-owned artifacts in the unpacked tree from the baked

@@ -122,6 +122,13 @@ pub struct RootfsSpec {
     /// Caller usually plugs in `uname -r` from the host; the cpio is
     /// implicitly version-locked to the kernel copy in /boot/rotten-apple.
     pub kernel_release: String,
+    /// Per-machine hardware inventory gathered at lift time (the only
+    /// moment the native drivers own every device and the full truth is
+    /// readable — under Xen, dom0's simpledrm exposes no panel modes).
+    /// Baked to /etc/rotten-apple/census.json + /etc/rotten-apple/edid/.
+    /// A routine, never a hand harvest: a different-but-similar HP or
+    /// Lenovo must census cleanly (operator ruling, 2026-07-19).
+    pub hardware_census: crate::hardware_census::Census,
 }
 
 impl RootfsSpec {
@@ -140,6 +147,13 @@ impl RootfsSpec {
             "isc-dhcp-client",       // dhclient on the uplink so dom0 (and its NAT) get a lease
             "wpasupplicant",         // associates the harvested WiFi networks at boot
             "iptables",              // ships iptables-legacy — NAT actuator for guest egress
+            // TPM userspace: dom0's rootfs cannot be rebuilt from inside
+            // (until the signed push channel closes #20), so tooling we
+            // KNOW the roadmap needs rides every lift. swtpm backs
+            // per-guest vTPMs (#6); tpm2-tools drives the physical TPM
+            // for sealed LUKS unseal (#7) and node-key sealing.
+            "swtpm",                 // software TPM emulator (vTPM per guest)
+            "tpm2-tools",            // tpm2_* CLI against the physical TPM
             // udev intentionally NOT included: pulls systemd transitively
             // and ThinDom0 doesn't need it. cockpit reads /sys directly
             // for GPU + IOMMU enumeration; libxl uses xenstored, not udev.
@@ -2045,6 +2059,31 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         .map_err(|e| RootfsError::Step {
             step: "write user-desktop-visible.toml", detail: e.to_string(),
         })?;
+
+    // Hardware census: the machine's inventory as gathered at lift time,
+    // plus any raw EDID blobs the connectors exposed. See RootfsSpec.
+    std::fs::write(etc_dir.join("census.json"), &spec.hardware_census.json)
+        .map_err(|e| RootfsError::Step {
+            step: "write census.json", detail: e.to_string(),
+        })?;
+    if !spec.hardware_census.edid_blobs.is_empty() {
+        let edid_dir = etc_dir.join("edid");
+        std::fs::create_dir_all(&edid_dir).map_err(|e| RootfsError::Step {
+            step: "mkdir /etc/rotten-apple/edid", detail: e.to_string(),
+        })?;
+        for (conn, bytes) in &spec.hardware_census.edid_blobs {
+            std::fs::write(edid_dir.join(format!("{conn}.bin")), bytes)
+                .map_err(|e| RootfsError::Step {
+                    step: "write edid blob", detail: e.to_string(),
+                })?;
+        }
+        log("bake", format!(
+            "census.json + {} EDID blob(s) → {}/",
+            spec.hardware_census.edid_blobs.len(), etc_dir.display(),
+        ));
+    } else {
+        log("bake", format!("census.json → {}/", etc_dir.display()));
+    }
     log("bake", format!(
         "→ {}/active.toml + {} + {}",
         etc_dir.display(),
@@ -2249,6 +2288,7 @@ mod tests {
             xen_version: "4.20".to_string(),
             mirror: "http://archive.ubuntu.com/ubuntu".to_string(),
             kernel_release: "6.17.0-23-generic".to_string(),
+            hardware_census: crate::hardware_census::Census::empty(),
         }
     }
 

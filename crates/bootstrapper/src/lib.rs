@@ -40,6 +40,7 @@ mod autowire;
 pub use autowire::install_adjuncts;
 
 pub mod boot_mode;
+pub mod hardware_census;
 pub mod thin_dom0;
 pub mod thin_dom0_efi;
 pub mod thin_dom0_esp_state;

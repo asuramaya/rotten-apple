@@ -621,6 +621,14 @@ impl ThinDom0Plan {
              (runtime request_module deps are invisible to modules.dep)",
             host_loaded_modules.len()
         );
+        // Hardware census: per-machine inventory, gathered while the
+        // native drivers still own everything (a routine per lift, never
+        // a hand harvest — the HP/Lenovo portability rule; under Xen,
+        // dom0's simpledrm can't even read the panel's mode list).
+        let hardware_census = crate::hardware_census::gather(Path::new("/"));
+        for line in &hardware_census.summary {
+            eprintln!("    [census] {line}");
+        }
         let spec = RootfsSpec {
             rotten_apple_binary: cli_binary,
             user_desktop_manifest: user_desktop_manifest.clone(),
@@ -638,6 +646,7 @@ impl ThinDom0Plan {
                 .unwrap_or_else(|| "4.20".to_string()),
             mirror: "http://archive.ubuntu.com/ubuntu".to_string(),
             kernel_release: release.clone(),
+            hardware_census,
         };
         build_rootfs(&spec, self.dry_run).map_err(|e| ThinDom0Error::PreFlight(
             format!("build rootfs: {e}")))?;

@@ -154,6 +154,11 @@ impl RootfsSpec {
             // for sealed LUKS unseal (#7) and node-key sealing.
             "swtpm",                 // software TPM emulator (vTPM per guest)
             "tpm2-tools",            // tpm2_* CLI against the physical TPM
+            // The seal transport (ruling 48060f6a): dom0 usbipd-exports the
+            // physical YubiKey; the guest attaches it and signs in-place, so
+            // dev-from-inside never needs a bare-metal seal. usbip ships in
+            // linux-tools; the usbip-host/vhci-hcd modules ride the closure.
+            "usbip",
             // udev intentionally NOT included: pulls systemd transitively
             // and ThinDom0 doesn't need it. cockpit reads /sys directly
             // for GPU + IOMMU enumeration; libxl uses xenstored, not udev.
@@ -1654,6 +1659,12 @@ const DOM0_SEED_MODULES: &[&str] = &[
     "iptable_nat", "xt_MASQUERADE",
     // USB host controllers (dock / USB-NIC enumeration)
     "xhci_pci", "xhci_hcd",
+    // The seal transport (ruling 48060f6a): usbip-host lets dom0 EXPORT the
+    // physical YubiKey to the guest, which attaches it via vhci-hcd and
+    // signs in-place — dev-from-inside without a bare-metal seal. The host
+    // never loads these (it owns its USB directly), so the lsmod closure
+    // misses them; seed explicitly.
+    "usbip_host", "usbip_core", "vhci_hcd",
     // Removable DEBUG media only — never load-bearing (operator's ruling,
     // 2026-07-12: anything not permanently attached is disposable and
     // dangerous). dom0's real home is the ESP; a marker-bearing stick is
@@ -2342,8 +2353,8 @@ mod tests {
         let spec = sample_spec();
         let pkgs = spec.packages();
         let has = |name: &str| pkgs.iter().any(|p| p == name);
-        assert!(pkgs.len() <= 14,
-                "package list should stay under ~14 ({} got)", pkgs.len());
+        assert!(pkgs.len() <= 17,
+                "package list should stay under ~17 ({} got)", pkgs.len());
         assert!(has("busybox-static"), "busybox is the floor");
         assert!(has("xen-utils-common"), "xen control plane required");
         assert!(has("xen-utils-4.20"),
@@ -2352,6 +2363,9 @@ mod tests {
                 "dropbear required for dom0 ssh access after iGPU passthrough");
         assert!(has("wpasupplicant"), "wpasupplicant required to associate harvested WiFi networks");
         assert!(has("iptables"), "iptables required — ships iptables-legacy, the NAT actuator");
+        assert!(has("swtpm"), "swtpm rides every lift — vTPM (#6), unbuildable from inside");
+        assert!(has("tpm2-tools"), "tpm2-tools rides every lift — sealed LUKS (#7)");
+        assert!(has("usbip"), "usbip is the seal transport (ruling 48060f6a)");
         assert!(!has("systemd"), "systemd is forbidden in ThinDom0 — use busybox-init");
         assert!(!has("udev"), "udev pulls systemd; ThinDom0 reads /sys directly via cockpit");
         assert!(!has("openssh-server"),

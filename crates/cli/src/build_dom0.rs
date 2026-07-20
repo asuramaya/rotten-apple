@@ -10,11 +10,12 @@
 //!
 //! - **repack** (default, fast): take the CURRENT dom0 cpio, unpack it,
 //!   swap `/usr/local/bin/rotten-apple` for the freshly-built binary,
-//!   repack. Seconds, no mirror, no mmdebstrap — this is the loop you run
-//!   fifty times a day. It changes ONLY the binary; the module closure,
-//!   wifi creds, manifests and everything else the lift baked ride through
-//!   untouched. The source cpio comes from `--from` (fetch it once from
-//!   dom0 over dropbear — see the command's help).
+//!   refresh the binary-owned artifacts (/init + the baked RA scripts,
+//!   emitted by the new binary itself — thread b93d0499), repack. Seconds,
+//!   no mirror, no mmdebstrap — this is the loop you run fifty times a
+//!   day. Machine truth (module closure, wifi creds, manifests, census)
+//!   rides through untouched. The source cpio comes from `--from` (fetch
+//!   it once from dom0 over dropbear — see the command's help).
 //!
 //! - **full** (`--full`, slow): `build_rootfs` from scratch against
 //!   `lift-inputs.json`. For changes the repack can't carry — a new suite,
@@ -175,6 +176,17 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
         }
     }
 
+    // Refresh the BINARY-OWNED artifacts — /init and the RA scripts the
+    // binary renders from its own compile-time constants — by asking the
+    // BAKED binary to emit them (`emit-baked --into`). Before this, the
+    // repack could only swap the binary: an /init fix rode the candidate's
+    // binary while the /init that starts it stayed old (thread b93d0499,
+    // caught staging candidate 7836b0b53b62 — the console-log cap was in
+    // the binary and absent from the image). Because the artifacts come
+    // from the baked binary itself, even a --binary that differs from the
+    // running executable stays version-consistent.
+    refresh_binary_owned(&root, binary)?;
+
     // Prune the installed-but-never-run trees (python, systemd units, udev
     // rules, and the GPU drivers dom0 does not paint with). Doing it here
     // means the dev loop carries the slimming without a full mmdebstrap
@@ -234,6 +246,143 @@ fn read_framebuffer_driver(root: &Path) -> Option<String> {
     }
     let v = value.trim_matches('"').trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Refresh the binary-owned artifacts in the unpacked tree from the baked
+/// binary's own `emit-baked`. A binary that predates `emit-baked` gets a
+/// LOUD ride-through (the repack still ships the binary swap exactly as it
+/// did before the refresh existed) — never a silent one, because a silent
+/// skew between binary and /init is the exact bug class this closes.
+fn refresh_binary_owned(root: &Path, binary: &Path) -> Result<(), String> {
+    let list = Command::new(binary).args(["emit-baked", "--list"]).output();
+    let names: Vec<String> = match list {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.split('\t').next().map(str::to_string))
+            .collect(),
+        _ => {
+            eprintln!(
+                "    WARNING: {} does not implement emit-baked — /init and the \
+                 baked RA scripts ride through UNCHANGED from the source image \
+                 and may not match the new binary.",
+                binary.display()
+            );
+            return Ok(());
+        }
+    };
+
+    let emit = Command::new(binary)
+        .args(["emit-baked", "--into"])
+        .arg(root)
+        .output()
+        .map_err(|e| format!("spawn {} emit-baked: {e}", binary.display()))?;
+    if !emit.status.success() {
+        return Err(format!(
+            "emit-baked --into failed: {}",
+            String::from_utf8_lossy(&emit.stderr).trim()
+        ));
+    }
+    println!("    refreshed from the new binary: {}", names.join(", "));
+
+    probe_init_dependencies(root)
+}
+
+/// The compatibility gate thread b93d0499 demanded before any /init
+/// refresh: every clean `/etc/rotten-apple/<file>` literal the fresh
+/// /init references must exist in the tree, unless /init itself guards
+/// the reference with an existence test (`[ -f <path>` and friends — an
+/// /init that probes for a file is designed to tolerate its absence).
+/// A new /init that depends on lift-baked machine truth this image never
+/// carried is a FULL-LIFT change; repacking it would ship an image that
+/// boots into a wedge. (The probe reads path references only: an /init
+/// that grows a dependency on new rootfs CONTENT — a busybox applet, a
+/// package — is invisible to it, and is likewise full-lift territory.)
+fn probe_init_dependencies(root: &Path) -> Result<(), String> {
+    let init = std::fs::read_to_string(root.join("init"))
+        .map_err(|e| format!("read refreshed init: {e}"))?;
+    let mut missing: Vec<String> = Vec::new();
+    for line in init.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        for tok in ra_path_literals(line) {
+            if root.join(tok.trim_start_matches('/')).exists() {
+                continue;
+            }
+            if reference_is_guarded(&init, &tok) {
+                continue;
+            }
+            missing.push(tok);
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the new /init depends on {} — which the source image does not \
+             carry and no existence guard excuses. That is a full-lift \
+             change, not a repack: a repack can refresh what the binary \
+             renders, never what the lift harvests.",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Clean `/etc/rotten-apple/...` literals in one line of shell. Tokens the
+/// shell resolves at runtime are skipped: a `$` substitution truncates the
+/// literal (so it surfaces as a trailing-slash directory mention), a glob
+/// resolves its own absence, and a bare directory reference proves nothing
+/// about required files.
+fn ra_path_literals(line: &str) -> Vec<String> {
+    const PREFIX: &str = "/etc/rotten-apple/";
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(i) = rest.find(PREFIX) {
+        let tail = &rest[i..];
+        let end = tail
+            .char_indices()
+            .find(|(_, c)| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+            })
+            .map(|(j, _)| j)
+            .unwrap_or(tail.len());
+        let tok = &tail[..end];
+        let following = tail[end..].chars().next();
+        if following != Some('*') && !tok.ends_with('/') {
+            out.push(tok.to_string());
+        }
+        rest = &rest[i + PREFIX.len()..];
+    }
+    out
+}
+
+/// Does /init test for the file's existence anywhere? Both the bare and
+/// the quoted spelling count, and the path must END at the guard (so a
+/// guard on `.../wifi` never excuses `.../wifi-modules`).
+fn reference_is_guarded(init: &str, path: &str) -> bool {
+    for flag in ['f', 'x', 'e', 's', 'd', 'r'] {
+        for needle in [
+            format!("[ -{flag} {path}"),
+            format!("[ -{flag} \"{path}\""),
+        ] {
+            let mut rest = init;
+            while let Some(i) = rest.find(&needle) {
+                let after = rest[i + needle.len()..].chars().next();
+                let continues_path = matches!(
+                    after,
+                    Some(c) if c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '_' | '-' | '/')
+                );
+                if !continues_path {
+                    return true;
+                }
+                rest = &rest[i + needle.len()..];
+            }
+        }
+    }
+    false
 }
 
 // ---- small shell helpers (kept local; submit.rs has its own) ----------
@@ -381,6 +530,161 @@ mod tests {
             "sibling files must survive untouched"
         );
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A fixture dom0 tree: old binary, old init, a machine-truth file
+    /// that must survive, and the libudev the prune insists on.
+    fn make_fixture(t: &Path) -> PathBuf {
+        let src_root = t.join("src");
+        std::fs::create_dir_all(src_root.join("usr/local/bin")).unwrap();
+        std::fs::create_dir_all(src_root.join("etc/rotten-apple")).unwrap();
+        std::fs::create_dir_all(src_root.join("usr/lib/x86_64-linux-gnu")).unwrap();
+        std::fs::write(src_root.join(BINARY_IN_CPIO), b"OLD BINARY").unwrap();
+        std::fs::write(src_root.join("init"), b"#!/bin/sh\n# OLD INIT\n").unwrap();
+        std::fs::write(
+            src_root.join("etc/rotten-apple/census.json"),
+            b"{\"keep\":true}",
+        )
+        .unwrap();
+        std::fs::write(
+            src_root.join("usr/lib/x86_64-linux-gnu/libudev.so.1"),
+            b"solib",
+        )
+        .unwrap();
+        let src_cpio = t.join("src.cpio.gz");
+        run_in(
+            "make src",
+            &src_root,
+            &format!("find . | cpio -o -H newc --quiet | gzip > {}", shq(&src_cpio)),
+        )
+        .unwrap();
+        src_cpio
+    }
+
+    /// A fake baked binary: a shell script speaking just enough
+    /// `emit-baked` for the repack's refresh. `init_body` is what it
+    /// emits as /init.
+    fn make_emitting_binary(t: &Path, init_body: &str) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = emit-baked ] || exit 9\n\
+             case \"$2\" in\n\
+             --list)\n\
+                 printf 'init\\t/init\\t755\\n'\n\
+                 printf 'console-log-cap.sh\\t/etc/rotten-apple/console-log-cap.sh\\t755\\n'\n\
+                 ;;\n\
+             --into)\n\
+                 mkdir -p \"$3/etc/rotten-apple\"\n\
+                 printf '{}' > \"$3/init\"\n\
+                 chmod 755 \"$3/init\"\n\
+                 printf 'NEW CAP\\n' > \"$3/etc/rotten-apple/console-log-cap.sh\"\n\
+                 chmod 755 \"$3/etc/rotten-apple/console-log-cap.sh\"\n\
+                 ;;\n\
+             *) exit 9 ;;\n\
+             esac\n",
+            init_body.replace('\\', "\\\\").replace('%', "%%").replace('\'', "'\\''"),
+        );
+        let bin = t.join("fakebin");
+        std::fs::write(&bin, script).unwrap();
+        set_mode_755(&bin).unwrap();
+        bin
+    }
+
+    #[test]
+    fn repack_refreshes_init_and_scripts_from_the_baked_binarys_own_constants() {
+        // Thread b93d0499: the repack used to swap only the binary, so the
+        // console-log cap rode candidate 7836b0b53b62's binary while the
+        // /init that starts it stayed old. The refresh must deliver the
+        // NEW binary's /init and scripts, and machine truth must survive.
+        if !(have("cpio") && have("gzip")) {
+            return;
+        }
+        let t = tempdir("ra-refresh-test").unwrap();
+        let src_cpio = make_fixture(&t);
+        let newbin = make_emitting_binary(&t, "#!/bin/sh\n# NEW INIT\n");
+        let out = t.join("out.cpio.gz");
+        repack_with_binary(&src_cpio, &newbin, &out).unwrap();
+
+        let check = t.join("check");
+        std::fs::create_dir_all(&check).unwrap();
+        run_in(
+            "unpack out",
+            &check,
+            &format!("gzip -dc {} | cpio -idm --quiet", shq(&out)),
+        )
+        .unwrap();
+        let init = std::fs::read_to_string(check.join("init")).unwrap();
+        assert!(init.contains("NEW INIT"), "init must be the new binary's own");
+        assert!(!init.contains("OLD INIT"), "the old init must be gone");
+        assert_eq!(
+            std::fs::read(check.join("etc/rotten-apple/console-log-cap.sh")).unwrap(),
+            b"NEW CAP\n",
+            "baked scripts must be refreshed with the init"
+        );
+        assert_eq!(
+            std::fs::read(check.join("etc/rotten-apple/census.json")).unwrap(),
+            b"{\"keep\":true}",
+            "machine truth must ride through untouched"
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn repack_refuses_a_new_init_that_needs_what_the_image_never_carried() {
+        // The CARE REQUIRED clause of b93d0499: an /init that depends on
+        // lift-baked machine truth this image lacks would boot to a wedge.
+        // Refuse the repack outright — that change is a full lift.
+        if !(have("cpio") && have("gzip")) {
+            return;
+        }
+        let t = tempdir("ra-refuse-test").unwrap();
+        let src_cpio = make_fixture(&t);
+        let newbin = make_emitting_binary(
+            &t,
+            "#!/bin/sh\ncp /etc/rotten-apple/harvested-at-lift.json /run/x\n",
+        );
+        let out = t.join("out.cpio.gz");
+        let r = repack_with_binary(&src_cpio, &newbin, &out);
+        assert!(r.is_err(), "must refuse an init with an unmet dependency");
+        assert!(
+            r.unwrap_err().contains("full-lift"),
+            "the refusal must say WHY: this is a full-lift change"
+        );
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn guarded_and_glob_references_never_block_the_refresh() {
+        // An /init that PROBES for a file is designed to tolerate its
+        // absence — that is not a dependency, and treating it as one
+        // would make every optional feature a false full-lift.
+        if !(have("cpio") && have("gzip")) {
+            return;
+        }
+        let t = tempdir("ra-guard-test").unwrap();
+        let src_cpio = make_fixture(&t);
+        let newbin = make_emitting_binary(
+            &t,
+            "#!/bin/sh\n\
+             [ -f /etc/rotten-apple/wifi-modules ] && use_it\n\
+             if [ -x \"/etc/rotten-apple/optional.sh\" ]; then run_it; fi\n\
+             for e in /etc/rotten-apple/edid/*.bin; do care \"$e\"; done\n\
+             cat /etc/rotten-apple/census.json\n",
+        );
+        let out = t.join("out.cpio.gz");
+        repack_with_binary(&src_cpio, &newbin, &out)
+            .expect("guards, globs, and present files must all pass the probe");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_guard_on_a_prefix_does_not_excuse_the_longer_path() {
+        let init = "#!/bin/sh\n[ -f /etc/rotten-apple/wifi ] && x\ncat /etc/rotten-apple/wifi-modules\n";
+        assert!(reference_is_guarded(init, "/etc/rotten-apple/wifi"));
+        assert!(
+            !reference_is_guarded(init, "/etc/rotten-apple/wifi-modules"),
+            "a guard must end exactly at the path it tests"
+        );
     }
 
     #[test]

@@ -1868,6 +1868,155 @@ offline|remove)
 esac
 "#;
 
+// ---------------------------------------------------------------------
+// Binary-owned artifacts: the boot files rendered ENTIRELY from this
+// binary's own compile-time constants, zero machine input. A registry
+// rather than scattered writes because of thread b93d0499 — build-dom0's
+// repack used to swap only the binary, so an /init fix could ride a
+// candidate's binary while the /init that starts it stayed old: silent
+// version skew between a binary and the boot scripts it expects. Both
+// builders write this set through `write_binary_owned_artifacts`; the
+// repack refreshes it from the NEW binary (`emit-baked`), so binary and
+// boot scripts are versioned together by construction. Everything NOT in
+// this list is machine truth the lift harvested (census, manifests,
+// wifi, module closure) and must ride through a repack untouched.
+
+pub struct BakedArtifact {
+    /// Short name — `emit-baked <name>` prints the content.
+    pub name: &'static str,
+    /// Path inside the rootfs tree, no leading slash.
+    pub path: &'static str,
+    /// Unix mode bits.
+    pub mode: u32,
+    render: fn() -> String,
+}
+
+impl BakedArtifact {
+    pub fn render(&self) -> String {
+        (self.render)()
+    }
+}
+
+fn render_console_log_cap() -> String {
+    CONSOLE_LOG_CAP_SH.to_string()
+}
+
+fn render_wpa_action() -> String {
+    WPA_ACTION_SH.to_string()
+}
+
+fn render_hotplug_block() -> String {
+    HOTPLUG_BLOCK_SH.to_string()
+}
+
+fn render_hotplug_vif_bridge() -> String {
+    HOTPLUG_VIF_BRIDGE_SH.to_string()
+}
+
+/// The signing trust root. Embedded at COMPILE time from the repo's
+/// release-signing/allowed_signers, so the pinned keys travel inside the
+/// binary itself — tampering with the trust root means rebuilding the
+/// binary, not editing a file the lift happens to read. dom0's stage gate
+/// (staging::authorize → signing::verify_file_pure) verifies against the
+/// baked copy. Empty/comment-only = verification stays inert (see
+/// crates/signing docs). Note the promote direction stays sound when a
+/// repack refreshes this: the gate that authorizes a candidate runs on
+/// the CURRENT dom0 against the CURRENT trust root — the refreshed copy
+/// governs only candidates submitted AFTER that image boots (key
+/// rotation flows forward, never sideways).
+fn render_allowed_signers() -> String {
+    include_str!("../../../release-signing/allowed_signers").to_string()
+}
+
+pub const BINARY_OWNED_ARTIFACTS: &[BakedArtifact] = &[
+    BakedArtifact {
+        name: "init",
+        path: "init",
+        mode: 0o755,
+        render: render_init_script,
+    },
+    BakedArtifact {
+        name: "active.toml",
+        path: "etc/rotten-apple/active.toml",
+        mode: 0o644,
+        render: render_active_manifest_for_dom0,
+    },
+    BakedArtifact {
+        name: "allowed_signers",
+        path: "etc/rotten-apple/allowed_signers",
+        mode: 0o644,
+        render: render_allowed_signers,
+    },
+    BakedArtifact {
+        name: "console-log-cap.sh",
+        path: "etc/rotten-apple/console-log-cap.sh",
+        mode: 0o755,
+        render: render_console_log_cap,
+    },
+    BakedArtifact {
+        name: "wpa-action.sh",
+        path: "etc/rotten-apple/wpa-action.sh",
+        mode: 0o755,
+        render: render_wpa_action,
+    },
+    // The Xen hotplug scripts REPLACE the distro's: stock block/vif-bridge
+    // are #!/bin/bash built for a udev-ful dom0 — in this busybox rootfs
+    // they HANG (no bash; busybox sh limps partway into block-common.sh
+    // and blocks), libxl's async_exec times out per disk, and every
+    // domain create dies "unable to add disk devices" after ~120s of
+    // silence (sim, 2026-07-14). For phy disks and bridge vifs the real
+    // job is tiny: resolve the device, write physical-device, flip
+    // hotplug-status to connected. These do exactly that, in ash.
+    BakedArtifact {
+        name: "block",
+        path: "etc/xen/scripts/block",
+        mode: 0o755,
+        render: render_hotplug_block,
+    },
+    BakedArtifact {
+        name: "vif-bridge",
+        path: "etc/xen/scripts/vif-bridge",
+        mode: 0o755,
+        render: render_hotplug_vif_bridge,
+    },
+];
+
+/// Write every binary-owned artifact into a rootfs tree. Shared by BOTH
+/// builders: `build_rootfs` bakes them at lift time, and build-dom0's
+/// repack refreshes them from the freshly-built binary via `emit-baked
+/// --into` (thread b93d0499 — the binary carries its own /init).
+pub fn write_binary_owned_artifacts(
+    workdir: &Path,
+    log: &impl Fn(&str, String),
+) -> Result<(), RootfsError> {
+    use std::os::unix::fs::PermissionsExt;
+    for a in BINARY_OWNED_ARTIFACTS {
+        let dst = workdir.join(a.path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| RootfsError::Step {
+                step: "mkdir for baked artifact",
+                detail: format!("{}: {e}", parent.display()),
+            })?;
+        }
+        std::fs::write(&dst, a.render()).map_err(|e| RootfsError::Step {
+            step: "write baked artifact",
+            detail: format!("{}: {e}", dst.display()),
+        })?;
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(a.mode)).map_err(
+            |e| RootfsError::Step {
+                step: "chmod baked artifact",
+                detail: format!("{}: {e}", dst.display()),
+            },
+        )?;
+    }
+    log("bake", format!(
+        "→ {} binary-owned artifact(s): {}",
+        BINARY_OWNED_ARTIFACTS.len(),
+        BINARY_OWNED_ARTIFACTS.iter().map(|a| a.name).collect::<Vec<_>>().join(", "),
+    ));
+    Ok(())
+}
+
 const DOM0_SEED_MODULES: &[&str] = &[
     // storage + root fs
     "nvme", "nvme_core", "sd_mod", "ext4",
@@ -2270,23 +2419,17 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     set_executable(&dst_bin)?;
     log("bake", format!("→ {}", dst_bin.display()));
 
-    // 4. /init script.
-    let init = spec.workdir.join("init");
-    std::fs::write(&init, render_init_script()).map_err(|e| RootfsError::Step {
-        step: "write /init", detail: e.to_string(),
-    })?;
-    set_executable(&init)?;
-    log("bake", format!("→ {}", init.display()));
+    // 4. The binary-owned artifacts: /init + every RA script this binary
+    // renders from its own compile-time constants. One writer, shared with
+    // build-dom0's repack refresh — see BINARY_OWNED_ARTIFACTS for why the
+    // set is a registry instead of scattered writes (thread b93d0499).
+    write_binary_owned_artifacts(&spec.workdir, &log)?;
 
     // 5. Manifests.
     let etc_dir = spec.workdir.join("etc/rotten-apple");
     std::fs::create_dir_all(&etc_dir).map_err(|e| RootfsError::Step {
         step: "mkdir /etc/rotten-apple", detail: e.to_string(),
     })?;
-    std::fs::write(etc_dir.join("active.toml"), render_active_manifest_for_dom0())
-        .map_err(|e| RootfsError::Step {
-            step: "write active.toml", detail: e.to_string(),
-        })?;
     std::fs::write(
         etc_dir.join(USER_DESKTOP_MANIFEST_FILENAME),
         &spec.user_desktop_manifest,
@@ -2352,61 +2495,11 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         log("bake", format!("census.json → {}/", etc_dir.display()));
     }
     log("bake", format!(
-        "→ {}/active.toml + {} + {}",
+        "→ {}/{} + {}",
         etc_dir.display(),
         USER_DESKTOP_MANIFEST_FILENAME,
         USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
     ));
-
-    // 5b. The signing trust root. Embedded at COMPILE time from the repo's
-    // release-signing/allowed_signers, so the pinned keys travel inside the
-    // lift binary itself — tampering with the trust root means rebuilding
-    // the binary, not editing a file the lift happens to read. dom0's stage
-    // gate (staging::authorize → signing::verify_file_pure) verifies against
-    // this copy. Empty/comment-only = verification stays inert (see
-    // crates/signing docs).
-    std::fs::write(
-        etc_dir.join("allowed_signers"),
-        include_str!("../../../release-signing/allowed_signers"),
-    )
-    .map_err(|e| RootfsError::Step {
-        step: "write allowed_signers", detail: e.to_string(),
-    })?;
-    log("bake", format!("→ {}/allowed_signers (stage-gate trust root)", etc_dir.display()));
-
-    // 5c-ter. wpa-action.sh — wpa_cli's event hook: dhclient bounced the
-    // moment association lands (see the /init uplink block rationale).
-    std::fs::write(etc_dir.join("console-log-cap.sh"), CONSOLE_LOG_CAP_SH).map_err(|e| {
-        RootfsError::Step { step: "write console-log-cap.sh", detail: e.to_string() }
-    })?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            etc_dir.join("console-log-cap.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .map_err(|e| RootfsError::Step {
-            step: "chmod console-log-cap.sh", detail: e.to_string(),
-        })?;
-    }
-    log("bake", format!(
-        "→ {}/console-log-cap.sh (bounds xenconsoled's unrotated console logs)",
-        etc_dir.display()));
-
-    std::fs::write(etc_dir.join("wpa-action.sh"), WPA_ACTION_SH).map_err(|e| {
-        RootfsError::Step { step: "write wpa-action.sh", detail: e.to_string() }
-    })?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            etc_dir.join("wpa-action.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .map_err(|e| RootfsError::Step {
-            step: "chmod wpa-action.sh", detail: e.to_string(),
-        })?;
-    }
-    log("bake", format!("→ {}/wpa-action.sh (association → dhclient hook)", etc_dir.display()));
 
     // 5c-bis. wifi-modules — everything /init must modprobe explicitly
     // before the supplicant, one per line (see wifi_runtime_modules).
@@ -2453,27 +2546,8 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         log("bake", "no known WiFi networks harvested — wpa_supplicant.conf not written".to_string());
     }
 
-    // 5c. Xen hotplug scripts — REPLACE the distro's. The stock
-    // /etc/xen/scripts/block and vif-bridge are #!/bin/bash scripts built
-    // for a udev-ful distro dom0; in this busybox rootfs they HANG (no
-    // bash — busybox sh limps partway into block-common.sh and blocks),
-    // libxl's async_exec times out per disk, and every domain create dies
-    // "unable to add disk devices" after ~120s of silence (sim, 2026-07-14).
-    // For phy disks and bridge vifs the scripts' real job is tiny: resolve
-    // the device, write physical-device, flip hotplug-status to connected
-    // (the node libxl actually watches). Do exactly that, in ash.
-    let xen_scripts = spec.workdir.join("etc/xen/scripts");
-    std::fs::create_dir_all(&xen_scripts).map_err(|e| RootfsError::Step {
-        step: "mkdir /etc/xen/scripts", detail: e.to_string(),
-    })?;
-    for (name, body) in [("block", HOTPLUG_BLOCK_SH), ("vif-bridge", HOTPLUG_VIF_BRIDGE_SH)] {
-        let p = xen_scripts.join(name);
-        std::fs::write(&p, body).map_err(|e| RootfsError::Step {
-            step: "write xen hotplug script", detail: format!("{name}: {e}"),
-        })?;
-        set_executable(&p)?;
-    }
-    log("bake", format!("→ {}/block + vif-bridge (busybox-native, distro scripts replaced)", xen_scripts.display()));
+    // 5c. Xen hotplug scripts: written with the binary-owned artifacts in
+    // step 4 (they replace the distro's bash scripts — see the registry).
 
     // 5b. SSH authorized_keys — the user reaches dom0 from inside the
     // user-desktop guest via dropbear once iGPU passthrough makes the
@@ -2600,6 +2674,42 @@ mod tests {
                  a file nobody can see and frees nothing");
         assert!(CONSOLE_LOG_CAP_SH.contains("CAP="),
                 "the cap must be an explicit bound");
+    }
+
+    #[test]
+    fn binary_owned_artifacts_write_as_one_set_with_their_declared_modes() {
+        // Thread b93d0499: an /init fix rode a candidate's binary while
+        // the /init that starts it stayed old, because the repack could
+        // only swap the binary. The registry is the fix — both builders
+        // write the SAME set through one function, so a script can never
+        // again be baked by the lift and forgotten by the repack.
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut names: Vec<&str> = BINARY_OWNED_ARTIFACTS.iter().map(|a| a.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), BINARY_OWNED_ARTIFACTS.len(), "names must be unique");
+
+        let t = std::env::temp_dir().join(format!("ra-baked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let log = |_: &str, _: String| {};
+        write_binary_owned_artifacts(&t, &log).unwrap();
+
+        for a in BINARY_OWNED_ARTIFACTS {
+            let p = t.join(a.path);
+            let meta = std::fs::metadata(&p)
+                .unwrap_or_else(|e| panic!("{} must be written: {e}", a.path));
+            assert_eq!(meta.permissions().mode() & 0o777, a.mode,
+                       "{} mode must match its declaration", a.path);
+            assert!(meta.len() > 0, "{} must not be empty", a.path);
+        }
+        // The one that started it all: /init must be the binary's own
+        // rendering, executable, and it must start the console cap.
+        let init = std::fs::read_to_string(t.join("init")).unwrap();
+        assert_eq!(init, render_init_script());
+        assert!(init.contains("console-log-cap.sh"));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

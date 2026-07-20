@@ -221,6 +221,22 @@ enum Commands {
         full: bool,
     },
 
+    /// Emit the binary-owned baked artifacts: /init and the RA scripts this
+    /// binary renders from its own compile-time constants. Plumbing for
+    /// build-dom0's repack — the BAKED binary emits its own boot files, so
+    /// the binary and /init are versioned together by construction and can
+    /// never skew (thread b93d0499).
+    EmitBaked {
+        /// Artifact name to print on stdout (see --list for the names).
+        name: Option<String>,
+        /// List the artifacts: name, tree path, mode.
+        #[arg(long)]
+        list: bool,
+        /// Write ALL artifacts into a rootfs tree rooted at this directory.
+        #[arg(long, value_name = "DIR")]
+        into: Option<PathBuf>,
+    },
+
     /// Seal a SHA256SUMS with the master key — the mudra-shaped signer for
     /// dev-from-inside (#20). Shells to `ssh-keygen -Y sign` under the
     /// rotten-apple-stage namespace; never holds key material, and the one
@@ -545,6 +561,7 @@ fn main() -> ExitCode {
             submit::cmd_submit(assets, kind, label, device, sig, clean),
         Commands::BuildDom0 { from, binary, out, full } =>
             build_dom0::cmd_build_dom0(from, binary, out, full),
+        Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
         Commands::Seal { sums, namespace, key } => submit::cmd_seal(sums, namespace, key),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
@@ -1273,6 +1290,46 @@ fn cmd_emit_init(path: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `emit-baked`: print or write the binary-owned artifacts — the boot
+/// files this binary renders from its own compile-time constants. The
+/// repack path invokes this on the BAKED binary so /init and the RA
+/// scripts always come from the binary that ships (thread b93d0499).
+fn cmd_emit_baked(name: Option<String>, list: bool, into: Option<PathBuf>) -> ExitCode {
+    use rotten_apple_bootstrapper::thin_dom0_rootfs::{
+        write_binary_owned_artifacts, BINARY_OWNED_ARTIFACTS,
+    };
+    if list {
+        for a in BINARY_OWNED_ARTIFACTS {
+            println!("{}\t/{}\t{:o}", a.name, a.path, a.mode);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Some(dir) = into {
+        let log = |step: &str, msg: String| eprintln!("    [emit/{step}] {msg}");
+        return match write_binary_owned_artifacts(&dir, &log) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("emit-baked: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(n) = name {
+        return match BINARY_OWNED_ARTIFACTS.iter().find(|a| a.name == n) {
+            Some(a) => {
+                print!("{}", a.render());
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("emit-baked: no artifact named {n:?} (try --list)");
+                ExitCode::from(2)
+            }
+        };
+    }
+    eprintln!("emit-baked: pass an artifact name, --list, or --into DIR");
+    ExitCode::from(2)
 }
 
 fn cmd_manifest_validate(path: &PathBuf) -> ExitCode {

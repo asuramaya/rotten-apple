@@ -52,6 +52,11 @@ pub const STAGING_LOG: &str = "/var/lib/rotten-apple/log/staging.log";
 /// never implicitly mounts loop devices.
 const DOM0_MARKER: &str = "/esp/EFI/xen/xen.efi";
 
+/// Cockpit bookkeeping beside a pending candidate: touched on a successful
+/// promote (auto or [a]) so neither path re-promotes what already went
+/// live. Dot-named, so it is invisible to the manifest/asset machinery.
+const PROMOTED_MARKER: &str = ".promoted";
+
 /// One pending candidate as the panel shows it.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -59,6 +64,8 @@ pub struct Entry {
     /// Whether a courier'd/dropped signature is already sitting beside the
     /// staged candidate (authorize consumes it from there).
     pub has_sig: bool,
+    /// Whether this candidate already promoted (marker present).
+    pub promoted: bool,
 }
 
 fn staging() -> Staging {
@@ -134,8 +141,10 @@ pub fn list_pending() -> Vec<Entry> {
         .unwrap_or_default()
         .into_iter()
         .map(|cand| {
-            let has_sig = Path::new(PENDING_ROOT).join(&cand.id).join(SIG).is_file();
-            Entry { cand, has_sig }
+            let dir = Path::new(PENDING_ROOT).join(&cand.id);
+            let has_sig = dir.join(SIG).is_file();
+            let promoted = dir.join(PROMOTED_MARKER).is_file();
+            Entry { cand, has_sig, promoted }
         })
         .collect();
     v.sort_by(|a, b| a.cand.id.cmp(&b.cand.id));
@@ -143,29 +152,146 @@ pub fn list_pending() -> Vec<Entry> {
 }
 
 /// Verify + promote one candidate. Returns the note for the panel (also
-/// logged). Fail-closed at every branch except a verified signature.
-pub fn authorize_entry(id: &str) -> String {
+/// logged) and whether the promote actually happened. Fail-closed at
+/// every branch except a verified signature.
+pub fn authorize_entry(id: &str) -> (String, bool) {
     let sig = Path::new(PENDING_ROOT).join(id).join(SIG);
-    let note = if !sig.is_file() {
-        format!(
-            "{id}: no signature — sign the staged SHA256SUMS under the \
-             rotten-apple-stage namespace and place it at {}",
-            sig.display()
+    let (note, promoted) = if !sig.is_file() {
+        (
+            format!(
+                "{id}: no signature — sign the staged SHA256SUMS under the \
+                 rotten-apple-stage namespace and place it at {}",
+                sig.display()
+            ),
+            false,
         )
     } else {
         match staging().authorize(id, &sig, Path::new(ALLOWED_SIGNERS)) {
-            Ok(Verdict::Verified { signer }) => {
-                format!("{id}: AUTHORIZED — promoted to {LIVE_ROOT} ({signer})")
-            }
-            Ok(Verdict::NoSignersPinned) => format!(
-                "{id}: trust root empty ({ALLOWED_SIGNERS}) — stage gate inert, \
-                 nothing promoted"
+            Ok(Verdict::Verified { signer }) => (
+                format!("{id}: AUTHORIZED — promoted to {LIVE_ROOT} ({signer})"),
+                true,
             ),
-            Err(e) => format!("{id}: REFUSED — {e}"),
+            Ok(Verdict::NoSignersPinned) => (
+                format!(
+                    "{id}: trust root empty ({ALLOWED_SIGNERS}) — stage gate inert, \
+                     nothing promoted"
+                ),
+                false,
+            ),
+            Err(e) => (format!("{id}: REFUSED — {e}"), false),
         }
     };
+    if promoted {
+        mark_promoted(id);
+    }
     log_line(&note);
-    note
+    (note, promoted)
+}
+
+fn mark_promoted(id: &str) {
+    let _ = std::fs::write(
+        Path::new(PENDING_ROOT).join(id).join(PROMOTED_MARKER),
+        b"",
+    );
+}
+
+/// What one background staging pass did.
+#[derive(Debug, Default)]
+pub struct AutoPass {
+    /// Panel-worthy notes (new stagings, refusals, promotes). Empty on the
+    /// overwhelmingly common nothing-happened pass — and only events are
+    /// logged, because a 20s-cadence "nothing happened" line would turn
+    /// staging.log into the next unrotated console log.
+    pub notes: Vec<String>,
+    /// A candidate that went live THIS pass — the banner + toast trigger.
+    pub promoted: Option<String>,
+    /// False when the outbox mount failed (the caller backs off).
+    pub outbox_ok: bool,
+}
+
+/// The background pass that makes the operator's signature the LAST human
+/// act (their ask, 2026-07-20: console-only, every extra rune is an error
+/// budget): rescan the outbox, then verify-and-promote any pending
+/// candidate whose signature arrived — by outbox sidecar or dropbear
+/// courier alike. The signature IS the authorization (trust posture
+/// 5e83f0b6: the hardware key gates what boots, a keypress gates nothing)
+/// — [a] remains as the manual path, this just stops demanding it.
+///
+/// `attempted` remembers signatures that already failed verification
+/// (keyed by candidate id, valued by a hash of the sig bytes) so a bad
+/// signature is refused ONCE, not re-verified every pass forever; a fixed
+/// signature (different bytes) retries immediately.
+pub fn auto_pass(attempted: &mut std::collections::HashMap<String, u64>) -> AutoPass {
+    let mut out = AutoPass { outbox_ok: true, ..Default::default() };
+    // Same gate as startup_scan: never mount loop devices on a dev box.
+    if !Path::new(DOM0_MARKER).is_file() {
+        return out;
+    }
+
+    // Ingest whatever the guest committed (or signed) since last pass.
+    match mount_outbox() {
+        Ok(Some(mnt)) => {
+            if let Ok(results) = staging().scan_outbox(&mnt) {
+                for (label, r) in results {
+                    match r {
+                        // Staging is idempotent by content id; only report
+                        // arrivals the pending area didn't already hold in
+                        // this exact shape (sig included).
+                        Ok(_) => {}
+                        Err(e) => out.notes.push(format!("outbox '{label}': REFUSED — {e}")),
+                    }
+                }
+            }
+            umount_outbox();
+        }
+        Ok(None) => {} // no outbox on this machine — quietly done
+        Err(e) => {
+            out.outbox_ok = false;
+            out.notes.push(format!("outbox mount failed: {e}"));
+        }
+    }
+
+    for e in list_pending() {
+        if !e.has_sig || e.promoted {
+            continue;
+        }
+        let id = e.cand.id.clone();
+        let sig_path = Path::new(PENDING_ROOT).join(&id).join(SIG);
+        let sig_fp = match std::fs::read(&sig_path) {
+            Ok(bytes) => fingerprint(&bytes),
+            Err(_) => continue,
+        };
+        if attempted.get(&id) == Some(&sig_fp) {
+            continue; // this exact signature already failed — don't spin
+        }
+
+        // The boot that already runs this candidate: mark, never
+        // re-announce. (The guest's outbox keeps the candidate until its
+        // next `submit --clean`, so every boot re-stages it.)
+        if staging().assets_match_live(&id).unwrap_or(false) {
+            mark_promoted(&id);
+            log_line(&format!("{id}: already live — marked promoted, nothing to do"));
+            continue;
+        }
+
+        let (note, promoted) = authorize_entry(&id);
+        out.notes.push(note);
+        if promoted {
+            out.promoted = Some(id);
+        } else {
+            attempted.insert(id, sig_fp);
+        }
+    }
+    out
+}
+
+/// Change-detection hash of signature bytes (not security — verification
+/// is the security; this only answers "same sig we already refused?").
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 /// Drop one pending candidate.
@@ -244,7 +370,12 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
     }
     for (i, e) in entries.iter().enumerate().skip(top).take(visible) {
         let marker = if i == selected { "▸ " } else { "  " };
-        let sig_span = if e.has_sig {
+        let sig_span = if e.promoted {
+            Span::styled(
+                "promoted ✓",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            )
+        } else if e.has_sig {
             Span::styled("signed", Style::default().fg(Color::Green))
         } else {
             Span::styled("no signature", dim)
@@ -276,10 +407,16 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
                 dim,
             )));
         }
-        if !e.has_sig {
+        if e.promoted {
+            lines.push(Line::from(Span::styled(
+                "      live on the ESP — the next boot runs it".to_string(),
+                Style::default().fg(Color::Green),
+            )));
+        } else if !e.has_sig {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "      awaiting signature at pending/{}/{SIG}",
+                    "      awaiting signature — in the guest: sudo rotten-apple seal \
+                     (pending/{}/{SIG})",
                     e.cand.id
                 ),
                 Style::default().fg(Color::Yellow),

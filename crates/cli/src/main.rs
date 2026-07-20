@@ -237,16 +237,19 @@ enum Commands {
         into: Option<PathBuf>,
     },
 
-    /// Seal a SHA256SUMS with the master key — the mudra-shaped signer for
+    /// Seal a candidate with the master key — the mudra-shaped signer for
     /// dev-from-inside (#20). Shells to `ssh-keygen -Y sign` under the
     /// rotten-apple-stage namespace; never holds key material, and the one
-    /// act it will not do is the touch (that is the operator's hand). Run
-    /// it wherever the key and ssh-keygen meet: bare metal, or inside the
-    /// guest once dom0 usbip-exports the YubiKey. Writes SHA256SUMS.sig.
+    /// act it will not do is the touch (that is the operator's hand).
+    /// With NO argument (the console flow): finds the committed candidate
+    /// in the outbox and signs its SHA256SUMS in place — one command, one
+    /// touch, dom0 promotes on its next scan. Run as `sudo rotten-apple
+    /// seal` (the mount needs root; the key still resolves to YOUR home).
     Seal {
-        /// The SHA256SUMS to sign (submit prints its path). The signature
-        /// is written beside it as SHA256SUMS.sig.
-        sums: PathBuf,
+        /// A specific SHA256SUMS to sign (the courier/mudra-desk flow —
+        /// the .sig lands beside it, delivery is yours). Omit to seal the
+        /// candidate waiting in the outbox in place.
+        sums: Option<PathBuf>,
         /// SSHSIG namespace. Default rotten-apple-stage (the boot-asset
         /// gate); rotten-apple-release for distribution artifacts.
         #[arg(long, default_value = rotten_apple_signing::NS_STAGE)]
@@ -256,6 +259,9 @@ enum Commands {
         /// overridable by MUDRA_SIGN_KEY for parity with the mudra desk.
         #[arg(long)]
         key: Option<PathBuf>,
+        /// Candidate label, only needed when the outbox holds several.
+        #[arg(long)]
+        label: Option<String>,
     },
 
     /// Operate on profile manifests.
@@ -562,7 +568,8 @@ fn main() -> ExitCode {
         Commands::BuildDom0 { from, binary, out, full } =>
             build_dom0::cmd_build_dom0(from, binary, out, full),
         Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
-        Commands::Seal { sums, namespace, key } => submit::cmd_seal(sums, namespace, key),
+        Commands::Seal { sums, namespace, key, label } =>
+            submit::cmd_seal(sums, namespace, key, label),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

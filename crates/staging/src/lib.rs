@@ -257,6 +257,24 @@ impl Staging {
         Ok(cand)
     }
 
+    /// Are this pending candidate's assets ALREADY the live ones, byte for
+    /// byte? True only when every asset named in its `SHA256SUMS` hashes
+    /// identically at the live root. The cockpit's auto-promote uses this
+    /// to stay quiet across a reboot: the guest's outbox still holds the
+    /// promoted candidate until its next `submit --clean`, and while
+    /// re-promoting identical bytes is harmless, re-announcing "reboot
+    /// when ready" on the boot that already runs them is a lie.
+    pub fn assets_match_live(&self, id: &str) -> Result<bool, StageError> {
+        let cand = self.get(id)?;
+        for (name, want) in &cand.assets {
+            let live = self.live_root.join(name);
+            if !live.is_file() || &sha256_file(&live)? != want {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Scan a read-only mount of the guest's outbox and [`Staging::stage`]
     /// every COMMITTED candidate found under `candidates/`. Returns one
     /// `(label, result)` per committed candidate dir — a bad candidate is
@@ -690,5 +708,31 @@ mod tests {
         st.reject(&c.id).unwrap();
         assert!(st.list().unwrap().is_empty());
         assert!(matches!(st.get(&c.id), Err(StageError::NotFound(_))));
+    }
+
+    #[test]
+    fn assets_match_live_tells_a_promoted_candidate_from_a_new_one() {
+        // The auto-promote's silence-after-reboot guard: on the boot that
+        // already runs the candidate, it must read as "already live" — not
+        // re-announce "reboot when ready". Any byte of difference (or a
+        // missing live asset) must read as NOT live.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("initrd.cpio.gz", b"rootfs-v2"), ("vmlinuz", b"kernel")]);
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let c = st.stage(&src, "dom0-core").unwrap();
+
+        // Nothing live yet.
+        assert!(!st.assets_match_live(&c.id).unwrap());
+        // One asset live, one missing: still not live.
+        std::fs::create_dir_all(tmp.path().join("live")).unwrap();
+        std::fs::write(tmp.path().join("live/vmlinuz"), b"kernel").unwrap();
+        assert!(!st.assets_match_live(&c.id).unwrap());
+        // All assets live but one differs: not live.
+        std::fs::write(tmp.path().join("live/initrd.cpio.gz"), b"rootfs-v1").unwrap();
+        assert!(!st.assets_match_live(&c.id).unwrap());
+        // Byte-identical: live.
+        std::fs::write(tmp.path().join("live/initrd.cpio.gz"), b"rootfs-v2").unwrap();
+        assert!(st.assets_match_live(&c.id).unwrap());
     }
 }

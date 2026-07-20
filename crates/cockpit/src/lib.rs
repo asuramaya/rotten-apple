@@ -761,6 +761,37 @@ fn run_active(
             }
         }
 
+        // Background staging pass: rescan the outbox and promote anything
+        // whose signature arrived. This is what reduces the dev loop's
+        // human surface to the touch itself — seal in the guest, and the
+        // promote happens here without another keypress (operator ask,
+        // 2026-07-20). Runs on the UI thread like the [S] scan does; the
+        // backoff keeps a failing mount from stalling the UI every pass.
+        if Instant::now() >= state.staging_next_pass {
+            let pass = staging_panel::auto_pass(&mut state.staging_attempted);
+            state.staging_backoff_secs = if pass.outbox_ok {
+                20
+            } else {
+                (state.staging_backoff_secs * 2).min(300)
+            };
+            state.staging_next_pass = Instant::now()
+                + std::time::Duration::from_secs(state.staging_backoff_secs);
+            if let Some(id) = &pass.promoted {
+                state.staging_promoted_banner = Some(id.clone());
+                state.toast = Some((Instant::now(),
+                    format!("boot assets {id} verified + promoted — reboot when ready"),
+                    ToastKind::Info));
+            }
+            // A pass that did something refreshes an open staging panel.
+            if !pass.notes.is_empty()
+                && let Mode::StagingPanel { entries, notes, selected } = &mut state.mode
+            {
+                notes.extend(pass.notes);
+                *entries = staging_panel::list_pending();
+                *selected = (*selected).min(entries.len().saturating_sub(1));
+            }
+        }
+
         terminal.draw(|f| render(f, &mut state))?;
 
         if state.should_quit { break }
@@ -2312,6 +2343,20 @@ struct State {
     /// wrong in words rather than leaving the user to decode `rc=-6` out of
     /// the event log.
     last_create_error: Option<String>,
+    /// When the next background staging pass runs (outbox rescan +
+    /// verify-and-promote of anything signed). The pass is what makes the
+    /// operator's signature the LAST human act in the dev loop.
+    staging_next_pass: Instant,
+    /// Backoff for the staging pass: 20s while healthy, doubling to 5min
+    /// when the outbox mount fails (a hung mount would otherwise stall
+    /// the UI thread every pass).
+    staging_backoff_secs: u64,
+    /// Signatures that already failed verification, so a bad sig is
+    /// refused once instead of re-verified every pass.
+    staging_attempted: std::collections::HashMap<String, u64>,
+    /// A candidate promoted THIS boot — the status band shows it until
+    /// the reboot that consumes it.
+    staging_promoted_banner: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2799,6 +2844,13 @@ impl State {
             desktop_autolaunch: None,
             primary_guest,
             last_create_error: None,
+            // First pass shortly after boot settles: the startup scan
+            // already ingested candidates, this pass promotes any that
+            // arrived signed (or gets marked already-live after a reboot).
+            staging_next_pass: Instant::now() + std::time::Duration::from_secs(15),
+            staging_backoff_secs: 20,
+            staging_attempted: std::collections::HashMap::new(),
+            staging_promoted_banner: None,
         }
     }
 
@@ -2975,7 +3027,11 @@ impl State {
                         // staging; this arm only refreshes the view.
                         if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
                             let mut notes = std::mem::take(notes);
-                            notes.push(staging_panel::authorize_entry(&id));
+                            let (note, promoted) = staging_panel::authorize_entry(&id);
+                            notes.push(note);
+                            if promoted {
+                                self.staging_promoted_banner = Some(id);
+                            }
                             let entries = staging_panel::list_pending();
                             let selected = (*selected).min(entries.len().saturating_sub(1));
                             self.mode = Mode::StagingPanel { entries, notes, selected };
@@ -4093,6 +4149,19 @@ fn guidance(state: &State) -> Guidance {
             action: Some("press any key to stay here instead".into()),
             detail: None,
             tone: GuidanceTone::Working,
+        };
+    }
+    // New boot assets went live this session: the one fact that outranks
+    // guest narration, because the machine the operator is looking at is
+    // no longer the machine the next boot runs. Cleared only by that boot.
+    if let Some(id) = &state.staging_promoted_banner {
+        return Guidance {
+            headline: format!("New boot assets promoted ({id})."),
+            action: Some("reboot when ready — the next boot runs them".into()),
+            detail: Some("signature verified against the pinned master keys; \
+                          the recovery entry and bare-metal Ubuntu remain \
+                          untouched ([S] shows the candidate)".into()),
+            tone: GuidanceTone::Ready,
         };
     }
 

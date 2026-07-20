@@ -63,33 +63,44 @@ pub fn cmd_submit(
     }
 
     let device = device.unwrap_or_else(|| PathBuf::from(OUTBOX_BY_LABEL));
-    if !device.exists() {
-        eprintln!("submit: outbox device not found at {}.", device.display());
-        eprintln!("Are you inside the rotten-apple guest, with the outbox disk");
-        eprintln!("attached? (dom0 binds <esp>/rotten-apple/outbox.img and the");
-        eprintln!("manifest hands it to this guest; a lift older than #20 has");
-        eprintln!("no outbox — re-lift first.) Override with --device.");
+    if let Err(e) = mount_outbox_rw(&device) {
+        eprintln!("submit: {e}");
         return ExitCode::from(2);
     }
+    // From here on, always unmount on the way out.
+    let code = submit_mounted(&assets, &names, &kind, label, sig, clean);
+    umount_outbox();
+    code
+}
 
-    if let Err(e) = std::fs::create_dir_all(MNT) {
-        eprintln!("submit: mkdir {MNT}: {e}");
-        return ExitCode::from(2);
+/// Mount the outbox device rw at [`MNT`]. The error text explains the
+/// most common cause (not inside the guest / pre-#20 lift).
+fn mount_outbox_rw(device: &Path) -> Result<(), String> {
+    if !device.exists() {
+        return Err(format!(
+            "outbox device not found at {}.\n\
+             Are you inside the rotten-apple guest, with the outbox disk\n\
+             attached? (dom0 binds <esp>/rotten-apple/outbox.img and the\n\
+             manifest hands it to this guest; a lift older than #20 has\n\
+             no outbox — re-lift first.) Override with --device.",
+            device.display()
+        ));
     }
+    std::fs::create_dir_all(MNT).map_err(|e| format!("mkdir {MNT}: {e}"))?;
     let mounted = Command::new("mount")
-        .arg(&device)
+        .arg(device)
         .arg(MNT)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !mounted {
-        eprintln!("submit: mount {} at {MNT} failed.", device.display());
-        return ExitCode::from(2);
+        return Err(format!("mount {} at {MNT} failed.", device.display()));
     }
-    // From here on, always unmount on the way out.
-    let code = submit_mounted(&assets, &names, &kind, label, sig, clean);
+    Ok(())
+}
+
+fn umount_outbox() {
     let _ = Command::new("umount").arg(MNT).output();
-    code
 }
 
 fn submit_mounted(
@@ -182,17 +193,16 @@ fn submit_mounted(
     print!("{sums}");
     if sig.is_some() {
         println!("signature: included (SHA256SUMS.sig rides with the candidate)");
+        println!("dom0 verifies and promotes it on its next outbox scan.");
     } else {
         println!();
-        println!("no signature included. To authorize the promote, sign the");
-        println!("SHA256SUMS above with the master key under rotten-apple-stage");
-        println!("(on a machine where key + ssh-keygen meet):");
-        println!("  ssh-keygen -Y sign -n rotten-apple-stage -f <key-handle> SHA256SUMS");
-        println!("then deliver SHA256SUMS.sig to dom0 at");
-        println!("  /var/lib/rotten-apple/staging/pending/{id}/SHA256SUMS.sig");
-        println!("(dropbear at 10.42.0.1), or resubmit with --sig.");
+        println!("no signature yet. One rune finishes it:");
+        println!("  sudo rotten-apple seal        # PIN + touch; signs in place");
+        println!("dom0 then verifies and promotes on its next outbox scan.");
+        println!("(Manual fallback: sign SHA256SUMS under rotten-apple-stage and");
+        println!(" deliver it to /var/lib/rotten-apple/staging/pending/{id}/,");
+        println!(" or at the cockpit press [S] then [a].)");
     }
-    println!("At the dom0 cockpit: [S] scan → select {id} → [a] authorize.");
     let _ = std::io::stdout().flush();
     ExitCode::SUCCESS
 }
@@ -200,27 +210,33 @@ fn submit_mounted(
 /// `rotten-apple seal` — the mudra-shaped signer for dev-from-inside.
 ///
 /// Signs a candidate's SHA256SUMS with the master key under the
-/// rotten-apple-stage namespace, producing SHA256SUMS.sig for the outbox.
-/// Delegates the crypto to the signing crate's seal (which shells to
-/// ssh-keygen -Y sign against the FIDO2-resident key) — this function is
-/// only resolution, the touch prompt, and next-step guidance.
-pub fn cmd_seal(sums: PathBuf, namespace: String, key: Option<PathBuf>) -> ExitCode {
-    use rotten_apple_signing::sign::{seal, SealError, SealRequest};
-
+/// rotten-apple-stage namespace, producing SHA256SUMS.sig. Delegates the
+/// crypto to the signing crate's seal (which shells to ssh-keygen -Y sign
+/// against the FIDO2-resident key) — this function is only resolution,
+/// the touch prompt, and next-step guidance.
+///
+/// TWO modes:
+/// - **zero-arg** (the console flow, one rune): find the committed
+///   candidate in the outbox, sign its SHA256SUMS IN PLACE, fsync. The
+///   signature rides the candidate; dom0's next scan verifies and
+///   promotes. Needs sudo for the mount — key discovery still resolves
+///   the INVOKING user's home, not root's.
+/// - **explicit path**: sign that file, then courier the .sig yourself
+///   (the mudra-desk / bare-metal case).
+pub fn cmd_seal(
+    sums: Option<PathBuf>,
+    namespace: String,
+    key: Option<PathBuf>,
+    label: Option<String>,
+) -> ExitCode {
     // Key handle: --key, else MUDRA_SIGN_KEY (parity with the mudra desk),
-    // else the canonical fleet home's first handle.
+    // else the canonical fleet home's first handle — resolved for the
+    // human who typed sudo, not for root.
     let key_handle = key
         .or_else(|| std::env::var_os("MUDRA_SIGN_KEY").map(PathBuf::from))
         .unwrap_or_else(|| {
-            rotten_apple_signing::enroll::default_key_home()
-                .join(format!("{}_1", rotten_apple_signing::enroll::KEY_STEM))
+            invoker_key_home().join(format!("{}_1", rotten_apple_signing::enroll::KEY_STEM))
         });
-
-    if !sums.is_file() {
-        eprintln!("seal: no such file: {}", sums.display());
-        eprintln!("Pass the SHA256SUMS a `submit` (or `build-dom0`) produced.");
-        return ExitCode::from(2);
-    }
     if !key_handle.is_file() {
         eprintln!("seal: signing key not found at {}.", key_handle.display());
         eprintln!("This machine cannot reach the master key. Either:");
@@ -230,39 +246,188 @@ pub fn cmd_seal(sums: PathBuf, namespace: String, key: Option<PathBuf>) -> ExitC
         return ExitCode::from(2);
     }
 
-    let req = SealRequest {
-        key_handle: key_handle.clone(),
-        namespace: namespace.clone(),
-        message: sums.clone(),
+    match sums {
+        Some(path) => {
+            if !path.is_file() {
+                eprintln!("seal: no such file: {}", path.display());
+                eprintln!("Pass the SHA256SUMS a `submit` (or `build-dom0`) produced,");
+                eprintln!("or pass nothing to seal the candidate waiting in the outbox.");
+                return ExitCode::from(2);
+            }
+            match sign_one(&path, &namespace, &key_handle) {
+                Ok(sig) => {
+                    println!();
+                    println!("sealed: {}", sig.display());
+                    println!("Now ride it with the candidate:");
+                    println!("  sudo rotten-apple submit <assets…> --sig {}", sig.display());
+                    println!("(or drop the .sig at dom0's");
+                    println!("/var/lib/rotten-apple/staging/pending/<id>/ over dropbear.)");
+                    ExitCode::SUCCESS
+                }
+                Err(code) => code,
+            }
+        }
+        None => seal_outbox_candidate(&namespace, &key_handle, label),
+    }
+}
+
+/// The zero-arg flow: mount the outbox, find THE committed candidate,
+/// sign its SHA256SUMS where it lies, fsync, unmount. One command, one
+/// touch — everything else about the old flow (copying sums out,
+/// resubmitting with --sig) existed only because seal couldn't reach the
+/// outbox itself.
+fn seal_outbox_candidate(
+    namespace: &str,
+    key_handle: &Path,
+    label: Option<String>,
+) -> ExitCode {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("seal: reaching the outbox needs the mount — run: sudo rotten-apple seal");
+        return ExitCode::from(2);
+    }
+    let device = PathBuf::from(OUTBOX_BY_LABEL);
+    if let Err(e) = mount_outbox_rw(&device) {
+        eprintln!("seal: {e}");
+        return ExitCode::from(2);
+    }
+    let code = seal_mounted(namespace, key_handle, label);
+    umount_outbox();
+    code
+}
+
+fn seal_mounted(namespace: &str, key_handle: &Path, label: Option<String>) -> ExitCode {
+    let root = Path::new(MNT);
+    if !root.join(OUTBOX_MARKER).is_file() {
+        eprintln!("seal: mounted filesystem carries no outbox marker — refusing.");
+        return ExitCode::from(2);
+    }
+    let committed = find_committed_candidates(root);
+    let dir = match (committed.len(), &label) {
+        (0, _) => {
+            eprintln!("seal: no committed candidate in the outbox.");
+            eprintln!("Build and submit one first (build-dom0 prints the exact runes).");
+            return ExitCode::from(2);
+        }
+        (_, Some(want)) => match committed.iter().find(|(l, _)| l == want) {
+            Some((_, d)) => d.clone(),
+            None => {
+                eprintln!("seal: no committed candidate labelled {want:?}. Present:");
+                for (l, _) in &committed {
+                    eprintln!("  - {l}");
+                }
+                return ExitCode::from(2);
+            }
+        },
+        (1, None) => committed[0].1.clone(),
+        (n, None) => {
+            eprintln!("seal: {n} candidates in the outbox — pick one with --label:");
+            for (l, _) in &committed {
+                eprintln!("  - {l}");
+            }
+            return ExitCode::from(2);
+        }
     };
-    println!("==> sealing {} under {namespace}", sums.display());
+
+    let sums_path = dir.join(SUMS);
+    let sums = match std::fs::read_to_string(&sums_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("seal: read {}: {e}", sums_path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let id = candidate_id(&sums);
+    println!("==> candidate {id}");
+    print!("{sums}");
+
+    match sign_one(&sums_path, namespace, key_handle) {
+        Ok(_) => {}
+        Err(code) => return code,
+    }
+    // The signature must be durable BEFORE we report success — the whole
+    // point of signing in place is that there is no second delivery step
+    // to retry if this one tears.
+    if let Err(e) = sync_dir_tree(&dir) {
+        eprintln!("seal: fsync signature: {e}");
+        return ExitCode::from(2);
+    }
+
+    println!();
+    println!("sealed + delivered: the signature rides candidate {id}.");
+    println!("dom0 verifies and promotes it on its next outbox scan (~20s) —");
+    println!("the cockpit's status band announces the promote; reboot when ready.");
+    println!("(On a dom0 older than this feature: [S] rescan → [a] authorize.)");
+    ExitCode::SUCCESS
+}
+
+/// Sign one file under `namespace`, with the touch prompt. Returns the
+/// .sig path, or the exit code to bubble.
+fn sign_one(path: &Path, namespace: &str, key_handle: &Path) -> Result<PathBuf, ExitCode> {
+    use rotten_apple_signing::sign::{seal, SealRequest};
+    let req = SealRequest {
+        key_handle: key_handle.to_path_buf(),
+        namespace: namespace.to_string(),
+        message: path.to_path_buf(),
+    };
+    println!("==> sealing {} under {namespace}", path.display());
     println!("    key: {}", key_handle.display());
     let r = seal(&req, || {
         println!();
         println!("    👆 TOUCH YOUR KEY NOW");
         let _ = std::io::stdout().flush();
     });
-    match r {
-        Ok(sig) => {
-            println!();
-            println!("sealed: {}", sig.display());
-            println!("Now ride it with the candidate:");
-            println!("  sudo rotten-apple submit <assets…> --sig {}", sig.display());
-            println!("(or drop the .sig at dom0's");
-            println!("/var/lib/rotten-apple/staging/pending/<id>/ over dropbear.)");
-            ExitCode::SUCCESS
-        }
-        Err(e @ SealError::ToolMissing) => {
-            eprintln!();
-            eprintln!("seal: {e}");
-            ExitCode::from(3)
-        }
-        Err(e) => {
-            eprintln!();
-            eprintln!("seal: {e}");
-            ExitCode::from(3)
+    r.map_err(|e| {
+        eprintln!();
+        eprintln!("seal: {e}");
+        ExitCode::from(3)
+    })
+}
+
+/// Every committed candidate in a mounted outbox, as (label, dir).
+/// Uncommitted dirs (mid-write or torn) are invisible here exactly as
+/// they are to dom0's scan.
+fn find_committed_candidates(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root.join(OUTBOX_CANDIDATES)) {
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            if dir.is_dir() && dir.join(COMMIT).is_file() && dir.join(SUMS).is_file() {
+                out.push((ent.file_name().to_string_lossy().into_owned(), dir));
+            }
         }
     }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The key home of the human who invoked us: under sudo, $HOME says
+/// /root, but the master-key handles live in the OPERATOR's ~/.ssh —
+/// resolve SUDO_USER through /etc/passwd. Plain (non-sudo) runs keep the
+/// normal $HOME resolution.
+fn invoker_key_home() -> PathBuf {
+    if unsafe { libc::geteuid() } == 0
+        && let Some(user) = std::env::var_os("SUDO_USER")
+        && let Some(home) = passwd_home(
+            &user.to_string_lossy(),
+            &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
+        )
+    {
+        return PathBuf::from(home).join(".ssh/asuramaya-master");
+    }
+    rotten_apple_signing::enroll::default_key_home()
+}
+
+/// `user`'s home dir out of passwd(5) text. Hand-rolled for the same
+/// reason as build-dom0's lift-inputs scan: one field, a fixed format,
+/// no reason to link a crate for it.
+fn passwd_home(user: &str, passwd: &str) -> Option<String> {
+    for line in passwd.lines() {
+        let mut f = line.split(':');
+        if f.next() == Some(user) {
+            return f.nth(4).map(str::to_string); // skip pw,uid,gid,gecos
+        }
+    }
+    None
 }
 
 /// fsync every file in `dir`, then the directory itself.
@@ -273,4 +438,55 @@ fn sync_dir_tree(dir: &Path) -> std::io::Result<()> {
         }
     }
     std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_candidates_are_found_and_torn_ones_are_invisible() {
+        // seal's discovery must see exactly what dom0's scan would see:
+        // COMMIT is the one truth. A dir mid-write (no COMMIT) or without
+        // a manifest must be invisible — signing a torn candidate would
+        // waste the operator's touch on bytes dom0 will refuse.
+        let t = std::env::temp_dir().join(format!("ra-seal-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let mk = |label: &str, commit: bool, sums: bool| {
+            let d = t.join(OUTBOX_CANDIDATES).join(label);
+            std::fs::create_dir_all(&d).unwrap();
+            if sums {
+                std::fs::write(d.join(SUMS), "aa  x\n").unwrap();
+            }
+            if commit {
+                std::fs::write(d.join(COMMIT), "").unwrap();
+            }
+        };
+        mk("dom0-core", true, true);
+        mk("mid-write", false, true);
+        mk("no-manifest", true, false);
+
+        let found = find_committed_candidates(&t);
+        assert_eq!(
+            found.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["dom0-core"],
+        );
+        let _ = std::fs::remove_dir_all(&t);
+
+        // No candidates dir at all: empty, not an error.
+        assert!(find_committed_candidates(Path::new("/nonexistent-outbox")).is_empty());
+    }
+
+    #[test]
+    fn passwd_home_finds_the_sudo_users_home_not_roots() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+                      asuramaya:x:1000:1000:Asura Maya,,,:/home/asuramaya:/bin/bash\n";
+        assert_eq!(
+            passwd_home("asuramaya", passwd).as_deref(),
+            Some("/home/asuramaya")
+        );
+        assert_eq!(passwd_home("root", passwd).as_deref(), Some("/root"));
+        assert_eq!(passwd_home("nobody-here", passwd), None);
+    }
 }

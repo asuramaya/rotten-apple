@@ -1267,6 +1267,143 @@ priority = "background"
 "#)
 }
 
+/// Trees that arrive as HARD dependencies of packages ThinDom0 genuinely
+/// needs, but which are never EXECUTED — relative to the rootfs root.
+///
+/// A packaging dependency is an assertion about installability, not a
+/// statement about what runs. Measured on the 2026-07-20 image (evidence
+/// in ruling 875a51a8), the reverse-dep graph of its own dpkg database
+/// says:
+///
+/// - `udev` ← hard Depends of `xen-utils-common`
+/// - `systemd` ← hard Depends of `udev` (and `tpm-udev`, which swtpm pulled)
+/// - `python3` ← hard Depends of `xen-utils-4.20`
+///
+/// None can be dropped with `--include-recommends=no` (they are not
+/// Recommends) and none can be excluded from the install (apt would
+/// refuse). But ThinDom0 runs busybox init with hand-rolled sysfs
+/// coldplug, its xen hotplug scripts are `#!/bin/sh`, and it boots guests
+/// PVH direct-kernel — so no udev daemon, no systemd unit, and no python
+/// interpreter is ever invoked. `/init` even documents the rootfs as
+/// "python-less"; the packaging had quietly made that comment false.
+///
+/// Verified before removal: zero python shebangs under /init, /etc and
+/// /usr/local/bin. Measured saving: 170.5 MB → 142.9 MB compressed.
+///
+/// TRAP — `/usr/lib/udev` is NOT `libudev.so.1`. The tree here is rules
+/// and `hwdb.bin` (dead); the shared library lives in
+/// `/usr/lib/x86_64-linux-gnu` and IS needed — usbip links it, and usbip
+/// is the seal transport. Never widen this list to a bare "udev" glob.
+///
+/// Dropping python also removes `pygrub`, which forecloses booting a PV
+/// guest from a kernel inside its own disk image. That shape is unused by
+/// design (see the `bootloader` comment in the user-desktop manifest) —
+/// a deliberate door closed, not an accident.
+const DEAD_WEIGHT: &[&str] = &[
+    // python: 39 MB. Only consumers are pygrub + stream-conversion tools.
+    "usr/lib/python3.14",
+    "usr/lib/python3",
+    "usr/bin/python3.14",
+    "usr/bin/python3",
+    // systemd units/helpers: 6 MB. ThinDom0's init is busybox.
+    "usr/lib/systemd",
+    // udev rules + hwdb.bin: 23 MB. No udev daemon ever starts.
+    "usr/lib/udev",
+];
+
+/// Kernel-module subtrees to drop: drivers for hardware dom0 must never
+/// bind. The module closure is seeded with every module the HOST had
+/// loaded (runtime request_module pulls are invisible to modules.dep), so
+/// the host's GPU driver rides along — 25 MB of nvidia on this machine.
+/// dom0 drives the panel with the iGPU and the dGPU exists to be handed
+/// to a guest, so binding it in dom0 is not merely wasteful, it is wrong.
+const DEAD_MODULE_DIRS: &[&str] = &["nvidia", "nvidia-580-open", "nouveau", "amdgpu"];
+
+/// Delete [`DEAD_WEIGHT`] and [`DEAD_MODULE_DIRS`] from a staged rootfs.
+///
+/// Best-effort per entry: a tree that isn't there (different suite,
+/// different host GPU) is not an error. Leaves dpkg's database claiming
+/// these files exist — harmless, because dom0 never runs apt or dpkg; the
+/// image is fixed at build time.
+fn prune_dead_weight(
+    workdir: &Path,
+    log: &impl Fn(&str, String),
+) -> Result<(), RootfsError> {
+    let mut freed_kb: u64 = 0;
+    let mut pruned: Vec<String> = Vec::new();
+
+    let drop_tree = |rel: &str, freed_kb: &mut u64, pruned: &mut Vec<String>| {
+        let p = workdir.join(rel);
+        if !p.exists() {
+            return;
+        }
+        *freed_kb += du_kb(&p);
+        if std::fs::remove_dir_all(&p).is_err() {
+            // A plain file (usr/bin/python3.14) rather than a directory.
+            let _ = std::fs::remove_file(&p);
+        }
+        pruned.push(rel.to_string());
+    };
+
+    for rel in DEAD_WEIGHT {
+        drop_tree(rel, &mut freed_kb, &mut pruned);
+    }
+    // Module trees live under a versioned dir; resolve whatever is there
+    // rather than assuming the running kernel's version.
+    if let Ok(rd) = std::fs::read_dir(workdir.join("usr/lib/modules")) {
+        for kver in rd.flatten() {
+            for gpu in DEAD_MODULE_DIRS {
+                let rel = format!(
+                    "usr/lib/modules/{}/kernel/{gpu}",
+                    kver.file_name().to_string_lossy()
+                );
+                drop_tree(&rel, &mut freed_kb, &mut pruned);
+            }
+        }
+    }
+
+    // The library the udev TREE removal must never take with it.
+    let libudev = workdir.join("usr/lib/x86_64-linux-gnu/libudev.so.1");
+    if !libudev.exists() {
+        return Err(RootfsError::Step {
+            step: "prune dead weight",
+            detail: "libudev.so.1 is missing after pruning — usbip (the seal \
+                     transport) links it. The prune list must remove \
+                     /usr/lib/udev, never the shared library."
+                .into(),
+        });
+    }
+
+    if pruned.is_empty() {
+        log("prune", "nothing to prune".to_string());
+    } else {
+        log("prune", format!(
+            "dropped {} tree(s), {} MiB uncompressed: {}",
+            pruned.len(), freed_kb / 1024, pruned.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Recursive apparent size in KiB. std-only (no `du` shell-out) so it
+/// works the same in tests and on a build host.
+fn du_kb(path: &Path) -> u64 {
+    let Ok(md) = std::fs::symlink_metadata(path) else { return 0 };
+    if md.is_symlink() {
+        return 0;
+    }
+    if md.is_file() {
+        return md.len() / 1024;
+    }
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() {
+            total += du_kb(&e.path());
+        }
+    }
+    total
+}
+
 /// Argv to invoke mmdebstrap with. Returns a Vec so the caller can
 /// `Command::new("mmdebstrap").args(&args)`. Pure — no I/O.
 pub fn mmdebstrap_args(spec: &RootfsSpec) -> Vec<String> {
@@ -2257,6 +2394,9 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         log("bake", format!("→ {} (empty — dom0 SSH disabled)", auth.display()));
     }
 
+    // 5.9 Prune trees that are installed but never RUN.
+    prune_dead_weight(&spec.workdir, &log)?;
+
     // 6. Output dir for the cpio.
     if let Some(parent) = spec.output_cpio.parent() {
         std::fs::create_dir_all(parent).map_err(|e| RootfsError::Step {
@@ -2329,6 +2469,62 @@ mod tests {
             kernel_release: "6.17.0-23-generic".to_string(),
             hardware_census: crate::hardware_census::Census::empty(),
         }
+    }
+
+    #[test]
+    fn prune_drops_dead_weight_but_never_the_shared_library() {
+        // The trap this test exists for: /usr/lib/udev (rules, hwdb.bin)
+        // is DEAD, but libudev.so.1 is LIVE — usbip links it and usbip is
+        // the seal transport. A prune that globbed "udev" would silently
+        // break signing-from-inside (ruling 875a51a8).
+        let root = std::env::temp_dir()
+            .join(format!("ra-prune.{}.{}", std::process::id(), line!()));
+        let mk = |rel: &str, bytes: usize| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![0u8; bytes]).unwrap();
+        };
+        mk("usr/lib/python3.14/os.py", 2048);
+        mk("usr/lib/systemd/systemd", 2048);
+        mk("usr/lib/udev/hwdb.bin", 4096);
+        mk("usr/bin/python3.14", 1024);
+        mk("usr/lib/modules/7.0.0-27-generic/kernel/nvidia-580-open/nvidia.ko", 8192);
+        // Must survive:
+        mk("usr/lib/x86_64-linux-gnu/libudev.so.1", 512);
+        mk("usr/lib/modules/7.0.0-27-generic/kernel/drivers/nvme/nvme.ko", 512);
+        mk("usr/local/bin/rotten-apple", 512);
+
+        let noop = |_: &str, _: String| {};
+        prune_dead_weight(&root, &noop).expect("prune should succeed");
+
+        for gone in [
+            "usr/lib/python3.14", "usr/lib/systemd", "usr/lib/udev",
+            "usr/bin/python3.14",
+            "usr/lib/modules/7.0.0-27-generic/kernel/nvidia-580-open",
+        ] {
+            assert!(!root.join(gone).exists(), "{gone} should have been pruned");
+        }
+        for kept in [
+            "usr/lib/x86_64-linux-gnu/libudev.so.1",
+            "usr/lib/modules/7.0.0-27-generic/kernel/drivers/nvme/nvme.ko",
+            "usr/local/bin/rotten-apple",
+        ] {
+            assert!(root.join(kept).exists(), "{kept} must NOT be pruned");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_refuses_when_the_shared_library_went_missing() {
+        // Fail loudly rather than ship an image whose seal transport is
+        // broken in a way nobody notices until a signature is needed.
+        let root = std::env::temp_dir()
+            .join(format!("ra-prune-bad.{}.{}", std::process::id(), line!()));
+        std::fs::create_dir_all(root.join("usr/lib")).unwrap();
+        let noop = |_: &str, _: String| {};
+        let r = prune_dead_weight(&root, &noop);
+        assert!(r.is_err(), "a rootfs without libudev.so.1 must be refused");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

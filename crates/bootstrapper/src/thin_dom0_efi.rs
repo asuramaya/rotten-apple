@@ -50,6 +50,22 @@ pub const ESP_XEN_DIR: &str = "EFI/xen";
 /// detect an existing entry — change it and stale entries multiply.
 pub const NVRAM_ENTRY_LABEL: &str = "rotten-apple Xen (native EFI)";
 
+/// Label of the RECOVERY NVRAM entry: same xen.efi, but its LoadOptions
+/// name the `[recovery]` section of xen.cfg, which carries
+/// `rotten_apple.no_autostart=1`.
+///
+/// This exists because THIS MACHINE BOOTS STRAIGHT FROM EFI, not GRUB
+/// (operator, 2026-07-20) — the GRUB recovery menu entry is not the real
+/// path, so without this the recovery section was unreachable from the
+/// firmware menu. With desktop auto-launch becoming the default, an
+/// EFI-level "boot without autostart" is the escape of last resort: if a
+/// bring-up wedges, F12 → this entry lands in a bare cockpit.
+pub const NVRAM_RECOVERY_LABEL: &str = "rotten-apple Xen (recovery, no autostart)";
+
+/// The xen.cfg section each entry selects. xen.efi takes the section name
+/// as its EFI LoadOptions (efibootmgr `-u`); with none, `default=` wins.
+pub const XEN_CFG_RECOVERY_SECTION: &str = "recovery";
+
 /// Render xen.cfg. Pure — no I/O. Cmdlines come from the SAME builders
 /// as the GRUB multiboot2 entries so the two boot paths cannot drift.
 ///
@@ -107,8 +123,26 @@ pub fn esp_mount_device_from_mountinfo(mountinfo: &str) -> Option<PathBuf> {
 /// reported for manual cleanup rather than auto-deleted — we never
 /// delete NVRAM entries we can't prove we created).
 pub fn nvram_has_current_entry(efibootmgr_output: &str) -> bool {
-    efibootmgr_output.lines().any(|l|
-        l.contains(NVRAM_ENTRY_LABEL) && l.contains("\\EFI\\xen\\xen.efi"))
+    nvram_has_entry(efibootmgr_output, NVRAM_ENTRY_LABEL)
+}
+
+/// As [`nvram_has_current_entry`], for any label we manage.
+///
+/// The label match must be EXACT, not a substring: the recovery label
+/// contains no prefix of the normal one, but a future label might, and a
+/// substring hit would silently skip creating a real entry.
+pub fn nvram_has_entry(efibootmgr_output: &str, label: &str) -> bool {
+    efibootmgr_output.lines().any(|l| {
+        if !l.contains("\\EFI\\xen\\xen.efi") {
+            return false;
+        }
+        // "Boot0004* <label>\tHD(...)" — take the field before the tab.
+        l.strip_prefix("Boot")
+            .and_then(|rest| rest.get(4..))
+            .map(|tail| tail.trim_start_matches('*').trim_start())
+            .and_then(|tail| tail.split('\t').next())
+            .is_some_and(|name| name.trim() == label)
+    })
 }
 
 /// Extract the BootOrder line's value ("0003,0000,...") so entry
@@ -219,10 +253,36 @@ pub fn stage_esp(
 /// a host without efivars (chroot, container, BIOS) gets a warning,
 /// never a failed lift — the GRUB chainload path works regardless.
 pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
+    // The normal entry (xen.cfg `default=`), then the RECOVERY entry whose
+    // LoadOptions select the no-autostart section. Recovery second so the
+    // BootOrder ends up ...,normal,recovery,... with the firmware default
+    // (Ubuntu) still first.
+    ensure_one_nvram_entry(esp_disk, esp_partition, NVRAM_ENTRY_LABEL, None, dry_run);
+    ensure_one_nvram_entry(
+        esp_disk, esp_partition, NVRAM_RECOVERY_LABEL,
+        Some(XEN_CFG_RECOVERY_SECTION), dry_run,
+    );
+}
+
+/// Ensure ONE managed entry exists and is listed in BootOrder.
+///
+/// `cfg_section` becomes the entry's EFI LoadOptions (efibootmgr `-u`),
+/// which xen.efi reads as the xen.cfg section to boot. None → xen.efi
+/// uses `default=`.
+fn ensure_one_nvram_entry(
+    esp_disk: &Path,
+    esp_partition: u32,
+    label: &str,
+    cfg_section: Option<&str>,
+    dry_run: bool,
+) {
     use std::process::Command;
     let log = |msg: String| eprintln!("    [nvram] {msg}");
     if dry_run {
-        log(format!("would ensure entry {NVRAM_ENTRY_LABEL:?} -> \\EFI\\xen\\xen.efi \
+        let via = cfg_section
+            .map(|s| format!(" (LoadOptions {s:?} → xen.cfg [{s}])"))
+            .unwrap_or_default();
+        log(format!("would ensure entry {label:?} -> \\EFI\\xen\\xen.efi{via} \
                      on {} part {esp_partition} (BootOrder untouched)", esp_disk.display()));
         return;
     }
@@ -249,22 +309,30 @@ pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
     // firmware never listed it, and the operator's F12 menu showed no Xen
     // option at all (confirmed on the Dell, 2026-07-13).
     let mut current = current;
-    if nvram_has_current_entry(&current) {
-        log(format!("entry {NVRAM_ENTRY_LABEL:?} already present"));
+    if nvram_has_entry(&current, label) {
+        log(format!("entry {label:?} already present"));
     } else {
-        let created = Command::new("efibootmgr")
-            .args(["-c", "-d"]).arg(esp_disk)
+        let mut cmd = Command::new("efibootmgr");
+        cmd.args(["-c", "-d"]).arg(esp_disk)
             .args(["-p", &esp_partition.to_string(),
-                   "-L", NVRAM_ENTRY_LABEL,
-                   "-l", "\\EFI\\xen\\xen.efi"])
-            .output();
+                   "-L", label,
+                   "-l", "\\EFI\\xen\\xen.efi"]);
+        // LoadOptions = the xen.cfg section name. xen.efi parses its own
+        // command line for this; without it, `default=` is used.
+        if let Some(section) = cfg_section {
+            cmd.args(["-u", section]);
+        }
+        let created = cmd.output();
         match created {
             Ok(o) if o.status.success() => {
-                log(format!("created {NVRAM_ENTRY_LABEL:?} -> \\EFI\\xen\\xen.efi"));
+                let via = cfg_section
+                    .map(|s| format!(" (LoadOptions {s:?})"))
+                    .unwrap_or_default();
+                log(format!("created {label:?} -> \\EFI\\xen\\xen.efi{via}"));
                 current = String::from_utf8_lossy(&o.stdout).to_string();
             }
             Ok(o) => {
-                log(format!("efibootmgr -c exit={} — entry not created: {}",
+                log(format!("efibootmgr -c exit={} — entry {label:?} not created: {}",
                             o.status, String::from_utf8_lossy(&o.stderr).trim()));
                 return;
             }
@@ -278,8 +346,8 @@ pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
         }
     }
 
-    let Some(id) = boot_entry_id_for_label(&current, NVRAM_ENTRY_LABEL) else {
-        log(format!("WARNING: cannot find a Boot#### id for {NVRAM_ENTRY_LABEL:?} \
+    let Some(id) = boot_entry_id_for_label(&current, label) else {
+        log(format!("WARNING: cannot find a Boot#### id for {label:?} \
                      — it will not appear in the firmware boot menu"));
         return;
     };
@@ -294,7 +362,7 @@ pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
     // list it at all. Idempotent: re-lifting yields the same order.
     let want = boot_order_with_entry_second(&order_before, &id);
     if want == order_before {
-        log(format!("BootOrder already {order_before} — {NVRAM_ENTRY_LABEL:?} \
+        log(format!("BootOrder already {order_before} — {label:?} \
                      (Boot{id}) is listed, default unchanged"));
         return;
     }
@@ -527,6 +595,35 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,0e90f3a3)/\\EFI\\xen\\xen.efi
         let stale = "Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,x)/\\EFI\\old\\xen.efi\n";
         assert!(!nvram_has_current_entry(stale));
         assert!(!nvram_has_current_entry("Boot0003* Ubuntu\t...\n"));
+    }
+
+    #[test]
+    fn normal_and_recovery_nvram_entries_are_detected_independently() {
+        // Both entries point at the SAME loader — they differ only by
+        // label and (invisible here) LoadOptions. Detection must not
+        // confuse them, or the recovery entry is never created and the
+        // operator has no EFI-level escape (this machine boots straight
+        // from EFI, not GRUB — operator, 2026-07-20).
+        let only_normal = "\
+BootOrder: 0003,0004
+Boot0003* Ubuntu\tHD(1,GPT,a)/\\EFI\\ubuntu\\shimx64.efi
+Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
+";
+        assert!(nvram_has_entry(only_normal, NVRAM_ENTRY_LABEL));
+        assert!(
+            !nvram_has_entry(only_normal, NVRAM_RECOVERY_LABEL),
+            "recovery must read as ABSENT so the lift creates it"
+        );
+
+        let both = format!(
+            "{only_normal}Boot0005* {NVRAM_RECOVERY_LABEL}\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi\n"
+        );
+        assert!(nvram_has_entry(&both, NVRAM_ENTRY_LABEL));
+        assert!(nvram_has_entry(&both, NVRAM_RECOVERY_LABEL));
+        assert_eq!(
+            boot_entry_id_for_label(&both, NVRAM_RECOVERY_LABEL).as_deref(),
+            Some("0005")
+        );
     }
 
     #[test]

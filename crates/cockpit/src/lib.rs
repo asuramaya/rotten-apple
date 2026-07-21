@@ -702,32 +702,64 @@ fn run_active(
 
         // Autostart: when the manifest enabled it, fire CreateFromManifest
         // exactly once at the deadline. Backend must be reachable first
-        // (otherwise the worker can't act on the cmd). Skip the autostart
-        // if a domain matching the manifest's name is already running —
-        // re-launches of the cockpit shouldn't double-create the guest.
+        // (otherwise the worker can't act on the cmd). `plan_autostart`
+        // covers the three-way split: never double-create over a domain
+        // that already exists (live or not), and only take the panel when
+        // the manifest opted into `present_on_panel` — a headless/fleet
+        // guest can autostart without ever grabbing dom0's screen.
         if let Some(deadline) = state.autostart_deadline
             && Instant::now() >= deadline
         {
             state.autostart_deadline = None; // fire-once
             if state.backend_name.is_some() {
-                let manifest_name = Profile::load(&state.config.manifest_path)
-                    .ok().map(|p| p.name().to_string());
-                let already_running = manifest_name.as_deref()
-                    .is_some_and(|name| guest_exists_by_name(&state.snapshot, name));
-                if already_running {
-                    state.toast = Some((Instant::now(),
-                        "autostart skipped: guest already running".into(),
-                        ToastKind::Info));
-                } else {
-                    let _ = cmd_tx.send(Cmd::CreateFromManifest(
-                        state.config.manifest_path.clone()));
-                    // Arm the desktop to follow as soon as the guest is
-                    // up. A lifted machine boots to its own desktop.
-                    state.desktop_autolaunch = manifest_name.clone();
-                    state.toast = Some((Instant::now(),
-                        format!("autostart firing: {}",
-                            state.config.manifest_path.display()),
-                        ToastKind::Info));
+                let profile = Profile::load(&state.config.manifest_path).ok();
+                let manifest_name = profile.as_ref().map(|p| p.name().to_string());
+                let present_on_panel = profile.as_ref()
+                    .is_some_and(|p| p.autostart.present_on_panel);
+                let action = manifest_name.as_deref()
+                    .map(|name| plan_autostart(&state.snapshot, name, present_on_panel))
+                    // Manifest failed to load: attempt create anyway and
+                    // let that dispatch's own error path name the failure
+                    // — duplicating the diagnosis here would just be a
+                    // second, possibly-inconsistent guess. Can't arm the
+                    // panel without a name to watch for, so `false`.
+                    .unwrap_or(AutostartAction::Create(false));
+                match action {
+                    AutostartAction::AlreadyUp(Some(domid)) => {
+                        // A re-exec'd cockpit (Ctrl-] cycle) must find the
+                        // guest it left running and put it straight back
+                        // on the panel — never leave the operator staring
+                        // at the cockpit when the machine's job is to show
+                        // the desktop.
+                        let _ = cmd_tx.send(Cmd::LaunchDesktop { domid });
+                        state.toast = Some((Instant::now(),
+                            "guest already up — putting its desktop on the panel".into(),
+                            ToastKind::Info));
+                    }
+                    AutostartAction::AlreadyUp(None) => {
+                        state.toast = Some((Instant::now(),
+                            "autostart skipped: guest already running".into(),
+                            ToastKind::Info));
+                    }
+                    AutostartAction::ExistsNotLive => {
+                        state.toast = Some((Instant::now(),
+                            "autostart skipped: guest exists but is not running".into(),
+                            ToastKind::Info));
+                    }
+                    AutostartAction::Create(arm_desktop) => {
+                        let _ = cmd_tx.send(Cmd::CreateFromManifest(
+                            state.config.manifest_path.clone()));
+                        // Arm the desktop to follow as soon as the guest is
+                        // up. A lifted machine boots to its own desktop —
+                        // but only when the manifest asked for the panel.
+                        if arm_desktop {
+                            state.desktop_autolaunch = manifest_name.clone();
+                        }
+                        state.toast = Some((Instant::now(),
+                            format!("autostart firing: {}",
+                                state.config.manifest_path.display()),
+                            ToastKind::Info));
+                    }
                 }
             } else {
                 // Backend not up yet — re-arm with a 1-second nudge so
@@ -1985,6 +2017,38 @@ fn live_domid_by_name(snapshot: &Option<Snapshot>, name: &str) -> Option<u32> {
 fn guest_exists_by_name(snapshot: &Option<Snapshot>, name: &str) -> bool {
     snapshot.as_ref().is_some_and(|snap|
         snap.domains.iter().any(|d| !is_dom0(&d.handle) && d.name == name))
+}
+
+/// What autostart should do at its deadline, given the manifest's own
+/// `[autostart]` settings and the CURRENT snapshot. Pulled out as a free
+/// fn (same reasoning as `cmd_to_rpc`: the decision is pure, so it's
+/// unit-testable without a running worker thread or a real deadline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartAction {
+    /// A live domid already exists for this name — never recreate.
+    /// `Some(domid)` when the manifest opted into `present_on_panel`
+    /// (present it now); `None` when it didn't (leave a headless/fleet
+    /// guest running, untouched).
+    AlreadyUp(Option<u32>),
+    /// Exists in some non-live state (created/stopped/suspended/failed).
+    /// Never double-create over this either — libxl would happily make
+    /// a second domain under the same name.
+    ExistsNotLive,
+    /// Nothing by this name exists — safe to create. `bool` is whether to
+    /// also arm `desktop_autolaunch` once it comes up.
+    Create(bool),
+}
+
+fn plan_autostart(snapshot: &Option<Snapshot>, name: &str, present_on_panel: bool)
+    -> AutostartAction
+{
+    if let Some(domid) = live_domid_by_name(snapshot, name) {
+        AutostartAction::AlreadyUp(present_on_panel.then_some(domid))
+    } else if guest_exists_by_name(snapshot, name) {
+        AutostartAction::ExistsNotLive
+    } else {
+        AutostartAction::Create(present_on_panel)
+    }
 }
 
 /// Human-friendly label for the action — used as the success toast and
@@ -3894,6 +3958,7 @@ fn render(f: &mut Frame, state: &mut State) {
             Constraint::Length(5),  // header (backend, host summary, net)
             Constraint::Length(6),  // status band — "what do I press?"
             Constraint::Min(0),     // body
+            Constraint::Length(3),  // notification band — "what just happened"
             Constraint::Length(2),  // footer
         ])
         .split(area);
@@ -3901,14 +3966,8 @@ fn render(f: &mut Frame, state: &mut State) {
     render_header(f, state, layout[0]);
     render_status_band(f, state, layout[1]);
     render_body(f, state, layout[2]);
-    render_footer(f, state, layout[3]);
-
-    // Toast overlay
-    if let Some((started, text, kind)) = &state.toast
-        && started.elapsed() < TOAST_TTL
-    {
-        render_toast(f, area, text, *kind);
-    }
+    render_notification_band(f, state, layout[3]);
+    render_footer(f, state, layout[4]);
 
     // Modal overlays
     match &state.mode {
@@ -5012,7 +5071,27 @@ fn keybind(k: &'static str, label: &'static str) -> Span<'static> {
     Span::styled(s, Style::default().fg(Color::Yellow))
 }
 
-fn render_toast(f: &mut Frame, area: Rect, text: &str, kind: ToastKind) {
+/// The notification band — "what just happened". Owns a DEDICATED row
+/// between the body and the footer, carved out of the main `Layout` in
+/// `render()`, so a toast can never overlap the domain list/detail panels
+/// or the footer's keybinding hints. Before this it was a floating box
+/// `Clear`-painted over whatever sat in the bottom-right corner of the
+/// screen at the moment it appeared — the operator's complaint verbatim:
+/// "the info floating menu/notification thing is awkward and overlaps
+/// other elements" (2026-07-21).
+///
+/// The row is reserved unconditionally (it's a plain `Constraint::Length`
+/// in the layout, not one added only when a toast is live) so the rest of
+/// the screen never reflows around a message popping up or expiring —
+/// only what's DRAWN inside the row is conditional. Mirrors the status
+/// band's bordered-box language (top = evergreen "what do I press?",
+/// this = transient "what just happened") rather than the footer's plain
+/// centered text, so the two guidance surfaces read as one family.
+fn render_notification_band(f: &mut Frame, state: &State, area: Rect) {
+    let Some((started, text, kind)) = &state.toast else { return };
+    if started.elapsed() >= TOAST_TTL {
+        return;
+    }
     let color = match kind {
         ToastKind::Info    => Color::Cyan,
         ToastKind::Success => Color::Green,
@@ -5023,17 +5102,12 @@ fn render_toast(f: &mut Frame, area: Rect, text: &str, kind: ToastKind) {
         ToastKind::Success => "ok",
         ToastKind::Error   => "error",
     };
-    let body = format!(" {label}: {text} ");
-    let w = body.chars().count() as u16 + 2;
-    let h = 3u16;
-    let x = area.x + area.width.saturating_sub(w + 1);
-    let y = area.y + area.height.saturating_sub(h + 1);
-    let toast_area = Rect { x, y, width: w.min(area.width), height: h };
-    f.render_widget(Clear, toast_area);
-    let p = Paragraph::new(body)
-        .block(Block::default().borders(Borders::ALL))
-        .style(Style::default().fg(color));
-    f.render_widget(p, toast_area);
+    let p = Paragraph::new(format!(" {label}: {text}"))
+        .block(Block::default().borders(Borders::ALL).border_style(
+            Style::default().fg(color)))
+        .style(Style::default().fg(color))
+        .wrap(Wrap { trim: true });
+    f.render_widget(p, area);
 }
 
 /// Path to the first-run marker. Living under XDG_CONFIG_HOME or
@@ -5735,6 +5809,62 @@ mod tests {
             "[C] must still create when there is truly nothing to present: {cmd:?}");
     }
 
+    // -----------------------------------------------------------------
+    // Task A (2026-07-21): "the cockpit brings user-desktop up on the
+    // panel at boot with NO manual [C]/[D]". `plan_autostart` is the pure
+    // decision autostart's firing branch dispatches on — pin all three
+    // outcomes plus the present_on_panel opt-out for a headless guest.
+
+    #[test]
+    fn plan_autostart_presents_an_already_live_guest_when_opted_in() {
+        let snap = Some(Snapshot {
+            domains: vec![dom("user-desktop", "2", GuestState::Running)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(plan_autostart(&snap, "user-desktop", true),
+                   AutostartAction::AlreadyUp(Some(2)),
+                   "a re-exec'd cockpit must find the running guest and present it");
+    }
+
+    #[test]
+    fn plan_autostart_leaves_a_headless_guest_alone_when_already_up() {
+        // present_on_panel = false: autostart must not grab the panel for
+        // a fleet/headless guest just because it happens to be running.
+        let snap = Some(Snapshot {
+            domains: vec![dom("fleet-node", "2", GuestState::Running)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(plan_autostart(&snap, "fleet-node", false),
+                   AutostartAction::AlreadyUp(None));
+    }
+
+    #[test]
+    fn plan_autostart_never_recreates_a_stopped_same_named_guest() {
+        let snap = Some(Snapshot {
+            domains: vec![dom("user-desktop", "2", GuestState::Stopped)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(plan_autostart(&snap, "user-desktop", true),
+                   AutostartAction::ExistsNotLive,
+                   "exists-but-not-live must refuse to create, present_on_panel or not");
+    }
+
+    #[test]
+    fn plan_autostart_creates_when_truly_absent_and_arms_the_panel_flag() {
+        let snap = Some(Snapshot {
+            domains: vec![dom("Domain-0", "0", GuestState::Running)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(plan_autostart(&snap, "user-desktop", true),
+                   AutostartAction::Create(true));
+        assert_eq!(plan_autostart(&snap, "fleet-node", false),
+                   AutostartAction::Create(false));
+    }
+
     #[test]
     fn any_key_cancels_the_autostart_countdown() {
         // The band SAYS "press any key to stay here" — this pins that the
@@ -6326,6 +6456,58 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         s.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
         assert_eq!(*selected, 1);
+    }
+
+    // -----------------------------------------------------------------
+    // Notification band (2026-07-21 operator ask: "the info floating
+    // menu/notification thing is awkward and overlaps other elements").
+    // The band now owns a dedicated row (see `render()`'s layout and
+    // `render_notification_band`) instead of a `Clear`-painted floating
+    // box — pin that the reserved row draws nothing when idle (so it
+    // never looks like a permanent empty box) and shows the live toast
+    // when there is one.
+
+    #[test]
+    fn notification_band_draws_nothing_when_idle() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.toast = None;
+        let mut term = Terminal::new(TestBackend::new(24, 3)).unwrap();
+        term.draw(|f| render_notification_band(f, &s, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let all_blank = (0..buf.area.height).all(|y|
+            (0..buf.area.width).all(|x| buf[(x, y)].symbol() == " "));
+        assert!(all_blank,
+            "an idle notification band must draw nothing, not an empty bordered box");
+    }
+
+    #[test]
+    fn notification_band_shows_the_live_toast_in_its_own_row() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.toast(ToastKind::Error, "boom".into());
+        let mut term = Terminal::new(TestBackend::new(30, 3)).unwrap();
+        term.draw(|f| render_notification_band(f, &s, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("error: boom"), "toast text must render: {text:?}");
+    }
+
+    #[test]
+    fn notification_band_expires_after_its_ttl() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.toast = Some((Instant::now() - TOAST_TTL - Duration::from_secs(1),
+            "stale".into(), ToastKind::Info));
+        let mut term = Terminal::new(TestBackend::new(24, 3)).unwrap();
+        term.draw(|f| render_notification_band(f, &s, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let all_blank = (0..buf.area.height).all(|y|
+            (0..buf.area.width).all(|x| buf[(x, y)].symbol() == " "));
+        assert!(all_blank, "an expired toast must not linger in its dedicated row");
     }
 }
 

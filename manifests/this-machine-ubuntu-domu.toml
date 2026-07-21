@@ -106,6 +106,9 @@ mode = "none"
 [autostart]
 enabled            = true
 delay_after_boot   = "5s"
+present_on_panel   = true    # this IS the desktop role: boot straight to it,
+                              # no manual [C]/[D]. Fleet/headless manifests
+                              # leave this unset (default false).
 # suspend_after_idle = "30m"  # leave unset = primary desktop never auto-suspends
 
 [orchestration]

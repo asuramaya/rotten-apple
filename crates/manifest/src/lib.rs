@@ -352,6 +352,16 @@ pub struct Autostart {
     pub delay_after_boot: Option<u64>,         // seconds
     #[serde(default, deserialize_with = "deser_opt_duration")]
     pub suspend_after_idle: Option<u64>,       // seconds; None = never
+    /// Whether this guest's desktop should ALSO take dom0's panel as soon
+    /// as it's up — "this machine boots to ITS desktop", not just "this
+    /// guest boots". Deliberately separate from `enabled`: a headless or
+    /// fleet guest can autostart (`enabled = true`) without ever grabbing
+    /// the screen dom0's operator is looking at
+    /// (`present_on_panel = false`, the default). The desktop-role
+    /// manifest is the one that turns this on. Opt-in so every manifest
+    /// written before this field existed keeps its old behavior.
+    #[serde(default)]
+    pub present_on_panel: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1051,5 +1061,27 @@ mod tests {
         assert!(p.capabilities_required.need_iommu);
         assert_eq!(p.lease_policy.controllers_allowed,
                    vec!["laptop-id".to_string()]);
+    }
+
+    #[test]
+    fn present_on_panel_defaults_off_for_old_manifests() {
+        // Written before the field existed — must parse unchanged and
+        // never grab the panel by surprise.
+        let toml = format!("{}\n[autostart]\nenabled = true\n", minimal_profile_toml());
+        let p = Profile::from_str(&toml).unwrap();
+        assert!(p.autostart.enabled);
+        assert!(!p.autostart.present_on_panel,
+                "opt-in field must default to false for manifests that never set it");
+    }
+
+    #[test]
+    fn present_on_panel_is_independent_of_enabled() {
+        // A desktop-role manifest opts into both; the flag must round-trip.
+        let toml = format!(
+            "{}\n[autostart]\nenabled = true\npresent_on_panel = true\n",
+            minimal_profile_toml());
+        let p = Profile::from_str(&toml).unwrap();
+        assert!(p.autostart.enabled);
+        assert!(p.autostart.present_on_panel);
     }
 }

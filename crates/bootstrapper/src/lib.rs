@@ -46,6 +46,7 @@ pub mod thin_dom0_efi;
 pub mod thin_dom0_esp_state;
 pub mod thin_dom0_grub;
 pub mod thin_dom0_manifest;
+pub mod thin_dom0_manifest_refresh;
 pub mod thin_dom0_rootfs;
 
 // ---------------------------------------------------------------------------

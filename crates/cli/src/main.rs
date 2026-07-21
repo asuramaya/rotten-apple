@@ -250,6 +250,20 @@ enum Commands {
         into: Option<PathBuf>,
     },
 
+    /// Regenerate `/etc/rotten-apple/user-desktop.toml` (+ the visible/
+    /// debug sibling) in an unpacked dom0 rootfs tree from its persisted
+    /// host facts (lift-inputs.json v2+), or — for an image lifted before
+    /// v2 existed — by parsing them back out of the tree's own currently-
+    /// deployed manifest. Plumbing for build-dom0's repack: invoked on the
+    /// TARGET binary (like `emit-baked`) so config always renders with the
+    /// SAME binary as /init, never build-dom0's own running process
+    /// (thread 94e6c9b8).
+    EmitUserDesktopManifest {
+        /// Unpacked dom0 rootfs tree to read from and write into.
+        #[arg(long, value_name = "DIR")]
+        root: PathBuf,
+    },
+
     /// Seal a candidate with the master key — the mudra-shaped signer for
     /// dev-from-inside (#20). Shells to `ssh-keygen -Y sign` under the
     /// rotten-apple-stage namespace; never holds key material, and the one
@@ -595,6 +609,7 @@ fn main() -> ExitCode {
         Commands::BuildDom0 { from, binary, out, full } =>
             build_dom0::cmd_build_dom0(from, binary, out, full),
         Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
+        Commands::EmitUserDesktopManifest { root } => cmd_emit_user_desktop_manifest(&root),
         Commands::Seal { sums, namespace, key, key_number, label, via_outbox } =>
             submit::cmd_seal(sums, namespace, key, key_number, label, via_outbox),
         Commands::Manifest { action } => match action {
@@ -1366,6 +1381,23 @@ fn cmd_emit_baked(name: Option<String>, list: bool, into: Option<PathBuf>) -> Ex
     }
     eprintln!("emit-baked: pass an artifact name, --list, or --into DIR");
     ExitCode::from(2)
+}
+
+/// `emit-user-desktop-manifest --root DIR`: regenerate the guest manifest
+/// in an unpacked dom0 rootfs tree. Invoked BY build-dom0's repack on the
+/// TARGET binary (never the running build-dom0 process) so config and
+/// /init always come from the same build — see
+/// `rotten_apple_bootstrapper::thin_dom0_manifest_refresh` for why that
+/// distinction is load-bearing (thread 94e6c9b8).
+fn cmd_emit_user_desktop_manifest(root: &Path) -> ExitCode {
+    use rotten_apple_bootstrapper::thin_dom0_manifest_refresh::refresh_user_desktop_manifest;
+    match refresh_user_desktop_manifest(root, &|msg| println!("{msg}")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("emit-user-desktop-manifest: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_manifest_validate(path: &PathBuf) -> ExitCode {

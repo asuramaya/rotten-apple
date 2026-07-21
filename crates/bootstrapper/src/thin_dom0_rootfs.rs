@@ -295,11 +295,10 @@ TMP_LOG=/tmp/init.log
 # `losetup -f`: the guest manifest is rendered at INSTALL time and must name
 # a device that will exist at BOOT time. ThinDom0 is a closed world — dom0
 # creates every loop device on this system — so fixed numbers cannot collide.
-# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV,
-# OUTBOX_LOOP_DEV}; a test pins the set together.
+# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
+# a test pins the set together.
 STATE_LOOP=/dev/loop0
 GUEST_ESP_LOOP=/dev/loop7
-OUTBOX_LOOP=/dev/loop6
 
 stage() {
     msg="[init] $*"
@@ -497,22 +496,6 @@ mount_esp_state() {
         fi
     else
         stage "ESP has no rotten-apple/guest-esp.img (guest will not create)"
-    fi
-
-    # The build-from-inside outbox (#20). Same degrade-quietly contract as
-    # the guest ESP: no outbox means the guest can't SUBMIT candidates, but
-    # dom0 boots and the guest runs — the manifest names this device, so an
-    # unbound loop6 fails only the outbox disk's attach, loudly, in
-    # cockpit-stderr.log.
-    if [ -f /esp/rotten-apple/outbox.img ]; then
-        ensure_loop_node "$OUTBOX_LOOP" 6
-        if losetup "$OUTBOX_LOOP" /esp/rotten-apple/outbox.img 2>/dev/null; then
-            stage "outbox bound: $OUTBOX_LOOP -> outbox.img"
-        else
-            stage "FAIL  losetup $OUTBOX_LOOP (guest cannot submit candidates)"
-        fi
-    else
-        stage "ESP has no rotten-apple/outbox.img (guest cannot submit candidates)"
     fi
     return 0
 }
@@ -3147,16 +3130,17 @@ mod tests {
         // device that /init binds at BOOT time. If these two ever drift,
         // libxl fails the domain create with a bare "does not exist" and
         // nothing in the codebase explains why. Pin them together.
-        use crate::thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV, OUTBOX_LOOP_DEV};
+        use crate::thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
         let s = render_init_script();
         assert!(s.contains(&format!("STATE_LOOP={STATE_LOOP_DEV}")),
                 "/init's STATE_LOOP must equal thin_dom0_esp_state::STATE_LOOP_DEV");
         assert!(s.contains(&format!("GUEST_ESP_LOOP={GUEST_ESP_LOOP_DEV}")),
                 "/init's GUEST_ESP_LOOP must equal \
                  thin_dom0_esp_state::GUEST_ESP_LOOP_DEV — the manifest names it");
-        assert!(s.contains(&format!("OUTBOX_LOOP={OUTBOX_LOOP_DEV}")),
-                "/init's OUTBOX_LOOP must equal \
-                 thin_dom0_esp_state::OUTBOX_LOOP_DEV — the manifest names it");
+        // The outbox loop bind retired with the outbox itself (ruling
+        // 4f6f4ab1) — /init must never bind loop6 again.
+        assert!(!s.contains("OUTBOX_LOOP"),
+                "/init must not bind a retired outbox loop device: {s}");
     }
 
     #[test]

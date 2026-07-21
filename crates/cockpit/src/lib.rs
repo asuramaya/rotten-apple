@@ -75,6 +75,12 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const UI_TICK: Duration = Duration::from_millis(50);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const MAX_EVENTS: usize = 200;
+/// Cadence of the background staging pass (verify-and-promote anything
+/// signed in pending). Used to be variable — backing off to 5min when the
+/// outbox mount failed — but that transport retired (ruling 4f6f4ab1) and
+/// nothing in the pass mounts anything anymore, so a fixed interval is
+/// correct now.
+const STAGING_PASS_INTERVAL: Duration = Duration::from_secs(20);
 /// Default manifest path. Post-ThinDom0 pivot (2026-05-06) this points
 /// at the user-desktop guest description, NOT at active.toml. active.toml
 /// in the v0.0.1 era named the lifted Ubuntu guest itself; in ThinDom0
@@ -869,21 +875,14 @@ fn run_active(
             }
         }
 
-        // Background staging pass: rescan the outbox and promote anything
-        // whose signature arrived. This is what reduces the dev loop's
-        // human surface to the touch itself — seal in the guest, and the
-        // promote happens here without another keypress (operator ask,
-        // 2026-07-20). Runs on the UI thread like the [S] scan does; the
-        // backoff keeps a failing mount from stalling the UI every pass.
+        // Background staging pass: verify-and-promote anything signed in
+        // pending. This is what reduces the dev loop's human surface to
+        // the touch itself — seal in the guest, and the promote happens
+        // here without another keypress (operator ask, 2026-07-20). Runs
+        // on the UI thread like the [S] scan does.
         if Instant::now() >= state.staging_next_pass {
             let pass = staging_panel::auto_pass(&mut state.staging_attempted);
-            state.staging_backoff_secs = if pass.outbox_ok {
-                20
-            } else {
-                (state.staging_backoff_secs * 2).min(300)
-            };
-            state.staging_next_pass = Instant::now()
-                + std::time::Duration::from_secs(state.staging_backoff_secs);
+            state.staging_next_pass = Instant::now() + STAGING_PASS_INTERVAL;
             if let Some(id) = &pass.promoted {
                 state.staging_promoted_banner = Some(id.clone());
                 state.toast = Some((Instant::now(),
@@ -2561,14 +2560,12 @@ struct State {
     /// wrong in words rather than leaving the user to decode `rc=-6` out of
     /// the event log.
     last_create_error: Option<String>,
-    /// When the next background staging pass runs (outbox rescan +
-    /// verify-and-promote of anything signed). The pass is what makes the
-    /// operator's signature the LAST human act in the dev loop.
+    /// When the next background staging pass runs (verify-and-promote of
+    /// anything signed in pending). The pass is what makes the operator's
+    /// signature the LAST human act in the dev loop. Used to also back off
+    /// on a failing outbox mount; that transport retired (ruling 4f6f4ab1)
+    /// and `auto_pass` no longer mounts anything, so the interval is fixed.
     staging_next_pass: Instant,
-    /// Backoff for the staging pass: 20s while healthy, doubling to 5min
-    /// when the outbox mount fails (a hung mount would otherwise stall
-    /// the UI thread every pass).
-    staging_backoff_secs: u64,
     /// Signatures that already failed verification, so a bad sig is
     /// refused once instead of re-verified every pass.
     staging_attempted: std::collections::HashMap<String, u64>,
@@ -3079,7 +3076,6 @@ impl State {
             // already ingested candidates, this pass promotes any that
             // arrived signed (or gets marked already-live after a reboot).
             staging_next_pass: Instant::now() + std::time::Duration::from_secs(15),
-            staging_backoff_secs: 20,
             staging_attempted: std::collections::HashMap::new(),
             staging_promoted_banner: None,
             staging_pending_count,

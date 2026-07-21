@@ -82,16 +82,21 @@ the baked trust root (`/etc/rotten-apple/allowed_signers`), and the signature
 travels as a courier sidecar. The key never enters a guest:
 
 ```sh
-# 1. guest: write the candidate to the outbox vdisk (torn-proof, COMMIT last)
+# 1. guest: push the candidate straight into dom0's pending area over ssh
+#    (ruling 943edd00 — no shared outbox block device; dom0 is the single
+#    writer of its own pending, so the guest never risks handing it a
+#    torn or incoherent view of the bytes)
 rotten-apple submit --kind boot-assets --label mybuild dist/*
 #    it prints the candidate id + the SHA256SUMS content
 # 2. operator, on any machine holding a master key: sign that SHA256SUMS
 ssh-keygen -Y sign -f ~/.ssh/asuramaya-master/id_asuramaya_master_1 \
   -n rotten-apple-stage SHA256SUMS             # touch
-#    then resubmit with the sidecar: rotten-apple submit ... --sig SHA256SUMS.sig
-# 3. dom0 cockpit: [S] panel scans the outbox, stages to pending;
-#    [a]uthorize verifies the sig against the baked root and promotes
-#    pending → live ESP. Fail-closed: no valid sig, no promote.
+#    then push the sidecar: rotten-apple seal (zero-arg finds it on dom0),
+#    or resubmit with it attached: rotten-apple submit ... --sig SHA256SUMS.sig
+# 3. dom0's background staging pass verifies the sig against the baked
+#    trust root and promotes pending → live ESP automatically — no manual
+#    scan or authorize step. Fail-closed: no valid sig, no promote; a
+#    refused signature is announced on the cockpit's guidance band.
 ```
 
 ## 5. Enroll a mesh node (namespace: `rotten-apple-enroll`) — endgame

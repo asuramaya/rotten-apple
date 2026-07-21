@@ -57,6 +57,11 @@ use std::process::Command;
 pub const ESP_RA_DIR: &str = "rotten-apple";
 pub const STATE_IMG_NAME: &str = "state.img";
 pub const GUEST_ESP_IMG_NAME: &str = "guest-esp.img";
+/// The build-from-inside outbox's former image filename. The outbox itself
+/// is retired (ruling 4f6f4ab1 — the ssh-push transport replaced it); this
+/// name is no longer created by any fresh lift. Kept, paired with
+/// [`OUTBOX_LOOP_DEV`], purely as documentation of what a pre-retirement
+/// manifest's outbox `extra_disks` entry pointed at.
 pub const OUTBOX_IMG_NAME: &str = "outbox.img";
 
 /// dom0's persistent state image. 128 MiB: measured fill after 13 metal
@@ -71,30 +76,18 @@ pub const STATE_IMG_MB: u64 = 128;
 /// The guest's synthetic ESP. 128 MiB — FAT32 needs ~33 MiB minimum, and
 /// the real ESP's `\EFI\ubuntu\` + `\EFI\BOOT\` are ~22 MiB together.
 pub const GUEST_ESP_IMG_MB: u64 = 128;
-/// The build-from-inside outbox (#20): the guest writes candidate boot
-/// assets here; dom0 scans it read-only and stages committed candidates.
-///
-/// MUST hold one full dom0-core candidate, and THE INITRD GROWS: ~105 MB
-/// when this was first sized at 192 MiB, 178 MB by 2026-07-20 (TPM
-/// userspace + a widening module closure). At 192 MiB the ext4
-/// filesystem offers only ~164 MiB usable, so the first real
-/// dev-from-inside submit died with ENOSPC halfway through the copy and
-/// left a partial candidate wedged in a 100%-full outbox.
-///
-/// 288 MiB gives ~275 MiB usable: today's 178 MB image plus real
-/// headroom, while still leaving the ESP enough for promote's
-/// temp+rename transient (an initrd-sized copy) — see the budget test.
-pub const OUTBOX_IMG_MB: u64 = 288;
 
 /// Marker file at the root of `state.img`. `/init` proves it mounted the
 /// right filesystem by testing for this — the same contract the removable
 /// debug volume uses, so one code path serves both.
 pub const STATE_MARKER: &str = ".rotten-apple-state";
-/// Marker at the root of `outbox.img` — same prove-the-mount contract, for
-/// both the guest (before submitting) and dom0's scan.
+/// Marker the outbox's root once carried, for the same prove-the-mount
+/// contract as [`STATE_MARKER`]. No fresh lift creates an outbox to mark;
+/// kept only because [`OUTBOX_LOOP_DEV`]'s migration-recognition role
+/// still needs a name to point at in doc comments and old fixtures.
 pub const OUTBOX_MARKER: &str = ".rotten-apple-outbox";
 
-/// Loop devices `/init` binds the two images to. Fixed numbers rather than
+/// Loop devices `/init` binds images to. Fixed numbers rather than
 /// `losetup -f`: the guest manifest is rendered at *install* time and must
 /// name a device that will exist at *boot* time, and ThinDom0 is a closed
 /// world — dom0 creates every loop device on the system, so these can't
@@ -102,7 +95,15 @@ pub const OUTBOX_MARKER: &str = ".rotten-apple-outbox";
 /// for the guest ESP (high, out of the way).
 pub const STATE_LOOP_DEV: &str = "/dev/loop0";
 pub const GUEST_ESP_LOOP_DEV: &str = "/dev/loop7";
-/// `loop6` for the outbox — beside the guest ESP at the top of the range.
+/// `loop6` — the build-from-inside outbox's former device (ruling
+/// 4f6f4ab1 retired the outbox itself; the ssh-push transport replaced
+/// it). No fresh lift binds this anymore and no manifest emits it. Kept
+/// SOLELY so `thin_dom0_manifest_refresh::host_facts_from_existing_manifest`
+/// can still recognize (and correctly exclude) an outbox `extra_disks`
+/// entry when migrating a manifest from before this retirement — deleting
+/// this constant would make that old entry indistinguishable from a real
+/// boot partition and silently misdetect it. Never reintroduce a producer
+/// against this device.
 pub const OUTBOX_LOOP_DEV: &str = "/dev/loop6";
 
 #[derive(Debug)]
@@ -137,11 +138,6 @@ pub fn guest_esp_img_path(esp_mount: &Path) -> PathBuf {
     esp_mount.join(ESP_RA_DIR).join(GUEST_ESP_IMG_NAME)
 }
 
-/// Path of the build-from-inside outbox image on the ESP.
-pub fn outbox_img_path(esp_mount: &Path) -> PathBuf {
-    esp_mount.join(ESP_RA_DIR).join(OUTBOX_IMG_NAME)
-}
-
 /// vfat volume-id argument for `mkfs.vfat -i`: the fstab UUID with its
 /// dash removed. blkid renders a vfat volume id `0xB6D52FF2` back as
 /// "B6D5-2FF2", so this round-trips to the UUID the guest expects.
@@ -158,7 +154,6 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
     let dir = inputs.esp_mount.join(ESP_RA_DIR);
     let state = state_img_path(&inputs.esp_mount);
     let guest_esp = guest_esp_img_path(&inputs.esp_mount);
-    let outbox = outbox_img_path(&inputs.esp_mount);
 
     if dry_run {
         println!("    [esp-state] mkdir {}", dir.display());
@@ -175,13 +170,6 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
         } else {
             println!("    [esp-state] create {} ({} MiB vfat, uuid {})",
                      guest_esp.display(), GUEST_ESP_IMG_MB, inputs.esp_fs_uuid);
-        }
-        if outbox.exists() {
-            println!("    [esp-state] {} exists — KEPT (guest submissions)",
-                     outbox.display());
-        } else {
-            println!("    [esp-state] create {} ({} MiB ext4, marker {})",
-                     outbox.display(), OUTBOX_IMG_MB, OUTBOX_MARKER);
         }
         return Ok(());
     }
@@ -205,30 +193,6 @@ pub fn stage_esp_state(inputs: &EspStateInputs, dry_run: bool) -> Result<()> {
                  guest_esp.display(), GUEST_ESP_IMG_MB, inputs.esp_fs_uuid);
     }
 
-    // The outbox is KEPT if it already exists — but only when it is still
-    // big enough. It holds no durable state (the guest owns its own
-    // submissions and re-submits freely), and an UNDERSIZED outbox is a
-    // silent trap: the submit copies until ENOSPC, then wedges a partial
-    // candidate in a full filesystem. Since the initrd grows lift over
-    // lift, an old too-small outbox must be replaced, not preserved.
-    let outbox_too_small = outbox
-        .metadata()
-        .map(|m| m.len() < OUTBOX_IMG_MB * 1024 * 1024)
-        .unwrap_or(false);
-    if outbox.exists() && !outbox_too_small {
-        println!("    [esp-state] {} already present — kept", outbox.display());
-    } else {
-        if outbox_too_small {
-            println!("    [esp-state] {} is smaller than {} MiB — recreating \
-                      (an undersized outbox ENOSPCs mid-submit)",
-                     outbox.display(), OUTBOX_IMG_MB);
-            std::fs::remove_file(&outbox).map_err(|e| EspStateError(
-                format!("remove undersized outbox.img: {e}")))?;
-        }
-        create_outbox_img(&outbox)?;
-        println!("    [esp-state] created {} ({} MiB ext4)",
-                 outbox.display(), OUTBOX_IMG_MB);
-    }
     Ok(())
 }
 
@@ -267,42 +231,6 @@ fn create_state_img(path: &Path) -> Result<()> {
     let umounted = run("umount", &[&mnt.to_string_lossy()]);
     let _ = std::fs::remove_dir(&mnt);
     seeded.map_err(|e| EspStateError(format!("seed state.img: {e}")))?;
-    umounted?;
-    Ok(())
-}
-
-/// Preallocate + mkfs.ext4 + seed `candidates/` and the marker. Same
-/// preallocation rationale as `state.img`: the ESP's FAT entries for this
-/// file are written once, at creation, never at runtime.
-fn create_outbox_img(path: &Path) -> Result<()> {
-    run("fallocate", &["-l", &format!("{OUTBOX_IMG_MB}M"),
-                       &path.to_string_lossy()])
-        .or_else(|_| run("dd", &["if=/dev/zero",
-                                 &format!("of={}", path.display()),
-                                 "bs=1M",
-                                 &format!("count={OUTBOX_IMG_MB}"),
-                                 "status=none"]))?;
-    run("mkfs.ext4", &["-q", "-F", "-L", "ra-outbox", &path.to_string_lossy()])?;
-
-    let mnt = tempdir("ra-outbox")?;
-    run("mount", &["-o", "loop", &path.to_string_lossy(),
-                   &mnt.to_string_lossy()])?;
-    let seed = || -> std::io::Result<()> {
-        std::fs::create_dir_all(mnt.join("candidates"))?;
-        std::fs::write(mnt.join(OUTBOX_MARKER),
-            "rotten-apple build-from-inside outbox (#20).\n\
-             The guest writes candidate boot-asset sets under candidates/\n\
-             (<label>/{assets, SHA256SUMS, KIND, COMMIT} — COMMIT last,\n\
-             after fsync). dom0 scans read-only and stages committed\n\
-             candidates; promotion to the live ESP requires the operator's\n\
-             signature (rotten-apple-stage namespace). dom0 never writes\n\
-             here; the guest cleans up its own submissions.\n")?;
-        Ok(())
-    };
-    let seeded = seed();
-    let umounted = run("umount", &[&mnt.to_string_lossy()]);
-    let _ = std::fs::remove_dir(&mnt);
-    seeded.map_err(|e| EspStateError(format!("seed outbox.img: {e}")))?;
     umounted?;
     Ok(())
 }
@@ -427,6 +355,11 @@ mod tests {
         // hold the images AND the boot artifacts AND still leave an
         // initrd-sized hole free for promote's stage-then-rename — the
         // 2026-07-18 lift ENOSPC'd mid-promote when the images ate it.
+        //
+        // The outbox (once a third ~288 MiB term here) retired with the
+        // ssh-push transport (ruling 4f6f4ab1) — every fresh lift from now
+        // on reclaims that budget outright, a real win against exactly the
+        // ENOSPC history this test guards against.
         const ESP_MB: u64 = 1075;           // measured partition size
         const INITRD_MB: u64 = 178;         // 2026-07-20; the growing term
         const KERNEL_PLUS_XEN_MB: u64 = 17;
@@ -435,17 +368,11 @@ mod tests {
             - INITRD_MB - KERNEL_PLUS_XEN_MB - VENDOR_EFI_MB
             - INITRD_MB;                    // the promote transient
 
-        let total = STATE_IMG_MB + GUEST_ESP_IMG_MB + OUTBOX_IMG_MB;
+        let total = STATE_IMG_MB + GUEST_ESP_IMG_MB;
         assert!(total <= budget,
-                "state.img + guest-esp.img + outbox.img = {total} MiB but only \
+                "state.img + guest-esp.img = {total} MiB but only \
                  {budget} MiB is free once the boot artifacts and the \
                  promote's initrd-sized transient are accounted for");
-        // The outbox must fit a WHOLE dom0-core candidate after ext4
-        // overhead (~5%), or a submit ENOSPCs halfway and wedges a partial
-        // candidate in a 100%-full filesystem (metal 2026-07-20).
-        assert!(OUTBOX_IMG_MB * 95 / 100 > INITRD_MB,
-                "outbox {OUTBOX_IMG_MB} MiB cannot hold a {INITRD_MB} MiB \
-                 candidate once ext4 overhead is taken");
         assert!(GUEST_ESP_IMG_MB >= 33,
                 "FAT32 needs ~33 MiB minimum; mkfs.vfat -F 32 would refuse");
     }

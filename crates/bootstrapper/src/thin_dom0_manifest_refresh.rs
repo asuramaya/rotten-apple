@@ -144,9 +144,14 @@ fn host_facts_from_existing_manifest(
         .find_map(|tok| tok.strip_prefix("root="))
         .map(PathBuf::from)?;
 
-    // extra_disks holds [boot?, synthetic-ESP, outbox] in that order (see
-    // render_storage_section) — the boot partition, when present, is the
-    // one entry whose source is neither fixed loop-device constant.
+    // A CURRENT manifest's extra_disks holds [boot?, synthetic-ESP] (see
+    // render_storage_section); a manifest from BEFORE the outbox's
+    // retirement (ruling 4f6f4ab1) still carries a trailing outbox entry
+    // too — [boot?, synthetic-ESP, outbox]. Either way, the boot partition
+    // (when present) is the one entry whose source is neither fixed
+    // loop-device constant. This is the ONE place OUTBOX_LOOP_DEV is still
+    // read: deleting it would make a legacy manifest's outbox entry
+    // indistinguishable from a real boot partition and misdetect it as one.
     let boot_partition = profile
         .storage
         .extra_disks
@@ -319,6 +324,63 @@ mod tests {
             backfilled["user_root_partition"],
             "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"
         );
+    }
+
+    #[test]
+    fn migrating_a_legacy_manifest_never_misdetects_its_outbox_entry_as_boot() {
+        // Ra's coupling ask (msg 1010): a manifest from BEFORE the outbox's
+        // retirement (ruling 4f6f4ab1) still carries a trailing
+        // `[[storage.extra_disks]]` entry pointing at OUTBOX_LOOP_DEV — the
+        // CURRENT generator never emits one, so this fixture splices it in
+        // by hand to reproduce the pre-retirement shape exactly
+        // ([boot, synthetic-ESP, outbox]). Migration must still find the
+        // REAL boot partition and must NEVER treat the outbox entry as one.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let facts = sample_facts();
+        let current = render_current(&facts, false);
+        let legacy_shaped = current.replacen(
+            "# Direct kernel boot.",
+            &format!(
+                "\n# The build-from-inside OUTBOX (#20, retired by ruling \
+                 4f6f4ab1 — this fixture pins the SHAPE a manifest from \
+                 before that ruling still has).\n\
+                 [[storage.extra_disks]]\n\
+                 kind   = \"block\"\n\
+                 source = \"{}\"\n\
+                 mode   = \"rw-exclusive\"\n\n# Direct kernel boot.",
+                crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV,
+            ),
+            1,
+        );
+        assert_ne!(legacy_shaped, current, "the fixture must actually splice in the outbox entry");
+        write(root, "etc/rotten-apple/user-desktop.toml", &legacy_shaped);
+        write(
+            root,
+            "etc/rotten-apple/lift-inputs.json",
+            "{\n  \"lift_inputs_version\": 1,\n  \"suite\": \"noble\"\n}\n",
+        );
+
+        let facts_found = host_facts_from_existing_manifest(root)
+            .expect("a legacy 3-extra-disk manifest must still parse");
+        assert_eq!(
+            facts_found.0.boot_partition,
+            Some(PathBuf::from(
+                "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+            "boot-partition detection must find the REAL boot partition, \
+             never the outbox loop device: {:?}", facts_found.0.boot_partition
+        );
+
+        refresh_user_desktop_manifest(root, &|_| {}).unwrap();
+        let regenerated = std::fs::read_to_string(
+            root.join("etc/rotten-apple/user-desktop.toml")).unwrap();
+        assert!(
+            regenerated.contains(
+                "source = \"/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2\""),
+            "regenerated manifest must carry the REAL boot partition: {regenerated}");
+        assert!(!regenerated.contains(crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV),
+            "regenerated manifest must NOT carry forward the retired outbox \
+             entry — new manifests never emit it: {regenerated}");
     }
 
     #[test]

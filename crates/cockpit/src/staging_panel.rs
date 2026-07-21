@@ -1,12 +1,15 @@
 //! The [S]taging panel — the cockpit face of build-from-inside (#20).
 //!
-//! The guest writes candidate boot-asset sets into its outbox vdisk; this
-//! panel is where dom0's operator sees them and decides. Three verbs:
+//! The guest pushes candidate boot-asset sets directly into dom0's pending
+//! area over ssh (ruling 943edd00); this panel is where dom0's operator
+//! sees them and decides. Three verbs:
 //!
-//! - **scan** — mount the outbox loop device read-only (`ro,noload`: dom0
-//!   must never write here, and must not replay the journal of a filesystem
-//!   the guest may hold rw right now), `Staging::scan_outbox` committed
-//!   candidates into the pending area on the state volume, unmount.
+//! - **scan** — refresh the pending list from the state volume. Used to
+//!   mount the guest's outbox loop device and scan it for newly-committed
+//!   candidates too; that outbox transport retired (ruling 4f6f4ab1 — the
+//!   ssh-push transport replaced it and dom0 is now the single writer of
+//!   its own pending area), so this is now just a re-read, kept for the
+//!   rare case something else wrote into pending between passes.
 //! - **authorize** — verify the candidate's `SHA256SUMS.sig` (courier'd by
 //!   the guest alongside the candidate, or dropped in by the operator over
 //!   dropbear) against the trust root baked into the cpio, and promote to
@@ -18,8 +21,7 @@
 //! same forensic pattern as the init/cockpit logs, and what the sim's
 //! STAGING-VERIFY greps.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -27,13 +29,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use rotten_apple_bootstrapper::thin_dom0_esp_state::{OUTBOX_LOOP_DEV, OUTBOX_MARKER};
 use rotten_apple_staging::{Candidate, Staging, Verdict, SIG, SUMS};
 
 use crate::widgets::centered_rect_abs;
 
-/// Where the outbox is mounted for the duration of a scan.
-pub const OUTBOX_MNT: &str = "/run/rotten-apple/outbox";
 /// Pending candidates live on the ESP — dom0-private (the guest gets
 /// loop-attached images, never the raw ESP), survives reboot, and above
 /// all BIG ENOUGH: staging copies the whole candidate here (TOCTOU —
@@ -95,54 +94,30 @@ pub fn log_line(s: &str) {
     }
 }
 
-/// The startup scan: on a real ThinDom0, ingest whatever the guest left in
-/// the outbox before the operator even opens the panel, and log the count.
-/// A no-op anywhere the dom0 marker is absent.
+/// The startup scan: on a real ThinDom0, log what's already pending before
+/// the operator even opens the panel. A no-op anywhere the dom0 marker is
+/// absent. Used to also mount+scan the guest's outbox first; the ssh-push
+/// transport (ruling 943edd00) writes directly into pending, and the
+/// outbox transport itself retired (ruling 4f6f4ab1), so there is nothing
+/// left to ingest here — pending already holds whatever arrived.
 pub fn startup_scan() {
     if !Path::new(DOM0_MARKER).is_file() {
         return;
     }
-    let (entries, _) = scan_and_list();
+    let entries = list_pending();
     log_line(&format!(
-        "startup scan: {} candidate(s) pending authorization",
+        "startup: {} candidate(s) pending authorization",
         entries.len()
     ));
 }
 
-/// Mount → scan committed candidates into pending → unmount → list pending.
-/// Every outcome is a returned note AND a staging.log line.
+/// Refresh + list pending. Used to also mount the guest's outbox and scan
+/// it for newly-committed candidates first (see module docs) — that
+/// transport is retired, so this is now just a re-read; kept as the [S]
+/// panel's manual "scan" verb for the rare case something else wrote into
+/// pending between background passes.
 pub fn scan_and_list() -> (Vec<Entry>, Vec<String>) {
-    let mut notes = Vec::new();
-    match mount_outbox() {
-        Ok(Some(mnt)) => {
-            match staging().scan_outbox(&mnt) {
-                Ok(results) if results.is_empty() => {
-                    notes.push("outbox: no committed candidates".to_string());
-                }
-                Ok(results) => {
-                    for (label, r) in results {
-                        match r {
-                            Ok(c) => notes.push(format!(
-                                "outbox '{label}': staged {} ({}, {} asset(s))",
-                                c.id, c.kind, c.assets.len()
-                            )),
-                            Err(e) => notes.push(format!("outbox '{label}': REFUSED — {e}")),
-                        }
-                    }
-                }
-                Err(e) => notes.push(format!("outbox scan failed: {e}")),
-            }
-            umount_outbox();
-        }
-        Ok(None) => notes.push(format!(
-            "no outbox ({OUTBOX_LOOP_DEV} absent) — guest submissions unavailable"
-        )),
-        Err(e) => notes.push(format!("outbox mount failed: {e}")),
-    }
-    for n in &notes {
-        log_line(n);
-    }
-    (list_pending(), notes)
+    (list_pending(), Vec::new())
 }
 
 /// How many pending entries still need the OPERATOR's attention, not just
@@ -286,50 +261,28 @@ pub struct AutoPass {
     pub notes: Vec<String>,
     /// A candidate that went live THIS pass — the banner + toast trigger.
     pub promoted: Option<String>,
-    /// False when the outbox mount failed (the caller backs off).
-    pub outbox_ok: bool,
 }
 
 /// The background pass that makes the operator's signature the LAST human
 /// act (their ask, 2026-07-20: console-only, every extra rune is an error
-/// budget): rescan the outbox, then verify-and-promote any pending
-/// candidate whose signature arrived — by outbox sidecar or dropbear
-/// courier alike. The signature IS the authorization (trust posture
-/// 5e83f0b6: the hardware key gates what boots, a keypress gates nothing)
-/// — [a] remains as the manual path, this just stops demanding it.
+/// budget): verify-and-promote any pending candidate whose signature
+/// arrived — dropbear courier (the ssh-push transport writes straight into
+/// pending, ruling 943edd00) or a hand-dropped sidecar alike. The
+/// signature IS the authorization (trust posture 5e83f0b6: the hardware
+/// key gates what boots, a keypress gates nothing) — [a] remains as the
+/// manual path, this just stops demanding it. Used to also mount + rescan
+/// the guest's outbox first; that transport retired (ruling 4f6f4ab1), so
+/// there is nothing left to ingest here beyond what's already pending.
 ///
 /// `attempted` remembers signatures that already failed verification
 /// (keyed by candidate id, valued by a hash of the sig bytes) so a bad
 /// signature is refused ONCE, not re-verified every pass forever; a fixed
 /// signature (different bytes) retries immediately.
 pub fn auto_pass(attempted: &mut std::collections::HashMap<String, u64>) -> AutoPass {
-    let mut out = AutoPass { outbox_ok: true, ..Default::default() };
-    // Same gate as startup_scan: never mount loop devices on a dev box.
+    let mut out = AutoPass::default();
+    // Same gate as startup_scan: never touch loop devices on a dev box.
     if !Path::new(DOM0_MARKER).is_file() {
         return out;
-    }
-
-    // Ingest whatever the guest committed (or signed) since last pass.
-    match mount_outbox() {
-        Ok(Some(mnt)) => {
-            if let Ok(results) = staging().scan_outbox(&mnt) {
-                for (label, r) in results {
-                    match r {
-                        // Staging is idempotent by content id; only report
-                        // arrivals the pending area didn't already hold in
-                        // this exact shape (sig included).
-                        Ok(_) => {}
-                        Err(e) => out.notes.push(format!("outbox '{label}': REFUSED — {e}")),
-                    }
-                }
-            }
-            umount_outbox();
-        }
-        Ok(None) => {} // no outbox on this machine — quietly done
-        Err(e) => {
-            out.outbox_ok = false;
-            out.notes.push(format!("outbox mount failed: {e}"));
-        }
     }
 
     for e in list_pending() {
@@ -347,8 +300,9 @@ pub fn auto_pass(attempted: &mut std::collections::HashMap<String, u64>) -> Auto
         }
 
         // The boot that already runs this candidate: mark, never
-        // re-announce. (The guest's outbox keeps the candidate until its
-        // next `submit --clean`, so every boot re-stages it.)
+        // re-announce — a pending entry can outlive its own promote (e.g.
+        // this is the first pass since it went live) without the
+        // `.promoted` marker having caught up yet.
         if staging().assets_match_live(&id).unwrap_or(false) {
             mark_promoted(&id);
             log_line(&format!("{id}: already live — marked promoted, nothing to do"));
@@ -385,36 +339,6 @@ pub fn reject_entry(id: &str) -> String {
     note
 }
 
-/// Mount the outbox read-only. `Ok(None)` = no outbox device on this
-/// machine (not an error: the guest simply can't submit here).
-fn mount_outbox() -> Result<Option<PathBuf>, String> {
-    if !Path::new(OUTBOX_LOOP_DEV).exists() {
-        return Ok(None);
-    }
-    let mnt = PathBuf::from(OUTBOX_MNT);
-    std::fs::create_dir_all(&mnt).map_err(|e| format!("mkdir {OUTBOX_MNT}: {e}"))?;
-    let out = Command::new("timeout")
-        .args(["5", "mount", "-o", "ro,noload", OUTBOX_LOOP_DEV, OUTBOX_MNT])
-        .output()
-        .map_err(|e| format!("spawn mount: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "mount {OUTBOX_LOOP_DEV}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    // Prove it's OUR filesystem before trusting a byte of it.
-    if !mnt.join(OUTBOX_MARKER).is_file() {
-        umount_outbox();
-        return Err("mounted filesystem carries no outbox marker".to_string());
-    }
-    Ok(Some(mnt))
-}
-
-fn umount_outbox() {
-    let _ = Command::new("umount").arg(OUTBOX_MNT).output();
-}
-
 /// The panel overlay. Follows the host-resources overlay shape: centered,
 /// cleared, bordered paragraph over the Normal body.
 pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], selected: usize) {
@@ -434,7 +358,7 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
 
     if entries.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  none pending — [S] rescans the guest's outbox",
+            "  none pending — push a candidate with `rotten-apple submit`",
             dim,
         )));
     }

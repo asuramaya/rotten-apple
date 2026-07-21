@@ -33,7 +33,8 @@ pub struct SealRequest {
     pub key_handle: PathBuf,
     pub namespace: String,
     /// The file to sign. The signature is written beside it as
-    /// `<message>.sig` — the ssh-keygen convention the outbox expects.
+    /// `<message>.sig` — the ssh-keygen convention dom0's pending-candidate
+    /// sidecar (`SHA256SUMS.sig`) expects.
     pub message: PathBuf,
 }
 

@@ -61,11 +61,40 @@ const SSH_OPTS: &[&str] = &[
     "-o", "ConnectTimeout=5",
 ];
 
-/// Local scratch area for the push transport — THIS guest's own tmpfs,
-/// never shared with dom0. (That sharing is exactly the bug class the
-/// push transport exists to close — nothing here is ever exposed to dom0
-/// as a block device again.)
-const PUSH_SCRATCH_ROOT: &str = "/run/rotten-apple/push";
+/// Resolve the local scratch base for the push transport — must be
+/// somewhere the INVOKING USER can write, since submit/seal run as the
+/// plain user (not sudo — the ssh key pushing to dom0 is theirs, not
+/// root's). A bare `/run/rotten-apple/...` path 403's on first use:
+/// `/run/rotten-apple` is root-owned (drwxr-xr-x root root), so `mkdir`
+/// under it as a plain user fails "Permission denied (os error 13)" —
+/// the operator's actual hit, live-testing this transport.
+///
+/// Preferred: `$XDG_RUNTIME_DIR` (the correct per-user runtime tmpfs, e.g.
+/// `/run/user/1000` — owned BY that user) joined with `rotten-apple/push`.
+/// Falls back to `std::env::temp_dir()` (`/tmp`) joined with a
+/// uid-suffixed subdir, so two users sharing one box's `/tmp` (which has
+/// no per-user isolation the way `/run/user/<uid>` does) can't collide
+/// and can't squat on each other's scratch.
+///
+/// Pure over its inputs so the resolution logic is testable without
+/// mutating process-global env state; [`push_scratch_root`] is the live
+/// call site that actually reads the environment.
+fn resolve_push_scratch_base(xdg_runtime_dir: Option<&str>, uid: u32) -> PathBuf {
+    match xdg_runtime_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("rotten-apple/push"),
+        _ => std::env::temp_dir().join(format!("rotten-apple-push-{uid}")),
+    }
+}
+
+/// The live scratch base — never root-owned, never needs a privileged
+/// mkdir: whichever branch [`resolve_push_scratch_base`] picks resolves
+/// to a path the invoking user already owns (or a fresh subdir under one
+/// they own), so plain `create_dir_all` at the call sites below is always
+/// sufficient. No root/sudo step, ever, for the push path.
+fn push_scratch_root() -> PathBuf {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    resolve_push_scratch_base(xdg.as_deref(), unsafe { libc::getuid() })
+}
 
 /// The full `ssh <opts> root@<dom0> <remote_cmd>` argv — pure, so the exact
 /// invocation (option order, destination, the one command argument) is
@@ -257,11 +286,12 @@ fn submit_push(
     sig: Option<PathBuf>,
     clean: bool,
 ) -> ExitCode {
+    let scratch_root = push_scratch_root();
     if clean {
-        match std::fs::remove_dir_all(PUSH_SCRATCH_ROOT) {
-            Ok(()) => println!("cleaned local push scratch ({PUSH_SCRATCH_ROOT})"),
+        match std::fs::remove_dir_all(&scratch_root) {
+            Ok(()) => println!("cleaned local push scratch ({})", scratch_root.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("submit: clean {PUSH_SCRATCH_ROOT}: {e}"),
+            Err(e) => eprintln!("submit: clean {}: {e}", scratch_root.display()),
         }
         println!(
             "note: --clean only clears THIS guest's local scratch — dom0's \
@@ -274,7 +304,7 @@ fn submit_push(
     }
 
     let label = label.unwrap_or_else(|| kind.to_string());
-    let dir = PathBuf::from(PUSH_SCRATCH_ROOT).join(&label);
+    let dir = scratch_root.join(&label);
     let sums = match assemble_candidate_dir(&dir, assets, names, kind) {
         Ok(s) => s,
         Err(e) => {
@@ -697,7 +727,7 @@ fn seal_dom0_pending(namespace: &str, key_handle: &Path, label: Option<String>) 
     println!("==> candidate {id}");
     print!("{sums}");
 
-    let scratch = PathBuf::from(PUSH_SCRATCH_ROOT).join(format!("seal-{id}"));
+    let scratch = push_scratch_root().join(format!("seal-{id}"));
     if let Err(e) = std::fs::create_dir_all(&scratch) {
         eprintln!("seal: mkdir {}: {e}", scratch.display());
         return ExitCode::from(2);
@@ -1146,6 +1176,36 @@ mod tests {
     // "remote commands" are just POSIX shell scripts — running those
     // scripts for real against a local fake pending tree instead of only
     // string-matching them.
+
+    #[test]
+    fn scratch_base_prefers_xdg_runtime_dir_when_set() {
+        // The per-user runtime tmpfs (/run/user/<uid>, owned BY that
+        // user) is the right home — never the root-owned /run/rotten-
+        // apple that bit the operator on the first live push.
+        assert_eq!(
+            resolve_push_scratch_base(Some("/run/user/1000"), 1000),
+            PathBuf::from("/run/user/1000/rotten-apple/push"),
+        );
+    }
+
+    #[test]
+    fn scratch_base_falls_back_to_temp_dir_with_uid_when_xdg_absent() {
+        let expected = std::env::temp_dir().join("rotten-apple-push-1000");
+        assert_eq!(resolve_push_scratch_base(None, 1000), expected);
+        // An empty XDG_RUNTIME_DIR (some odd environments export it empty
+        // rather than unsetting it) must fall back too, not join onto "".
+        assert_eq!(resolve_push_scratch_base(Some(""), 1000), expected);
+    }
+
+    #[test]
+    fn scratch_base_uid_suffix_keeps_two_users_apart_in_shared_tmp() {
+        // /tmp has no per-user isolation the way /run/user/<uid> does —
+        // the uid suffix is what stops two operators on one box from
+        // colliding on (or squatting in) each other's scratch.
+        let a = resolve_push_scratch_base(None, 1000);
+        let b = resolve_push_scratch_base(None, 1001);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn ssh_argv_is_opts_then_destination_then_one_command_argument() {

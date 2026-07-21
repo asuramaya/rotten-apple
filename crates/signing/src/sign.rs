@@ -127,8 +127,20 @@ pub fn seal(req: &SealRequest, on_touch: impl FnOnce()) -> Result<PathBuf, SealE
     let _ = std::fs::remove_file(&sig);
 
     on_touch();
+    // The PIN + touch are a DELIBERATE terminal ceremony — the operator is
+    // sitting at the console. On a GNOME session DISPLAY is set, so
+    // ssh-keygen tries to route the PIN prompt through a GUI helper
+    // (/usr/bin/ssh-askpass) instead of the terminal; when that binary isn't
+    // installed it dies with "ssh_askpass: exec(...): No such file or
+    // directory" and the seal fails in a way that reads as "key not
+    // detected" (operator seal failure 2026-07-21). Force the PIN prompt
+    // back to the terminal, and strip DISPLAY/SSH_ASKPASS from the child so
+    // it can never re-trigger a GUI helper that may be absent.
     let out = Command::new("ssh-keygen")
         .args(keygen_argv(req))
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("DISPLAY")
+        .env_remove("SSH_ASKPASS")
         .output()
         .map_err(|e| SealError::Io(e.to_string()))?;
     if !out.status.success() {

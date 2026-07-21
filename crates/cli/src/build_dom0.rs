@@ -11,11 +11,15 @@
 //! - **repack** (default, fast): take the CURRENT dom0 cpio, unpack it,
 //!   swap `/usr/local/bin/rotten-apple` for the freshly-built binary,
 //!   refresh the binary-owned artifacts (/init + the baked RA scripts,
-//!   emitted by the new binary itself — thread b93d0499), repack. Seconds,
-//!   no mirror, no mmdebstrap — this is the loop you run fifty times a
-//!   day. Machine truth (module closure, wifi creds, manifests, census)
-//!   rides through untouched. The source cpio comes from `--from` (fetch
-//!   it once from dom0 over dropbear — see the command's help).
+//!   emitted by the new binary itself — thread b93d0499), regenerate
+//!   `user-desktop.toml` from the image's persisted host facts (thread
+//!   94e6c9b8 — `refresh_user_desktop_manifest`; config is DERIVED
+//!   machine-state, not binary-owned, so it refreshes on its own path
+//!   rather than joining the binary-owned set), repack. Seconds, no
+//!   mirror, no mmdebstrap — this is the loop you run fifty times a day.
+//!   Machine truth that has no generator (module closure, wifi creds,
+//!   census) rides through untouched. The source cpio comes from `--from`
+//!   (fetch it once from dom0 over dropbear — see the command's help).
 //!
 //! - **full** (`--full`, slow): `build_rootfs` from scratch against
 //!   `lift-inputs.json`. For changes the repack can't carry — a new suite,
@@ -223,6 +227,14 @@ pub fn repack_with_binary(from: &Path, binary: &Path, out: &Path) -> Result<(), 
     // running executable stays version-consistent.
     refresh_binary_owned(&root, binary)?;
 
+    // Regenerate user-desktop.toml from the image's own persisted host
+    // facts — the config-is-derived-not-baked fix (thread 94e6c9b8).
+    // Renders with THIS process's own generator, not the target binary's
+    // (unlike refresh_binary_owned's emit-baked shell-out) — version-
+    // consistent in the common case (`--binary` defaults to the running
+    // executable), a caveat when `--binary` names a different build.
+    refresh_user_desktop_manifest(&root)?;
+
     // The seal transport's binaries: RAM-pushed usbip tools die on every
     // reboot (the operator re-bridged by hand twice on 2026-07-20). If the
     // image lacks them and this build host carries the kernel-matched pair
@@ -306,6 +318,206 @@ fn read_lift_input(root: &Path, key: &str) -> Option<String> {
 /// every GPU driver" (the prune's only safe answer).
 fn read_framebuffer_driver(root: &Path) -> Option<String> {
     read_lift_input(root, "framebuffer_gpu_driver")
+}
+
+/// Regenerate `/etc/rotten-apple/user-desktop.toml` + the visible/debug
+/// sibling from the image's own persisted host facts + the CURRENT
+/// generator — the doctrine fix for thread 94e6c9b8 ("config is derived
+/// machine-state, not binary-owned"; `render_user_desktop_manifest`
+/// structurally cannot be a zero-arg baked artifact like /init, since it
+/// needs per-machine facts a universal binary can't carry).
+///
+/// v2 lift-inputs.json carries those facts directly. An image lifted
+/// before v2 existed has none — this machine already lifted once, so a
+/// naive refresh reading absent keys would regenerate a BROKEN manifest
+/// (no root device, wrong storage). Migration: fall back to parsing the
+/// image's own currently-deployed user-desktop.toml (rendered at the
+/// original lift, so it already carries the true facts) and backfill
+/// lift-inputs.json to v2 so future repacks skip the fallback.
+fn refresh_user_desktop_manifest(root: &Path) -> Result<(), String> {
+    use rotten_apple_bootstrapper::thin_dom0_manifest::{
+        render_user_desktop_manifest, UserDesktopDisplayMode, UserDesktopInputs,
+        USER_DESKTOP_MANIFEST_FILENAME, USER_DESKTOP_VISIBLE_MANIFEST_FILENAME,
+    };
+
+    let (facts, gpu_bdf, migrated) = match host_facts_from_lift_inputs(root) {
+        Some(facts) => (facts, gpu_bdf_from_lift_inputs(root), false),
+        None => match host_facts_from_existing_manifest(root) {
+            Some((facts, gpu_bdf)) => (facts, gpu_bdf, true),
+            None => {
+                eprintln!(
+                    "    WARNING: could not determine user-desktop host facts from \
+                     lift-inputs.json OR the existing manifest — user-desktop.toml \
+                     rides through UNCHANGED (present_on_panel and any other \
+                     generator change will not take effect until the next \
+                     bare-metal lift)."
+                );
+                return Ok(());
+            }
+        },
+    };
+
+    let primary = render_user_desktop_manifest(&facts, &UserDesktopInputs {
+        gpu_bdf: gpu_bdf.clone(),
+        display_mode: UserDesktopDisplayMode::ParavirtOnly,
+        tpm_mode: rotten_apple_manifest::TpmMode::None,
+        autostart_enabled: true,
+        present_on_panel: true,
+    });
+    let visible = render_user_desktop_manifest(&facts, &UserDesktopInputs {
+        gpu_bdf: gpu_bdf.clone(),
+        display_mode: UserDesktopDisplayMode::ParavirtOnly,
+        tpm_mode: rotten_apple_manifest::TpmMode::None,
+        autostart_enabled: false,
+        present_on_panel: false,
+    });
+
+    let etc_dir = root.join("etc/rotten-apple");
+    std::fs::write(etc_dir.join(USER_DESKTOP_MANIFEST_FILENAME), &primary)
+        .map_err(|e| format!("write user-desktop.toml: {e}"))?;
+    std::fs::write(etc_dir.join(USER_DESKTOP_VISIBLE_MANIFEST_FILENAME), &visible)
+        .map_err(|e| format!("write user-desktop-visible.toml: {e}"))?;
+
+    if migrated {
+        backfill_lift_inputs_v2(root, &facts, gpu_bdf.as_deref())?;
+        println!(
+            "    user-desktop.toml regenerated (migrated host facts from the \
+             existing manifest into lift-inputs.json v2)"
+        );
+    } else {
+        println!("    user-desktop.toml regenerated from lift-inputs.json");
+    }
+    Ok(())
+}
+
+/// The 2 required + 2 optional facts from lift-inputs.json v2+. `None`
+/// means "this image predates v2" — not "the host has no boot partition"
+/// (that's still representable: the required keys present, `boot_partition`
+/// itself JSON `null`).
+fn host_facts_from_lift_inputs(
+    root: &Path,
+) -> Option<rotten_apple_bootstrapper::thin_dom0_manifest::UserDesktopHostFacts> {
+    let user_root_device = read_lift_input(root, "user_root_device")?;
+    let user_root_partition = read_lift_input(root, "user_root_partition")?;
+    Some(rotten_apple_bootstrapper::thin_dom0_manifest::UserDesktopHostFacts {
+        user_root_device: PathBuf::from(user_root_device),
+        user_root_partition: PathBuf::from(user_root_partition),
+        boot_partition: read_lift_input(root, "boot_partition").map(PathBuf::from),
+    })
+}
+
+/// `framebuffer_gpu_bdf` rides in lift-inputs.json alongside the 4 host
+/// facts (same v2 addition) but isn't part of `UserDesktopHostFacts` — it's
+/// a `UserDesktopInputs` field, not something the generator's storage/boot
+/// sections read from the plan.
+fn gpu_bdf_from_lift_inputs(root: &Path) -> Option<String> {
+    read_lift_input(root, "framebuffer_gpu_bdf")
+}
+
+/// MIGRATION: parse the 4 host facts + the GPU BDF back out of the image's
+/// own currently-deployed user-desktop.toml, for an image lifted before v2
+/// lift-inputs.json existed. That manifest was rendered from the true facts
+/// at the original lift, so it's a faithful source — the guest itself
+/// cannot re-derive them (see module docs on `ThinDom0Plan::for_this_host`).
+fn host_facts_from_existing_manifest(
+    root: &Path,
+) -> Option<(rotten_apple_bootstrapper::thin_dom0_manifest::UserDesktopHostFacts, Option<String>)> {
+    let path = root.join("etc/rotten-apple").join(
+        rotten_apple_bootstrapper::thin_dom0_manifest::USER_DESKTOP_MANIFEST_FILENAME,
+    );
+    let text = std::fs::read_to_string(path).ok()?;
+    let profile = rotten_apple_manifest::Profile::from_str(&text).ok()?;
+
+    let user_root_partition = PathBuf::from(profile.storage.root.source.clone()?);
+
+    // `[boot] cmdline` carries "root=<device> ..." — the LV/mapper path,
+    // distinct from `storage.root.source` (the partition holding the LUKS
+    // container).
+    let cmdline = profile.boot.cmdline.as_deref()?;
+    let user_root_device = cmdline
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("root="))
+        .map(PathBuf::from)?;
+
+    // extra_disks holds [boot?, synthetic-ESP, outbox] in that order (see
+    // render_storage_section) — the boot partition, when present, is the
+    // one entry whose source is neither fixed loop-device constant.
+    let boot_partition = profile.storage.extra_disks.iter()
+        .filter_map(|d| d.source.as_deref())
+        .find(|s| {
+            *s != rotten_apple_bootstrapper::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV
+                && *s != rotten_apple_bootstrapper::thin_dom0_esp_state::OUTBOX_LOOP_DEV
+        })
+        .map(PathBuf::from);
+
+    let framebuffer_gpu_bdf = (profile.gpu.mode == "passthrough")
+        .then(|| profile.gpu.device.clone())
+        .flatten();
+
+    Some((
+        rotten_apple_bootstrapper::thin_dom0_manifest::UserDesktopHostFacts {
+            user_root_device,
+            user_root_partition,
+            boot_partition,
+        },
+        framebuffer_gpu_bdf,
+    ))
+}
+
+/// Migration half of the transition: patch the 4 new host-fact keys +
+/// version bump into the tree's lift-inputs.json by TEXT SURGERY, not full
+/// JSON parsing — same hand-rolled philosophy as `read_lift_input` (this
+/// crate deliberately has no serde_json dependency). Some existing keys
+/// (`wifi_module_holders`, `host_loaded_modules`) are arrays `read_lift_input`
+/// was never built to round-trip, so this only ever APPENDS scalar keys
+/// before the object's closing brace and touches nothing else byte-for-byte.
+fn backfill_lift_inputs_v2(
+    root: &Path,
+    facts: &rotten_apple_bootstrapper::thin_dom0_manifest::UserDesktopHostFacts,
+    gpu_bdf: Option<&str>,
+) -> Result<(), String> {
+    let path = root.join("etc/rotten-apple/lift-inputs.json");
+    let existing = std::fs::read_to_string(&path).ok();
+
+    let boot_json = match &facts.boot_partition {
+        Some(p) => format!("\"{}\"", json_escape(&p.to_string_lossy())),
+        None => "null".to_string(),
+    };
+    let gpu_json = match gpu_bdf {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".to_string(),
+    };
+    let new_keys = format!(
+        "\"user_root_device\": \"{}\",\n  \"user_root_partition\": \"{}\",\n  \
+         \"boot_partition\": {boot_json},\n  \"framebuffer_gpu_bdf\": {gpu_json}\n",
+        json_escape(&facts.user_root_device.to_string_lossy()),
+        json_escape(&facts.user_root_partition.to_string_lossy()),
+    );
+
+    let text = match existing {
+        Some(text) if text.trim_start().starts_with('{') => {
+            let last_brace = text.rfind('}')
+                .ok_or_else(|| "lift-inputs.json has no closing brace".to_string())?;
+            let has_content = !text[..last_brace].trim_end().ends_with('{');
+            let mut patched = text[..last_brace].to_string();
+            if has_content {
+                patched.push_str(",\n  ");
+            }
+            patched.push_str(&new_keys);
+            patched.push_str(&text[last_brace..]);
+            if patched.contains("\"lift_inputs_version\": 1") {
+                patched.replacen("\"lift_inputs_version\": 1", "\"lift_inputs_version\": 2", 1)
+            } else {
+                patched
+            }
+        }
+        _ => format!("{{\n  \"lift_inputs_version\": 2,\n  {new_keys}}}\n"),
+    };
+    std::fs::write(&path, text).map_err(|e| format!("write lift-inputs.json: {e}"))
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Install the baked binary as the guest's own CLI. Temp + rename in the
@@ -784,6 +996,172 @@ mod tests {
         let out = t.join("out.cpio.gz");
         let r = repack_with_binary(&src_cpio, &newbin, &out);
         assert!(r.is_err(), "must refuse a cpio that isn't a dom0 image");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A fixture dom0 tree carrying a real user-desktop.toml (as a prior
+    /// lift would have rendered it) — shared by the manifest-refresh tests.
+    /// `lift_inputs_body` is written verbatim as lift-inputs.json.
+    fn make_manifest_fixture(t: &Path, lift_inputs_body: &str) -> (PathBuf, String) {
+        use rotten_apple_bootstrapper::thin_dom0_manifest::{
+            render_user_desktop_manifest, UserDesktopDisplayMode, UserDesktopHostFacts,
+            UserDesktopInputs, USER_DESKTOP_MANIFEST_FILENAME,
+        };
+        let src_root = t.join("src");
+        std::fs::create_dir_all(src_root.join("usr/local/bin")).unwrap();
+        std::fs::create_dir_all(src_root.join("etc/rotten-apple")).unwrap();
+        std::fs::create_dir_all(src_root.join("usr/lib/x86_64-linux-gnu")).unwrap();
+        std::fs::write(src_root.join(BINARY_IN_CPIO), b"OLD BINARY").unwrap();
+        std::fs::write(
+            src_root.join("usr/lib/x86_64-linux-gnu/libudev.so.1"),
+            b"solib",
+        )
+        .unwrap();
+
+        // The "currently deployed" manifest — pre-fix shape, no
+        // present_on_panel, exactly what a prior lift would have written.
+        let facts = UserDesktopHostFacts {
+            user_root_device: PathBuf::from("/dev/mapper/ubuntu--vg-ubuntu--lv"),
+            user_root_partition: PathBuf::from(
+                "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"),
+            boot_partition: Some(PathBuf::from(
+                "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+        };
+        let current = render_user_desktop_manifest(&facts, &UserDesktopInputs {
+            gpu_bdf: Some("0000:00:02.0".into()),
+            display_mode: UserDesktopDisplayMode::ParavirtOnly,
+            tpm_mode: rotten_apple_manifest::TpmMode::None,
+            autostart_enabled: true,
+            present_on_panel: false,
+        });
+        std::fs::write(
+            src_root.join("etc/rotten-apple").join(USER_DESKTOP_MANIFEST_FILENAME),
+            &current,
+        )
+        .unwrap();
+        std::fs::write(
+            src_root.join("etc/rotten-apple/lift-inputs.json"),
+            lift_inputs_body,
+        )
+        .unwrap();
+
+        let src_cpio = t.join("src.cpio.gz");
+        run_in(
+            "make src",
+            &src_root,
+            &format!("find . | cpio -o -H newc --quiet | gzip > {}", shq(&src_cpio)),
+        )
+        .unwrap();
+        (src_cpio, current)
+    }
+
+    #[test]
+    fn repack_regenerates_user_desktop_manifest_from_lift_inputs_v2() {
+        // Ra's diff-verify ask (msg 994): regenerating from the SAME host
+        // facts must change ONLY the intended field (present_on_panel) —
+        // nothing else. A regenerate that silently changes storage/
+        // network/anything else is a corruption, not a refresh.
+        if !(have("cpio") && have("gzip")) {
+            return;
+        }
+        let t = tempdir("ra-manifest-refresh-test").unwrap();
+        let (src_cpio, current) = make_manifest_fixture(&t,
+            "{\n  \"lift_inputs_version\": 2,\n  \"suite\": \"noble\",\n  \
+             \"user_root_device\": \"/dev/mapper/ubuntu--vg-ubuntu--lv\",\n  \
+             \"user_root_partition\": \"/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3\",\n  \
+             \"boot_partition\": \"/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2\",\n  \
+             \"framebuffer_gpu_bdf\": \"0000:00:02.0\"\n}\n");
+
+        let newbin = t.join("newbin"); // no emit-baked support — isolates the manifest refresh
+        std::fs::write(&newbin, b"NEW BINARY").unwrap();
+        let out = t.join("out.cpio.gz");
+        repack_with_binary(&src_cpio, &newbin, &out).unwrap();
+
+        let check = t.join("check");
+        std::fs::create_dir_all(&check).unwrap();
+        run_in(
+            "unpack out",
+            &check,
+            &format!("gzip -dc {} | cpio -idm --quiet", shq(&out)),
+        )
+        .unwrap();
+        let regenerated = std::fs::read_to_string(
+            check.join("etc/rotten-apple")
+                .join(rotten_apple_bootstrapper::thin_dom0_manifest::USER_DESKTOP_MANIFEST_FILENAME),
+        )
+        .unwrap();
+
+        // The load-bearing diff-verify: current + regenerated must differ
+        // by EXACTLY the present_on_panel line, nothing else.
+        let current_lines: Vec<&str> = current.lines().collect();
+        let regenerated_lines: Vec<&str> = regenerated.lines().collect();
+        let added: Vec<&&str> = regenerated_lines.iter()
+            .filter(|l| !current_lines.contains(l))
+            .collect();
+        assert_eq!(added, vec![&"present_on_panel   = true"],
+            "regenerate must add ONLY the present_on_panel line — current:\n{current}\nregenerated:\n{regenerated}");
+        let removed: Vec<&&str> = current_lines.iter()
+            .filter(|l| !regenerated_lines.contains(l))
+            .collect();
+        assert!(removed.is_empty(),
+            "regenerate must never DROP a line from the current manifest: {removed:?}");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn repack_migrates_v1_lift_inputs_by_parsing_the_existing_manifest() {
+        // Ra's "gap to close" (msg 994): this machine already lifted
+        // before v2 existed, so lift-inputs.json lacks the 4 facts. A
+        // naive refresh reading absent keys would regenerate a BROKEN
+        // manifest (no root device, wrong storage) — must fall back to
+        // the image's own deployed manifest instead, and backfill v2 so
+        // the NEXT repack doesn't need the fallback again.
+        if !(have("cpio") && have("gzip")) {
+            return;
+        }
+        let t = tempdir("ra-migrate-test").unwrap();
+        let (src_cpio, _current) = make_manifest_fixture(&t,
+            "{\n  \"lift_inputs_version\": 1,\n  \"suite\": \"noble\"\n}\n");
+
+        let newbin = t.join("newbin");
+        std::fs::write(&newbin, b"NEW BINARY").unwrap();
+        let out = t.join("out.cpio.gz");
+        repack_with_binary(&src_cpio, &newbin, &out).unwrap();
+
+        let check = t.join("check");
+        std::fs::create_dir_all(&check).unwrap();
+        run_in(
+            "unpack out",
+            &check,
+            &format!("gzip -dc {} | cpio -idm --quiet", shq(&out)),
+        )
+        .unwrap();
+
+        let regenerated = std::fs::read_to_string(
+            check.join("etc/rotten-apple")
+                .join(rotten_apple_bootstrapper::thin_dom0_manifest::USER_DESKTOP_MANIFEST_FILENAME),
+        )
+        .unwrap();
+        assert!(
+            regenerated.contains(
+                "source = \"/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3\""
+            ),
+            "migrated regenerate must carry the REAL root partition, not a \
+             broken/empty one: {regenerated}"
+        );
+        assert!(regenerated.contains("present_on_panel   = true"),
+                "migration must still apply the present_on_panel fix: {regenerated}");
+
+        let backfilled = std::fs::read_to_string(
+            check.join("etc/rotten-apple/lift-inputs.json"),
+        )
+        .unwrap();
+        assert!(backfilled.contains("\"lift_inputs_version\": 2"),
+                "lift-inputs.json must be backfilled to v2: {backfilled}");
+        assert!(backfilled.contains("\"user_root_partition\""),
+                "lift-inputs.json must be backfilled with the migrated facts: {backfilled}");
+        assert!(backfilled.contains("\"suite\": \"noble\""),
+                "backfill must PRESERVE pre-existing keys, not clobber them: {backfilled}");
         let _ = std::fs::remove_dir_all(&t);
     }
 }

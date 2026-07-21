@@ -559,21 +559,24 @@ impl ThinDom0Plan {
         // display. Passthrough (guest takes the physical iGPU, dom0 goes
         // headless, reached over SSH) is the eventual daily-driver target —
         // flipped here once visible boot is solid. (Decision 2026-06-03.)
-        let user_desktop_manifest = render_user_desktop_manifest(self, &UserDesktopInputs {
+        let user_desktop_facts = crate::thin_dom0_manifest::UserDesktopHostFacts::from(self);
+        let user_desktop_manifest = render_user_desktop_manifest(&user_desktop_facts, &UserDesktopInputs {
             gpu_bdf: self.framebuffer_gpu_bdf.clone(),
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: rotten_apple_manifest::TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         // Second profile baked alongside: an always-visible paravirtual view
         // for passphrase / LUKS bring-up. Never autostarted — cockpit offers
         // it as the manual fallback when the primary guest can't surface its
         // own console.
-        let user_desktop_visible_manifest = render_user_desktop_manifest(self, &UserDesktopInputs {
+        let user_desktop_visible_manifest = render_user_desktop_manifest(&user_desktop_facts, &UserDesktopInputs {
             gpu_bdf: self.framebuffer_gpu_bdf.clone(),
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: rotten_apple_manifest::TpmMode::None,
             autostart_enabled: false,
+            present_on_panel: false,
         });
         let cli_binary = std::env::current_exe()
             .map_err(|e| ThinDom0Error::PreFlight(
@@ -633,6 +636,8 @@ impl ThinDom0Plan {
             rotten_apple_binary: cli_binary,
             user_desktop_manifest: user_desktop_manifest.clone(),
             user_desktop_visible_manifest,
+            user_desktop_host_facts: user_desktop_facts,
+            framebuffer_gpu_bdf: self.framebuffer_gpu_bdf.clone(),
             framebuffer_gpu_driver: framebuffer_gpu_driver(),
             authorized_ssh_keys,
             wifi_networks,

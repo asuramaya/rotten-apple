@@ -54,6 +54,19 @@ pub struct RootfsSpec {
     /// the cpio. Used by the recovery GRUB entry to keep the guest on
     /// a visible paravirtual display path during passphrase bring-up.
     pub user_desktop_visible_manifest: String,
+    /// The 4 host-specific facts `thin_dom0_manifest::render_user_desktop_manifest`
+    /// consumes (see `UserDesktopHostFacts`) — persisted into
+    /// lift-inputs.json (v2+) alongside the rendered manifest strings above,
+    /// so a `build-dom0` repack (which runs inside the guest, with no
+    /// `ThinDom0Plan` — that comes only from bare-metal host detection) can
+    /// regenerate the manifest from machine state instead of shipping it as
+    /// dead weight that never refreshes. Thread 94e6c9b8.
+    pub user_desktop_host_facts: crate::thin_dom0_manifest::UserDesktopHostFacts,
+    /// PCI BDF of the framebuffer GPU (e.g. "0000:00:02.0"), distinct from
+    /// `framebuffer_gpu_driver` (the kernel driver NAME) below — the BDF is
+    /// what `UserDesktopInputs::gpu_bdf` needs to re-render the manifest's
+    /// `[gpu]` section on a repack refresh.
+    pub framebuffer_gpu_bdf: Option<String>,
     /// Kernel driver bound to the framebuffer GPU on the host being
     /// provisioned (e.g. "i915", "amdgpu", "nouveau"), as detected at
     /// install time. Drives which firmware blobs get bundled into the cpio
@@ -2586,8 +2599,17 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // xen stubs — so an in-guest `submit --build` pulls this file (+
     // census.json) from dom0 over dropbear and feeds build_rootfs the
     // machine's real truth. Keys mirror RootfsSpec field names.
+    //
+    // v2 (thread 94e6c9b8): added the 4 user-desktop-manifest host facts —
+    // build-dom0's repack refresh needs them to regenerate
+    // user-desktop.toml, and they were previously nowhere in this file. An
+    // image lifted before v2 lacks these keys; build-dom0 migrates by
+    // parsing them back out of its own already-deployed user-desktop.toml
+    // (see `refresh_user_desktop_manifest` / `host_facts_from_existing_manifest`
+    // in crates/cli/src/build_dom0.rs) rather than treating their absence
+    // as a hard error.
     let lift_inputs = serde_json::json!({
-        "lift_inputs_version": 1,
+        "lift_inputs_version": 2,
         "suite": spec.suite,
         "xen_version": spec.xen_version,
         "mirror": spec.mirror,
@@ -2596,6 +2618,11 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
         "wifi_driver": spec.wifi_driver,
         "wifi_module_holders": spec.wifi_module_holders,
         "host_loaded_modules": spec.host_loaded_modules,
+        "user_root_device": spec.user_desktop_host_facts.user_root_device.to_string_lossy(),
+        "user_root_partition": spec.user_desktop_host_facts.user_root_partition.to_string_lossy(),
+        "boot_partition": spec.user_desktop_host_facts.boot_partition.as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
+        "framebuffer_gpu_bdf": spec.framebuffer_gpu_bdf,
     });
     std::fs::write(
         etc_dir.join("lift-inputs.json"),
@@ -2765,6 +2792,14 @@ mod tests {
             rotten_apple_binary: PathBuf::from("/usr/local/bin/rotten-apple"),
             user_desktop_manifest: String::from("# stub user-desktop manifest"),
             user_desktop_visible_manifest: String::from("# stub visible-debug manifest"),
+            user_desktop_host_facts: crate::thin_dom0_manifest::UserDesktopHostFacts {
+                user_root_device: PathBuf::from("/dev/mapper/ubuntu--vg-ubuntu--lv"),
+                user_root_partition: PathBuf::from(
+                    "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"),
+                boot_partition: Some(PathBuf::from(
+                    "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+            },
+            framebuffer_gpu_bdf: None,
             framebuffer_gpu_driver: None,
             authorized_ssh_keys: String::from("ssh-ed25519 AAAA...stub user@example\n"),
             wifi_networks: Vec::new(),

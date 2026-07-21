@@ -24,7 +24,7 @@
 //! a Phase 6 concern (likely a small dedicated rotten-apple partition
 //! carved at install time, or PV-USB to a host-side state file).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rotten_apple_manifest::TpmMode;
 
@@ -38,9 +38,13 @@ use crate::thin_dom0::ThinDom0Plan;
 /// P/E-cores, dGPU, remaining RAM) free for other compute guests
 /// (SteamOS, LLM containers, etc.).
 ///
-/// User can edit /etc/rotten-apple/user-desktop.toml to override
-/// after install, but defaults are tuned for laptop battery life
-/// and "the daily driver shouldn't eat all the resources."
+/// DERIVED machine-state, not a user-editable file (ruling 2103335a):
+/// user-desktop.toml is regenerated from these constants + the persisted
+/// host facts on every `build-dom0` repack, same cadence as code. A hand
+/// edit survives only until the next repack — see the "do not hand-edit"
+/// header this module renders into the file itself. To change sizing,
+/// change these constants (or, once a declared-intent override layer
+/// exists, the inputs it reads — not yet built).
 pub const THINDOM0_USER_DESKTOP_VCPUS: u32 = 4;
 pub const THINDOM0_USER_DESKTOP_MEM_MB: u64 = 16 * 1024;
 pub const USER_DESKTOP_MANIFEST_FILENAME: &str = "user-desktop.toml";
@@ -56,6 +60,34 @@ pub const USER_DESKTOP_VISIBLE_MANIFEST_PATH: &str =
 pub const GUEST_KERNEL_STAGE_DIR: &str = "/run/rotten-apple/guest";
 pub const GUEST_KERNEL_STAGED_PATH: &str = "/run/rotten-apple/guest/vmlinuz";
 pub const GUEST_INITRD_STAGED_PATH: &str = "/run/rotten-apple/guest/initrd.img";
+
+/// The per-machine facts `render_user_desktop_manifest` actually consumes
+/// — deliberately NOT `ThinDom0Plan` (~20 fields, mostly dom0's own
+/// kernel/sizing facts with no meaning to the guest manifest). Scoping to
+/// exactly these lets a `build-dom0` repack (which has no `ThinDom0Plan` —
+/// that comes only from `ThinDom0Plan::for_this_host()`, bare-metal-only,
+/// see thread 94e6c9b8) regenerate the manifest from persisted state
+/// instead of full host re-detection.
+#[derive(Debug, Clone)]
+pub struct UserDesktopHostFacts {
+    /// The root device on the guest's `[boot] cmdline` (`root=...`) — the
+    /// LV/mapper path, distinct from `user_root_partition` below.
+    pub user_root_device: PathBuf,
+    /// The LUKS container partition passed through as `[storage] root`.
+    pub user_root_partition: PathBuf,
+    /// The separate /boot partition, when the host has one.
+    pub boot_partition: Option<PathBuf>,
+}
+
+impl From<&ThinDom0Plan> for UserDesktopHostFacts {
+    fn from(plan: &ThinDom0Plan) -> Self {
+        UserDesktopHostFacts {
+            user_root_device: plan.user_root_device.clone(),
+            user_root_partition: plan.user_root_partition.clone(),
+            boot_partition: plan.boot_partition.clone(),
+        }
+    }
+}
 
 /// Inputs needed beyond the plan itself — chiefly which GPU (if any)
 /// to lease to the user-desktop guest. On a laptop with an iGPU + dGPU,
@@ -75,6 +107,13 @@ pub struct UserDesktopInputs {
     pub tpm_mode: TpmMode,
     /// Whether cockpit should autostart this manifest after boot.
     pub autostart_enabled: bool,
+    /// Whether this guest should ALSO take dom0's panel as soon as it's up
+    /// ("this machine boots to ITS desktop"), not just autostart headless.
+    /// Mirrors `rotten_apple_manifest::Autostart::present_on_panel` — see
+    /// that field's doc for the full rationale. Only rendered when
+    /// `autostart_enabled` is also true: a guest that doesn't even
+    /// autostart has nothing to present.
+    pub present_on_panel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +122,9 @@ pub enum UserDesktopDisplayMode {
     ParavirtOnly,
 }
 
-/// Produce the manifest TOML string. Pure: takes the plan + inputs
+/// Produce the manifest TOML string. Pure: takes the host facts + inputs
 /// and renders text. No I/O.
-pub fn render_user_desktop_manifest(plan: &ThinDom0Plan, inputs: &UserDesktopInputs) -> String {
+pub fn render_user_desktop_manifest(facts: &UserDesktopHostFacts, inputs: &UserDesktopInputs) -> String {
     // Sizing is hard-capped, not host-derived. See module-level
     // constants for the reasoning. The user-desktop is the *primary*
     // workload but not the *only* one — leaving headroom on a
@@ -96,7 +135,7 @@ pub fn render_user_desktop_manifest(plan: &ThinDom0Plan, inputs: &UserDesktopInp
     let mem_min      = mem_active / 4;
     let vcpus_active = THINDOM0_USER_DESKTOP_VCPUS;
 
-    let storage = render_storage_section(plan);
+    let storage = render_storage_section(facts);
     let display_gpu = match inputs.display_mode {
         UserDesktopDisplayMode::PassthroughIfAvailable => inputs.gpu_bdf.as_deref(),
         UserDesktopDisplayMode::ParavirtOnly => None,
@@ -109,14 +148,16 @@ pub fn render_user_desktop_manifest(plan: &ThinDom0Plan, inputs: &UserDesktopInp
             "Visible-debug view of the user's Ubuntu install for ThinDom0 passphrase bring-up.",
     };
     let tpm = render_tpm_section(&inputs.tpm_mode);
-    let autostart = render_autostart_section(inputs.autostart_enabled);
+    let autostart = render_autostart_section(inputs.autostart_enabled, inputs.present_on_panel);
 
-    let root_device = plan.user_root_device.display();
+    let root_device = facts.user_root_device.display();
     let guest_kernel = GUEST_KERNEL_STAGED_PATH;
     let guest_initrd = GUEST_INITRD_STAGED_PATH;
 
     format!(
-r#"# Generated by rotten-apple bootstrapper for ThinDom0 first-boot.
+r#"# GENERATED by rotten-apple — do not hand-edit; regenerated on every
+# build. To change it, change the inputs (see thin_dom0_manifest.rs).
+#
 # This is the user-desktop guest manifest — the user's existing Ubuntu
 # install, presented as a domU on top of ThinDom0.
 #
@@ -223,7 +264,7 @@ priority = "primary"
 ///
 /// dom0 keeps the real ESP — its only persistent home on a machine whose
 /// disks are otherwise entirely spoken for.
-fn render_storage_section(plan: &ThinDom0Plan) -> String {
+fn render_storage_section(facts: &UserDesktopHostFacts) -> String {
     let mut s = String::from(
 "# Partition passthrough. dom0 keeps the real ESP (its only persistent
 # home — see thin_dom0_esp_state); the guest gets its own partitions plus
@@ -232,9 +273,9 @@ fn render_storage_section(plan: &ThinDom0Plan) -> String {
 ");
     s.push_str(&format!(
 "root = {{ kind = \"block\", source = \"{}\", mode = \"rw-exclusive\" }}\n",
-        plan.user_root_partition.display()));
+        facts.user_root_partition.display()));
 
-    if let Some(boot) = &plan.boot_partition {
+    if let Some(boot) = &facts.boot_partition {
         s.push_str(&format!(
 "\n# The guest's /boot — mounted by UUID from its fstab. Kernel upgrades
 # inside the guest land here, and dom0 stages the newest one from it at
@@ -349,19 +390,25 @@ mode = "hardware-passthrough"
     }
 }
 
-fn render_autostart_section(enabled: bool) -> String {
-    if enabled {
-        String::from(
+fn render_autostart_section(enabled: bool, present_on_panel: bool) -> String {
+    if !enabled {
+        // A guest that doesn't autostart has nothing to present — omit the
+        // field entirely rather than render a `present_on_panel = true`
+        // that can never take effect.
+        return String::from(
+r#"[autostart]
+enabled = false
+"#);
+    }
+    let mut s = String::from(
 r#"[autostart]
 enabled            = true
 delay_after_boot   = "5s"
-"#)
-    } else {
-        String::from(
-r#"[autostart]
-enabled = false
-"#)
+"#);
+    if present_on_panel {
+        s.push_str("present_on_panel   = true\n");
     }
+    s
 }
 
 /// Convenience: write the manifest to disk. Used by install-thindom0
@@ -374,7 +421,7 @@ pub fn install_user_desktop_manifest(plan: &ThinDom0Plan, inputs: &UserDesktopIn
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body = render_user_desktop_manifest(plan, inputs);
+    let body = render_user_desktop_manifest(&UserDesktopHostFacts::from(plan), inputs);
     std::fs::write(dst, body)?;
     Ok(dst.to_path_buf())
 }
@@ -423,11 +470,13 @@ mod tests {
         // required field to Profile and forget to render it here, this
         // test fails immediately rather than the install hitting it.
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: Some("0000:00:02.0".into()),
             display_mode: UserDesktopDisplayMode::PassthroughIfAvailable,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m)
             .expect("rendered manifest must parse via Profile::from_str");
@@ -447,11 +496,13 @@ mod tests {
         // dom0 silently loses its home and the guest silently gains the
         // power to unboot us. Fail loudly instead.
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m).unwrap();
 
@@ -478,11 +529,13 @@ mod tests {
         // emergency shell. So both must be attached, and the ESP must be
         // the SYNTHETIC one (dom0 keeps the real one).
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m).unwrap();
         let extras: Vec<String> = parsed.storage.extra_disks.iter()
@@ -508,11 +561,13 @@ mod tests {
         // Attaching a phantom device would fail the whole domain create.
         let mut plan = sample_plan();
         plan.boot_partition = None;
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m).unwrap();
         let extras: Vec<String> = parsed.storage.extra_disks.iter()
@@ -527,11 +582,13 @@ mod tests {
     #[test]
     fn manifest_with_gpu_bdf_emits_passthrough() {
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: Some("0000:00:02.0".into()),
             display_mode: UserDesktopDisplayMode::PassthroughIfAvailable,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         assert!(m.contains("mode   = \"passthrough\""),
                 "gpu mode must be passthrough when BDF supplied: {m}");
@@ -545,11 +602,13 @@ mod tests {
         // dom0 and the slim rootfs ships none — libxl would fail the
         // whole domain create (the 2026-07-11 rc=-6 family). Console-only.
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         assert!(m.contains("mode = \"none\""),
                 "gpu mode must be none (console-only) when no BDF: {m}");
@@ -566,22 +625,25 @@ mod tests {
         // an incoherent manifest when gpu was paravirt — guest would
         // try to claim the HDA controller dom0 still owned.
         let plan = sample_plan();
+        let facts = UserDesktopHostFacts::from(&plan);
 
-        let pv = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let pv = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let pv_audio = pv.split("[audio]").nth(1).expect("audio section");
         assert!(pv_audio.contains("mode = \"none\""),
                 "audio must be none while the guest is console-only: {pv}");
 
-        let pt = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let pt = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: Some("0000:00:02.0".into()),
             display_mode: UserDesktopDisplayMode::PassthroughIfAvailable,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let pt_audio = pt.split("[audio]").nth(1).expect("audio section");
         assert!(pt_audio.contains("mode = \"passthrough\""),
@@ -597,11 +659,13 @@ mod tests {
         // corruption. A future contributor adding a "convenience" mount of
         // a guest's filesystem must read this in the manifest itself.
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         assert!(m.contains("dom0 must NOT mount any filesystem it has handed to the guest"),
                 "manifest must warn against concurrent mounts: {m}");
@@ -615,11 +679,13 @@ mod tests {
         // Pin the literals so a future change to the planner doesn't
         // silently re-grow the daily driver to "all of host RAM."
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m).unwrap();
 
@@ -638,14 +704,18 @@ mod tests {
     #[test]
     fn visible_manifest_disables_autostart_and_withholds_gpu() {
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: Some("0000:00:02.0".into()),
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: false,
+            present_on_panel: false,
         });
         assert!(m.contains("enabled = false"),
                 "visible-debug manifest must not autostart: {m}");
+        assert!(!m.contains("present_on_panel"),
+                "a non-autostarting manifest must never emit present_on_panel: {m}");
         assert!(m.contains("mode = \"none\""),
                 "visible-debug manifest must stay console-only: {m}");
         assert!(!m.contains("mode   = \"passthrough\""),
@@ -660,11 +730,13 @@ mod tests {
         // the console on hvc0 (where cockpit [t] can reach the LUKS
         // prompt). Parse it back to prove the schema round-trips.
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::None,
             autostart_enabled: true,
+            present_on_panel: true,
         });
         let parsed = rotten_apple_manifest::Profile::from_str(&m).unwrap();
         assert_eq!(parsed.boot.mode, "direct");
@@ -681,13 +753,51 @@ mod tests {
     #[test]
     fn manifest_can_request_swtpm() {
         let plan = sample_plan();
-        let m = render_user_desktop_manifest(&plan, &UserDesktopInputs {
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
             gpu_bdf: None,
             display_mode: UserDesktopDisplayMode::ParavirtOnly,
             tpm_mode: TpmMode::Swtpm,
             autostart_enabled: false,
+            present_on_panel: false,
         });
         assert!(m.contains("mode = \"swtpm\""),
                 "TPM-enabled manifest must render swtpm mode: {m}");
+    }
+
+    #[test]
+    fn present_on_panel_renders_when_autostart_enabled() {
+        let plan = sample_plan();
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
+            gpu_bdf: None,
+            display_mode: UserDesktopDisplayMode::ParavirtOnly,
+            tpm_mode: TpmMode::None,
+            autostart_enabled: true,
+            present_on_panel: true,
+        });
+        assert!(m.contains("present_on_panel   = true"),
+                "present_on_panel must render when both autostart and the \
+                 flag are true: {m}");
+    }
+
+    #[test]
+    fn present_on_panel_omitted_when_false_even_with_autostart() {
+        // Independent of `enabled` per the schema's doc (a headless/fleet
+        // guest can autostart without grabbing the panel) — the primary
+        // desktop manifest just always wants both true together.
+        let plan = sample_plan();
+        let facts = UserDesktopHostFacts::from(&plan);
+        let m = render_user_desktop_manifest(&facts, &UserDesktopInputs {
+            gpu_bdf: None,
+            display_mode: UserDesktopDisplayMode::ParavirtOnly,
+            tpm_mode: TpmMode::None,
+            autostart_enabled: true,
+            present_on_panel: false,
+        });
+        assert!(m.contains("enabled            = true"),
+                "autostart itself must still render: {m}");
+        assert!(!m.contains("present_on_panel"),
+                "present_on_panel must be omitted, not rendered false: {m}");
     }
 }

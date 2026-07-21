@@ -1234,7 +1234,7 @@ fn cmd_plan_lift() -> ExitCode {
     // summary is honest about what mode it's describing.
     use rotten_apple_bootstrapper::thin_dom0::ThinDom0Plan;
     use rotten_apple_bootstrapper::thin_dom0_manifest::{
-        UserDesktopInputs, UserDesktopDisplayMode, render_user_desktop_manifest,
+        UserDesktopHostFacts, UserDesktopInputs, UserDesktopDisplayMode, render_user_desktop_manifest,
     };
     let lift_plan = match ThinDom0Plan::for_this_host(true) {
         Ok(p) => p,
@@ -1273,11 +1273,13 @@ fn cmd_plan_lift() -> ExitCode {
     // ParavirtOnly: dom0 keeps the iGPU so cockpit stays visible on the
     // laptop panel and the guest renders to a PV display. (Passthrough —
     // guest takes the iGPU, dom0 goes headless — is a later explicit step.)
-    let manifest = render_user_desktop_manifest(&lift_plan, &UserDesktopInputs {
+    let lift_facts = UserDesktopHostFacts::from(&lift_plan);
+    let manifest = render_user_desktop_manifest(&lift_facts, &UserDesktopInputs {
         gpu_bdf: lift_plan.framebuffer_gpu_bdf.clone(),
         display_mode: UserDesktopDisplayMode::ParavirtOnly,
         tpm_mode: rotten_apple_manifest::TpmMode::None,
         autostart_enabled: true,
+        present_on_panel: true,
     });
     for line in manifest.lines() {
         println!("  {line}");

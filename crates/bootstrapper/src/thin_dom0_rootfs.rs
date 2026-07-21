@@ -944,11 +944,14 @@ if [ -d /var/lib/rotten-apple/log ]; then
 fi
 xenconsoled --pid-file /run/xenconsoled.pid $XENCONSOLED_LOG_ARGS </dev/null >/var/log/xen/xenconsoled.log 2>&1 &
 
-# The bound xenconsoled has no notion of (it has neither rotation nor a
-# max size). Truncating in place is safe with its fd still open — the
-# blocks are freed, which is what ENOSPC actually cares about.
-if [ -x /etc/rotten-apple/console-log-cap.sh ]; then
-    setsid /etc/rotten-apple/console-log-cap.sh </dev/null >/dev/null 2>&1 &
+# Bounds every log on the state volume that would otherwise grow
+# forever — console transcripts, meminfo-trace, presenter, libxl,
+# staging, cockpit's own stderr, and more (ruling 5bd0d7ca; started as
+# console-only under ruling 6c72ebdc). See the script's own doc comment
+# in thin_dom0_rootfs.rs for why truncating in place is safe against
+# any of these writers' open fds.
+if [ -x /etc/rotten-apple/state-log-cap.sh ]; then
+    setsid /etc/rotten-apple/state-log-cap.sh </dev/null >/dev/null 2>&1 &
 fi
 
 # The seal transport's dom0 half: keep any plugged Yubico key exported
@@ -1174,7 +1177,13 @@ case " $(cat /proc/cmdline) " in *" rotten_apple.memd=1 "*)
         # misattribution, 2026-07-14).
         _memd_log=/var/log/dom0-memd.log
         [ -d /var/lib/rotten-apple/log ] && _memd_log=/var/lib/rotten-apple/log/dom0-memd.log
-        (setsid -c /usr/local/bin/rotten-apple dom0-memd >"$_memd_log" 2>&1) &
+        # APPEND, not truncate: state-log-cap.sh's external-truncate trick
+        # (ruling 5bd0d7ca) only works on an O_APPEND writer — a plain `>`
+        # here would race the cap against this process's own cached write
+        # offset and leave a sparse hole. The periodic cap now gives this
+        # log the same "doesn't grow forever" property `>` used to give
+        # only at boot, and applies within a boot too.
+        (setsid -c /usr/local/bin/rotten-apple dom0-memd >>"$_memd_log" 2>&1) &
     fi
     ;;
 *)
@@ -1788,34 +1797,128 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 /// between attempts, which reads as "associated but never got a lease"
 /// (metal 2026-07-18). Everything it does is logged to the state volume so
 /// the story is readable from the cockpit [N] panel.
-/// Bounds the guest console logs xenconsoled writes to the state volume.
+/// Bounds EVERY log on the state volume that would otherwise grow
+/// forever — not just the guest console logs this started as (ruling
+/// 6c72ebdc: xenconsoled has neither rotation nor a max size, and an
+/// interactive full-screen program on a guest console at ~2.5 KB/s can
+/// fill the 104 MiB volume in under a day; when it fills, xenconsoled
+/// writes its ENOSPC error INTO the console stream and corrupts the
+/// operator's terminal mid-redraw — the machine's own distress signal
+/// breaks the screen you would use to diagnose it).
 ///
-/// xenconsoled has neither rotation nor a max size, and /init's original
-/// "~KBs per boot" assumption collapses the moment a human runs an
-/// interactive full-screen program on a guest console: ~2.5 KB/s of
-/// spinner frames, status bars and clock ticks, ~216 MB/day, into a
-/// 104 MiB volume. When it fills, xenconsoled writes its ENOSPC error
-/// INTO the console stream and corrupts the operator's terminal
-/// mid-redraw — the machine's own distress signal is what breaks the
-/// screen you would use to diagnose it (metal 2026-07-20, ruling
-/// 6c72ebdc).
+/// Generalized (ruling 5bd0d7ca) after the same failure class hit two
+/// more writers the same night: meminfo-trace.log (an unbounded 1 Hz
+/// /init loop) and presenter.log (a spin condition repeating one line).
+/// A full state volume is not a crash here — state.img is a fixed-size
+/// file, /init is logged-but-non-fatal, nothing dies — it is a
+/// BLINDFOLD: libxl.log, staging.log and cockpit-stderr.log are exactly
+/// the diagnostic channels that stop working the moment something has
+/// already gone wrong, which is the worst possible time.
 ///
-/// 16 MiB keeps boot transcripts (KBs) with enormous margin while
-/// bounding the interactive case. Truncation is safe against
-/// xenconsoled's open fd: the blocks are freed, which is what ENOSPC
-/// measures.
-const CONSOLE_LOG_CAP_SH: &str = r#"#!/bin/sh
-# rotten-apple console-log cap (busybox ash). Started by /init.
-CAP=$((16 * 1024 * 1024))
-DIR=/var/lib/rotten-apple/log/console
+/// KEY PROPERTY this whole approach leans on: every writer here opens
+/// its file O_APPEND (shell `>>`, Rust `.append(true)`, libxl's own
+/// `fopen(path, "a")` in backend-xen/ctx.rs) — the kernel re-seeks to
+/// the CURRENT end-of-file on every single write(2), looked up fresh
+/// each time, not cached from when the fd was opened. That means
+/// truncating the PATH from this entirely separate process is safe
+/// against any of those writers, with zero cooperation needed, no
+/// matter which language wrote it or whether it ever hands its file
+/// handle back to us — the same property `logrotate`'s `copytruncate`
+/// mode relies on. Verified directly (2026-07-21): a writer holding an
+/// open `>>` fd kept appending cleanly immediately after an external
+/// truncate on the same path. NEVER replace a truncation with a
+/// rename-over-the-path (`mv`) — that points a live O_APPEND writer at
+/// an unlinked inode forever (logrotate WITHOUT copytruncate is exactly
+/// this bug); every cap here operates in place on the original path.
+///
+/// Two truncation shapes, chosen by forensic value, not by language:
+/// plain truncate-to-empty for bursty/low-continuity logs (losing
+/// history when it trips is an acceptable trade for simplicity), and
+/// truncate-but-keep-a-tail for meminfo-trace.log specifically — its
+/// entire justification (see the memory-governor startup doc above) is
+/// "priceless when dom0 dies of memory," and a plain wipe is most
+/// likely to fire exactly when growth accelerates, erasing the
+/// pre-event window at the moment it becomes the only thing worth
+/// having.
+///
+/// Caps sized against the 104 MiB usable volume with room for the
+/// per-guest console reservation (16 MiB each, unchanged) and the
+/// balloon governor's future dom0-memd.log: worst case well under
+/// 20 MiB of new headroom spent.
+const STATE_LOG_CAP_SH: &str = r#"#!/bin/sh
+# rotten-apple state-volume log cap (busybox ash). Started by /init.
+# Table-driven: add a line to TABLE to bound a new fixed-path log;
+# nothing else to touch. See the module doc above for why an external
+# truncate is safe here and why it must never become a rename.
+
+LOG=/var/lib/rotten-apple/log
+CAP_LOG="$LOG/console-cap.log"
+
+# Truncate $1 to empty if it exceeds $2 bytes.
+cap_truncate() {
+    f="$1"
+    cap="$2"
+    [ -f "$f" ] || return 0
+    sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+    if [ "$sz" -gt "$cap" ]; then
+        truncate -s 0 "$f"
+        echo "$(date -u '+%H:%M:%S') capped $f at ${sz}B (truncate)" \
+            >>"$CAP_LOG" 2>/dev/null
+    fi
+}
+
+# Truncate $1 to empty but keep its last $3 bytes, if it exceeds $2
+# bytes. In place only — read the tail, truncate the SAME path, write
+# the tail back in. Never rename a replacement over the path (see the
+# module doc above for why that breaks a live O_APPEND writer).
+cap_keep_tail() {
+    f="$1"
+    cap="$2"
+    keep="$3"
+    [ -f "$f" ] || return 0
+    sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+    if [ "$sz" -gt "$cap" ]; then
+        tmp="$f.captmp.$$"
+        tail -c "$keep" "$f" >"$tmp" 2>/dev/null
+        truncate -s 0 "$f"
+        cat "$tmp" >>"$f" 2>/dev/null
+        rm -f "$tmp"
+        echo "$(date -u '+%H:%M:%S') capped $f at ${sz}B (kept last ${keep}B)" \
+            >>"$CAP_LOG" 2>/dev/null
+    fi
+}
+
+# path cap_bytes keep_bytes (0 = plain truncate; >0 = cap_keep_tail).
+# console-cap.log is checked LAST so a cap event this same pass writes
+# is reflected before deciding whether the log OF capping needs capping.
+TABLE="$LOG/meminfo-trace.log $((6 * 1024 * 1024)) $((4 * 1024 * 1024))
+$LOG/presenter.log $((2 * 1024 * 1024)) 0
+$LOG/cockpit-stderr.log $((4 * 1024 * 1024)) 0
+$LOG/libxl.log $((4 * 1024 * 1024)) 0
+$LOG/staging.log $((2 * 1024 * 1024)) 0
+$LOG/dom0-memd.log $((2 * 1024 * 1024)) 0
+$LOG/network.log $((1024 * 1024)) 0
+$LOG/wpa.log $((1024 * 1024)) 0
+$LOG/wpa-action.log $((1024 * 1024)) 0
+$LOG/usb-key-export.log $((512 * 1024)) 0
+$CAP_LOG $((256 * 1024)) 0"
+
 while true; do
-    for f in "$DIR"/*.log; do
-        [ -f "$f" ] || continue
-        sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
-        if [ "$sz" -gt "$CAP" ]; then
-            : > "$f"
-            echo "$(date -u '+%H:%M:%S') capped $f at ${sz}B" \
-                >> /var/lib/rotten-apple/log/console-cap.log 2>/dev/null
+    # Per-guest console transcripts (ruling 6c72ebdc) — unbounded count,
+    # so a glob rather than a fixed TABLE row.
+    for f in "$LOG"/console/*.log; do
+        cap_truncate "$f" $((16 * 1024 * 1024))
+    done
+    # Per-interface DHCP logs — also unbounded count.
+    for f in "$LOG"/dhclient-*.log; do
+        cap_truncate "$f" $((512 * 1024))
+    done
+    echo "$TABLE" | while read -r path cap keep; do
+        [ -n "$path" ] || continue
+        if [ "$keep" -gt 0 ]; then
+            cap_keep_tail "$path" "$cap" "$keep"
+        else
+            cap_truncate "$path" "$cap"
         fi
     done
     sleep 60
@@ -1958,8 +2061,8 @@ impl BakedArtifact {
     }
 }
 
-fn render_console_log_cap() -> String {
-    CONSOLE_LOG_CAP_SH.to_string()
+fn render_state_log_cap() -> String {
+    STATE_LOG_CAP_SH.to_string()
 }
 
 fn render_wpa_action() -> String {
@@ -2013,10 +2116,10 @@ pub const BINARY_OWNED_ARTIFACTS: &[BakedArtifact] = &[
         render: render_allowed_signers,
     },
     BakedArtifact {
-        name: "console-log-cap.sh",
-        path: "etc/rotten-apple/console-log-cap.sh",
+        name: "state-log-cap.sh",
+        path: "etc/rotten-apple/state-log-cap.sh",
         mode: 0o755,
-        render: render_console_log_cap,
+        render: render_state_log_cap,
     },
     BakedArtifact {
         name: "wpa-action.sh",
@@ -2808,18 +2911,143 @@ mod tests {
         // console byte stream, corrupting the operator's redrawing
         // terminal until they drove the machine from a phone.
         let init = render_init_script();
-        assert!(init.contains("console-log-cap.sh"),
+        assert!(init.contains("state-log-cap.sh"),
                 "/init must start the cap alongside xenconsoled");
         assert!(init.contains("--log-dir=/var/lib/rotten-apple/log/console"),
                 "console logging itself must stay — it is the only record of \
                  a LUKS prompt that scrolls past before a human can attach");
         // The cap must actually bound something, and must free BLOCKS
         // (truncate in place) rather than unlink a file xenconsoled holds.
-        assert!(CONSOLE_LOG_CAP_SH.contains(": > \"$f\""),
+        assert!(STATE_LOG_CAP_SH.contains("truncate -s 0 \"$f\""),
                 "truncate in place — unlinking leaves xenconsoled writing to \
                  a file nobody can see and frees nothing");
-        assert!(CONSOLE_LOG_CAP_SH.contains("CAP="),
-                "the cap must be an explicit bound");
+        assert!(STATE_LOG_CAP_SH.contains("16 * 1024 * 1024"),
+                "the console cap must stay an explicit bound");
+    }
+
+    #[test]
+    fn state_log_cap_covers_every_writer_that_filled_the_volume_tonight() {
+        // Ruling 5bd0d7ca: the console-only capper generalized after the
+        // SAME failure class hit meminfo-trace.log and presenter.log the
+        // same night. Every one of these must actually be in the table,
+        // not just described in a doc comment.
+        for path in [
+            "meminfo-trace.log",
+            "presenter.log",
+            "cockpit-stderr.log",
+            "libxl.log",
+            "staging.log",
+            "dom0-memd.log",
+        ] {
+            assert!(STATE_LOG_CAP_SH.contains(path),
+                    "{path} must be bounded by the generalized cap");
+        }
+    }
+
+    #[test]
+    fn meminfo_trace_keeps_a_tail_instead_of_wiping_to_zero() {
+        // Ra XXXI's correction: meminfo-trace.log's whole justification is
+        // "priceless when dom0 dies of memory" — a plain wipe-to-zero is
+        // most likely to fire exactly when growth accelerates, erasing
+        // the pre-event window at the moment it becomes the only thing
+        // worth having. Its table row's keep_bytes column must be
+        // non-zero (cap_keep_tail), not the bare "0" that means
+        // cap_truncate.
+        let table_line = STATE_LOG_CAP_SH.lines()
+            .find(|l| l.contains("meminfo-trace.log"))
+            .expect("meminfo-trace.log must be in the table");
+        assert!(!table_line.trim_end().ends_with(" 0"),
+                "meminfo-trace.log must not end in a bare 0 keep_bytes \
+                 (that means plain truncate, not keep-tail): {table_line}");
+        assert!(table_line.contains("4 * 1024 * 1024"),
+                "expected a several-MiB tail window: {table_line}");
+    }
+
+    #[test]
+    fn dom0_memd_log_appends_not_truncates() {
+        // Ra XXXI ruling 5, prerequisite for the governor: a plain `>`
+        // redirect races the external truncate against the writer's own
+        // cached offset and leaves a sparse hole (O_APPEND is what makes
+        // an external truncate safe — every other writer already uses
+        // it). Must be `>>` before dom0-memd.log is safe to put in the
+        // cap table.
+        let init = render_init_script();
+        assert!(init.contains(">>\"$_memd_log\" 2>&1) &"),
+                "dom0-memd.log must be opened O_APPEND so the shared cap can \
+                 truncate it safely, not O_TRUNC-at-open only");
+    }
+
+    #[test]
+    fn cap_functions_run_correctly_under_real_busybox() {
+        // Ra XXXI: "do not guess — verify tail/cat/stat/truncate against
+        // the actual dom0 image at build/test time and say in the report
+        // which you confirmed and how." busybox-static is the exact
+        // package /init installs (this file's own package list); if it's
+        // present on THIS machine, run the real cap_truncate/
+        // cap_keep_tail bodies — extracted verbatim from the rendered
+        // script, not retyped, so this test can't drift out of sync with
+        // what actually ships — through busybox's OWN ash/stat/truncate/
+        // tail/cat, not the host's GNU coreutils. Skips (does not fail)
+        // if busybox isn't installed here, matching this crate's existing
+        // have()-gated pattern for optional host tools.
+        use std::process::Command;
+        if Command::new("busybox").arg("--help").output().is_err() {
+            return;
+        }
+
+        let start = STATE_LOG_CAP_SH.find("cap_truncate() {")
+            .expect("cap_truncate must exist in the rendered script");
+        let end = STATE_LOG_CAP_SH.find("# path cap_bytes keep_bytes")
+            .expect("the TABLE marker must exist in the rendered script");
+        let functions = &STATE_LOG_CAP_SH[start..end];
+
+        let t = std::env::temp_dir().join(format!("ra-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let shq = |p: &Path| format!("'{}'", p.display());
+
+        let big = t.join("big.log");
+        std::fs::write(&big, "x".repeat(1000)).unwrap();
+        // 900 'a's then 100 'b's — an unambiguous check that the KEPT
+        // bytes are the tail, not just any 100 bytes.
+        let tailed = t.join("tailed.log");
+        std::fs::write(&tailed, format!("{}{}", "a".repeat(900), "b".repeat(100))).unwrap();
+        let small = t.join("small.log");
+        std::fs::write(&small, "under cap").unwrap();
+
+        // Point CAP_LOG at our own temp dir (not the real state volume,
+        // which doesn't exist on this dev machine) so the functions'
+        // own forensic-line writes succeed instead of merely failing
+        // silently, keeping the script's exit status meaningful.
+        let cap_log = shq(&t.join("console-cap.log"));
+        let big_q = shq(&big);
+        let tailed_q = shq(&tailed);
+        let small_q = shq(&small);
+        let script = format!(
+            "#!/bin/sh\nCAP_LOG={cap_log}\n{functions}\n\
+             cap_truncate {big_q} 500\n\
+             cap_keep_tail {tailed_q} 500 100\n\
+             cap_truncate {small_q} 500\n"
+        );
+        let script_path = t.join("test.sh");
+        std::fs::write(&script_path, script).unwrap();
+
+        let status = Command::new("busybox").arg("ash").arg(&script_path).status()
+            .expect("busybox ash must run");
+        assert!(status.success(),
+                "the extracted cap functions must run cleanly under busybox ash");
+
+        assert_eq!(std::fs::read_to_string(&big).unwrap().len(), 0,
+                   "cap_truncate must wipe a file over its cap");
+        let tail_content = std::fs::read_to_string(&tailed).unwrap();
+        assert_eq!(tail_content.len(), 100,
+                   "cap_keep_tail must keep exactly the requested tail length");
+        assert!(tail_content.chars().all(|c| c == 'b'),
+                "the kept bytes must be the LAST bytes, not the first: {tail_content}");
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "under cap",
+                   "a file under its cap must be left untouched");
+
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
@@ -2851,10 +3079,10 @@ mod tests {
             assert!(meta.len() > 0, "{} must not be empty", a.path);
         }
         // The one that started it all: /init must be the binary's own
-        // rendering, executable, and it must start the console cap.
+        // rendering, executable, and it must start the state-log cap.
         let init = std::fs::read_to_string(t.join("init")).unwrap();
         assert_eq!(init, render_init_script());
-        assert!(init.contains("console-log-cap.sh"));
+        assert!(init.contains("state-log-cap.sh"));
         let _ = std::fs::remove_dir_all(&t);
     }
 

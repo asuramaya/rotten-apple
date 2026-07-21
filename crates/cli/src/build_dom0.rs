@@ -712,14 +712,14 @@ mod tests {
              case \"$2\" in\n\
              --list)\n\
                  printf 'init\\t/init\\t755\\n'\n\
-                 printf 'console-log-cap.sh\\t/etc/rotten-apple/console-log-cap.sh\\t755\\n'\n\
+                 printf 'state-log-cap.sh\\t/etc/rotten-apple/state-log-cap.sh\\t755\\n'\n\
                  ;;\n\
              --into)\n\
                  mkdir -p \"$3/etc/rotten-apple\"\n\
                  printf '{}' > \"$3/init\"\n\
                  chmod 755 \"$3/init\"\n\
-                 printf 'NEW CAP\\n' > \"$3/etc/rotten-apple/console-log-cap.sh\"\n\
-                 chmod 755 \"$3/etc/rotten-apple/console-log-cap.sh\"\n\
+                 printf 'NEW CAP\\n' > \"$3/etc/rotten-apple/state-log-cap.sh\"\n\
+                 chmod 755 \"$3/etc/rotten-apple/state-log-cap.sh\"\n\
                  ;;\n\
              *) exit 9 ;;\n\
              esac\n",
@@ -758,7 +758,7 @@ mod tests {
         assert!(init.contains("NEW INIT"), "init must be the new binary's own");
         assert!(!init.contains("OLD INIT"), "the old init must be gone");
         assert_eq!(
-            std::fs::read(check.join("etc/rotten-apple/console-log-cap.sh")).unwrap(),
+            std::fs::read(check.join("etc/rotten-apple/state-log-cap.sh")).unwrap(),
             b"NEW CAP\n",
             "baked scripts must be refreshed with the init"
         );

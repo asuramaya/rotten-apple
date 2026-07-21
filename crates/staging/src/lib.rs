@@ -11,16 +11,14 @@
 //! This crate is the reusable CORE, deliberately narrow:
 //! - **Transport-agnostic** — [`Staging::stage`] takes an already-assembled
 //!   candidate DIRECTORY (assets + `SHA256SUMS` + `KIND`), regardless of how
-//!   its bytes arrived. The primary transport (ruling 943edd00) pushes a
-//!   candidate directly into `pending/` over ssh and never calls `stage` at
-//!   all; the bare-metal lift's ESP-staging path is the other caller. A
-//!   dormant outbox-mount transport (`crates/cli/src/submit.rs
-//!   --via-outbox`) still exists as a fallback but assembles a candidate
-//!   directory itself and never calls into this crate either. This crate
-//!   used to also scan a mounted outbox directly (`Staging::scan_outbox`),
-//!   retired alongside the outbox transport (ruling 4f6f4ab1) — nothing
-//!   in production ever needs to enumerate an outbox's `candidates/` dir
-//!   from in here anymore.
+//!   its bytes arrived. The ONLY transport now (`rotten-apple seal`, ruling
+//!   875f4b8b) pushes a candidate directly into `pending/` over ssh and
+//!   never calls `stage` at all; the bare-metal lift's ESP-staging path is
+//!   the other caller. This crate used to also mount and scan a guest's
+//!   outbox directly (`Staging::scan_outbox`), and `crates/cli/src/submit.rs`
+//!   used to carry a whole second `--via-outbox` transport beside the push
+//!   — both retired (rulings 4f6f4ab1, 875f4b8b) with nothing left that
+//!   enumerates a mounted outbox's `candidates/` dir.
 //! - **Mechanism-agnostic about the signature** — it calls
 //!   `rotten-apple-signing`'s pure-Rust Phase 2 verifier ([`verify_file_pure`]),
 //!   which runs in dom0 (dropbear-only, no ssh-keygen) and everywhere else.
@@ -50,8 +48,6 @@ use sha2::{Digest, Sha256};
 pub const SUMS: &str = "SHA256SUMS";
 pub const SIG: &str = "SHA256SUMS.sig";
 pub const KIND: &str = "KIND";
-/// Subdirectory of the outbox filesystem holding candidate dirs.
-pub const OUTBOX_CANDIDATES: &str = "candidates";
 
 /// The only asset names a `dom0-core` candidate may carry — the files the
 /// ESP boot path actually loads (thin_dom0_efi: xen.efi reads xen.cfg,
@@ -62,7 +58,13 @@ pub const OUTBOX_CANDIDATES: &str = "candidates";
 /// were staged as "dom0-pruned.cpio.gz" before anything ever promoted.
 pub const DOM0_CORE_ASSET_NAMES: &[&str] =
     &["xen.efi", "vmlinuz", "initrd.cpio.gz", "xen.cfg"];
-/// Empty marker the guest writes LAST; dom0 ignores candidate dirs without it.
+/// A reserved bookkeeping name `write_sums`/`parse_sums` always exclude
+/// from a candidate's asset list, alongside SUMS/SIG/KIND. Originally the
+/// empty completeness marker the (now-retired, ruling 4f6f4ab1) outbox
+/// transport wrote LAST; kept as a reserved name because it's still a
+/// legitimate courier convention (a hand-delivered candidate may still use
+/// a COMMIT marker of its own), not because any code here still writes or
+/// reads one for that purpose.
 pub const COMMIT: &str = "COMMIT";
 /// Marker written LAST in a pending candidate once all assets are copied —
 /// proves the copy is complete, so a re-scan of unchanged content skips the

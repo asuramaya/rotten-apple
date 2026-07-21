@@ -3,8 +3,9 @@
 //!
 //! The dev loop this closes: edit Rust in the guest → `cargo build
 //! --release` → **build-dom0** produces a new dom0 boot cpio carrying that
-//! binary → `seal` → `submit` → cockpit authorize → reboot. No bare-metal
-//! trip.
+//! binary → `seal` (pushes + signs the candidate, ruling 875f4b8b —
+//! `submit` no longer exists as a separate command) → reboot. No
+//! bare-metal trip.
 //!
 //! Two builders, one command:
 //!
@@ -27,8 +28,8 @@
 //!   added kernel modules, changed packages. Not wired here yet; the
 //!   scaffold points at it.
 //!
-//! The output is written where `submit` expects to find it, and the
-//! command prints the exact seal+submit follow-up.
+//! The output is written where `seal` expects to find it, and the
+//! command prints the exact follow-up.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -36,7 +37,7 @@ use std::process::{Command, ExitCode};
 /// The path inside the cpio that IS the rotten-apple binary.
 const BINARY_IN_CPIO: &str = "usr/local/bin/rotten-apple";
 /// Where build-dom0 drops its product by default. The basename is
-/// LOAD-BEARING: submit uses it as the asset name, promote copies by
+/// LOAD-BEARING: seal uses it as the asset name, promote copies by
 /// name to the live ESP dir, and the boot path loads exactly
 /// `initrd.cpio.gz` — any other name ships a file nothing boots
 /// (near-miss, 2026-07-20).
@@ -127,10 +128,11 @@ pub fn cmd_build_dom0(
     println!("built: {}", out.display());
     println!("  (repack of {} with {})", from.display(), binary.display());
     println!();
-    println!("Next — seal and submit as a dom0-core candidate:");
-    println!("  sudo rotten-apple submit {} --kind dom0-core --clean", out.display());
-    println!("  # then seal the printed SHA256SUMS and resubmit --sig, or");
-    println!("  # seal in-guest (usbip'd key) and courier the .sig to dom0.");
+    println!("Next — push + sign it as a dom0-core candidate:");
+    println!("  rotten-apple seal {} --kind dom0-core --clean", out.display());
+    println!("  # (no sudo — the push goes over YOUR ssh key). PIN + touch");
+    println!("  # signs it in the same command; --sums/--sig instead if the");
+    println!("  # master key lives on a different machine than this guest.");
     ExitCode::SUCCESS
 }
 

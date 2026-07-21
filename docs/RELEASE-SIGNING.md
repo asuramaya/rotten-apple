@@ -82,21 +82,32 @@ the baked trust root (`/etc/rotten-apple/allowed_signers`), and the signature
 travels as a courier sidecar. The key never enters a guest:
 
 ```sh
-# 1. guest: push the candidate straight into dom0's pending area over ssh
-#    (ruling 943edd00 — no shared outbox block device; dom0 is the single
-#    writer of its own pending, so the guest never risks handing it a
-#    torn or incoherent view of the bytes)
-rotten-apple submit --kind boot-assets --label mybuild dist/*
-#    it prints the candidate id + the SHA256SUMS content
-# 2. operator, on any machine holding a master key: sign that SHA256SUMS
-ssh-keygen -Y sign -f ~/.ssh/asuramaya-master/id_asuramaya_master_1 \
-  -n rotten-apple-stage SHA256SUMS             # touch
-#    then push the sidecar: rotten-apple seal (zero-arg finds it on dom0),
-#    or resubmit with it attached: rotten-apple submit ... --sig SHA256SUMS.sig
-# 3. dom0's background staging pass verifies the sig against the baked
-#    trust root and promotes pending → live ESP automatically — no manual
-#    scan or authorize step. Fail-closed: no valid sig, no promote; a
-#    refused signature is announced on the cockpit's guidance band.
+# EVERYDAY FLOW — the guest can reach the master key too (usbip-exported
+# from dom0): one command assembles the candidate, pushes it straight
+# into dom0's pending area over ssh (ruling 943edd00 — no shared outbox
+# block device, dom0 is the single writer of its own pending), signs the
+# SHA256SUMS it just computed, and pushes the signature (ruling 875f4b8b
+# collapsed the prior submit+seal two-step into this one rune):
+rotten-apple seal dist/* --kind boot-assets --label mybuild
+#   PIN + touch; prints the candidate id + the SHA256SUMS content.
+#   dom0's background staging pass verifies the sig against the baked
+#   trust root and promotes pending → live ESP automatically — no manual
+#   scan or authorize step. Fail-closed: no valid sig, no promote; a
+#   refused signature is announced on the cockpit's guidance band.
+
+# COURIER FLOW — the master key lives on a DIFFERENT machine than the
+# guest (the mudra desk / any-machine-with-a-key case):
+# 1. guest pushes the candidate (with no key to sign with, this pushes
+#    but leaves it unsigned on dom0 — exactly the state step 3 finishes):
+rotten-apple seal dist/* --kind boot-assets --label mybuild
+# 2. on the machine holding the master key, fetch that candidate's
+#    SHA256SUMS and sign it:
+ssh <opts> root@10.42.0.1 cat /esp/rotten-apple/pending/<id>/SHA256SUMS \
+  > SHA256SUMS
+rotten-apple seal --sums SHA256SUMS      # PIN + touch; prints the .sig path
+# 3. push just the signature back:
+ssh <opts> root@10.42.0.1 \
+  'cat > /esp/rotten-apple/pending/<id>/SHA256SUMS.sig' < SHA256SUMS.sig
 ```
 
 ## 5. Enroll a mesh node (namespace: `rotten-apple-enroll`) — endgame

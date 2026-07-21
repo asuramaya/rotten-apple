@@ -57,12 +57,6 @@ use std::process::Command;
 pub const ESP_RA_DIR: &str = "rotten-apple";
 pub const STATE_IMG_NAME: &str = "state.img";
 pub const GUEST_ESP_IMG_NAME: &str = "guest-esp.img";
-/// The build-from-inside outbox's former image filename. The outbox itself
-/// is retired (ruling 4f6f4ab1 — the ssh-push transport replaced it); this
-/// name is no longer created by any fresh lift. Kept, paired with
-/// [`OUTBOX_LOOP_DEV`], purely as documentation of what a pre-retirement
-/// manifest's outbox `extra_disks` entry pointed at.
-pub const OUTBOX_IMG_NAME: &str = "outbox.img";
 
 /// dom0's persistent state image. 128 MiB: measured fill after 13 metal
 /// boots was 3.5 MiB (logs + wpa conf; swtpm NVRAM is a few MiB per
@@ -81,11 +75,6 @@ pub const GUEST_ESP_IMG_MB: u64 = 128;
 /// right filesystem by testing for this — the same contract the removable
 /// debug volume uses, so one code path serves both.
 pub const STATE_MARKER: &str = ".rotten-apple-state";
-/// Marker the outbox's root once carried, for the same prove-the-mount
-/// contract as [`STATE_MARKER`]. No fresh lift creates an outbox to mark;
-/// kept only because [`OUTBOX_LOOP_DEV`]'s migration-recognition role
-/// still needs a name to point at in doc comments and old fixtures.
-pub const OUTBOX_MARKER: &str = ".rotten-apple-outbox";
 
 /// Loop devices `/init` binds images to. Fixed numbers rather than
 /// `losetup -f`: the guest manifest is rendered at *install* time and must

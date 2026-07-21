@@ -168,53 +168,11 @@ enum Commands {
         yes: bool,
     },
 
-    /// Submit boot assets from INSIDE the guest to dom0's pending
-    /// candidate area (build-from-inside, #20). Default transport (ruling
-    /// 943edd00): pushes straight to dom0 over ssh (assets + SHA256SUMS +
-    /// KIND, then the .staged completeness marker last) — no shared
-    /// outbox block device, so the old "dom0 reads a corrupted asset
-    /// through its own loop-mounted view of the guest's live outbox.img"
-    /// bug class cannot happen. Run WITHOUT sudo: the push goes over your
-    /// own ssh key via your agent, which sudo's $HOME=/root can't reach.
-    /// dom0's cockpit ([S]) or the operator's signature (`seal`)
-    /// authorizes the promote exactly as before.
-    Submit {
-        /// Asset files (flat basenames become the candidate's asset names —
-        /// for a dom0-core update: vmlinuz, initrd.cpio.gz, …).
-        assets: Vec<PathBuf>,
-        /// Candidate kind label, e.g. "dom0-core" or "daemon:orchestratord".
-        #[arg(long, default_value = "dom0-core")]
-        kind: String,
-        /// Local candidate directory name (push transport) / outbox
-        /// candidate directory name (--via-outbox). Default: the kind.
-        /// Resubmitting a label REPLACES that candidate wholesale.
-        #[arg(long)]
-        label: Option<String>,
-        /// Outbox block device (--via-outbox only). Default:
-        /// /dev/disk/by-label/ra-outbox.
-        #[arg(long)]
-        device: Option<PathBuf>,
-        /// A pre-made SHA256SUMS.sig to ride along (the guest is a courier,
-        /// never a signer — verification is dom0's).
-        #[arg(long)]
-        sig: Option<PathBuf>,
-        /// Remove prior local state first (push: this guest's own scratch
-        /// dir; --via-outbox: all prior outbox submissions).
-        #[arg(long)]
-        clean: bool,
-        /// Use the dormant pre-943edd00 outbox transport (mounts the
-        /// shared outbox disk, needs sudo) instead of the ssh push. Kept
-        /// as a fallback, not the recommended path — it's the transport
-        /// the two-block-layers-over-one-file bug came from.
-        #[arg(long)]
-        via_outbox: bool,
-    },
-
     /// Build a new dom0 boot cpio from INSIDE the guest (dev-from-inside,
     /// #20). Default is a fast REPACK: unpack the current dom0 image, swap
     /// in a freshly-built rotten-apple binary, repack — seconds, no mirror.
     /// Fetch the current image once from dom0 over dropbear (the command
-    /// prints how). Follow with `seal` + `submit`.
+    /// prints how). Follow with `seal`.
     BuildDom0 {
         /// The current dom0 cpio to repack (fetch from dom0:
         /// /boot/efi/EFI/xen/initrd.cpio.gz over dropbear).
@@ -265,19 +223,40 @@ enum Commands {
     },
 
     /// Seal a candidate with the master key — the mudra-shaped signer for
-    /// dev-from-inside (#20). Shells to `ssh-keygen -Y sign` under the
+    /// dev-from-inside (#20), and (ruling 875f4b8b) the ONE operator-
+    /// facing verb for shipping a dev build: `submit` no longer exists as
+    /// a separate command. Shells to `ssh-keygen -Y sign` under the
     /// rotten-apple-stage namespace; never holds key material, and the one
     /// act it will not do is the touch (that is the operator's hand).
-    /// With NO argument (the console flow, default since ruling 943edd00):
-    /// finds the candidate pending ON DOM0 over ssh, fetches its
-    /// SHA256SUMS, signs it locally, pushes just the signature back — no
-    /// outbox mount, run WITHOUT sudo (the key still resolves to YOUR
-    /// home either way). dom0's cockpit promotes on its next pass.
+    ///
+    /// THREE modes:
+    /// - ASSETS given (the everyday rune): assembles a candidate, pushes
+    ///   it to dom0's pending area over ssh (ruling 943edd00 — no shared
+    ///   outbox block device), then signs the SHA256SUMS it just computed
+    ///   locally and pushes the signature — one command, one touch. Pass
+    ///   --sig to attach a signature made elsewhere instead (skips local
+    ///   signing — the courier case).
+    /// - --sums PATH: signs that file in place; delivery to dom0 is yours
+    ///   (the mudra-desk / any-machine-with-a-key courier flow).
+    /// - neither: signs whatever's already pending-and-unsigned on dom0 —
+    ///   the recovery path if a push landed but signing didn't.
+    ///
+    /// Run WITHOUT sudo except for --sums: the push goes over YOUR ssh
+    /// key (via your agent), which sudo's $HOME=/root can't reach.
     Seal {
-        /// A specific SHA256SUMS to sign (the courier/mudra-desk flow —
-        /// the .sig lands beside it, delivery is yours). Omit to seal the
-        /// candidate pending on dom0 (or, with --via-outbox, in the
-        /// outbox) in place.
+        /// Asset files to push (flat basenames become the candidate's
+        /// asset names — for a dom0-core update: vmlinuz, initrd.cpio.gz,
+        /// …). Omit to sign what's already pending on dom0, or pair with
+        /// --sums to sign a specific file instead.
+        assets: Vec<PathBuf>,
+        /// Candidate kind, e.g. "dom0-core" or "daemon:orchestratord".
+        /// Only meaningful with ASSETS.
+        #[arg(long, default_value = "dom0-core")]
+        kind: String,
+        /// Sign this SHA256SUMS file directly (the courier/mudra-desk
+        /// flow — the .sig lands beside it, delivery is yours) instead of
+        /// pushing ASSETS or signing what's pending on dom0.
+        #[arg(long, conflicts_with = "assets")]
         sums: Option<PathBuf>,
         /// SSHSIG namespace. Default rotten-apple-stage (the boot-asset
         /// gate); rotten-apple-release for distribution artifacts.
@@ -293,16 +272,23 @@ enum Commands {
         /// Shorthand for --key <key-home>/id_asuramaya_master_<n>.
         #[arg(long, short = 'n', conflicts_with = "key")]
         key_number: Option<u32>,
-        /// Candidate to seal, only needed when more than one qualifies.
-        /// Default transport: dom0's pending candidate id (as `submit`
-        /// printed it). --via-outbox: the outbox candidate label instead.
+        /// With ASSETS: local candidate directory name. Zero-arg: the
+        /// candidate id to disambiguate, only needed when more than one
+        /// pending candidate qualifies. Default (with assets): the kind.
         #[arg(long)]
         label: Option<String>,
-        /// Seal the candidate waiting in the (dormant) outbox instead of
-        /// dom0's pending area — needs sudo for the mount. Kept as a
-        /// fallback alongside `submit --via-outbox`.
+        /// A pre-made SHA256SUMS.sig to push alongside ASSETS instead of
+        /// signing locally — the guest is a courier, never a signer, in
+        /// this mode (verification is dom0's). Only meaningful with
+        /// ASSETS.
         #[arg(long)]
-        via_outbox: bool,
+        sig: Option<PathBuf>,
+        /// Remove this guest's local push scratch first. With ASSETS,
+        /// cleans then continues; alone, just cleans. dom0's single-
+        /// candidate-per-kind reap (after every push) is what actually
+        /// supersedes anything already pending on dom0's side.
+        #[arg(long)]
+        clean: bool,
     },
 
     /// Operate on profile manifests.
@@ -604,14 +590,12 @@ fn main() -> ExitCode {
                 dir.unwrap_or_else(rotten_apple_signing::enroll::default_key_home),
                 signers_out, tier, number, application, yes,
             ),
-        Commands::Submit { assets, kind, label, device, sig, clean, via_outbox } =>
-            submit::cmd_submit(assets, kind, label, device, sig, clean, via_outbox),
         Commands::BuildDom0 { from, binary, out, full } =>
             build_dom0::cmd_build_dom0(from, binary, out, full),
         Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
         Commands::EmitUserDesktopManifest { root } => cmd_emit_user_desktop_manifest(&root),
-        Commands::Seal { sums, namespace, key, key_number, label, via_outbox } =>
-            submit::cmd_seal(sums, namespace, key, key_number, label, via_outbox),
+        Commands::Seal { assets, kind, sums, namespace, key, key_number, label, sig, clean } =>
+            submit::cmd_seal(assets, kind, sums, namespace, key, key_number, label, sig, clean),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

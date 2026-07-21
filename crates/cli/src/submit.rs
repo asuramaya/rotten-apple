@@ -1,29 +1,33 @@
-//! `rotten-apple submit` — the guest side of build-from-inside (#20).
+//! `rotten-apple seal` — the ONE operator-facing verb for shipping a
+//! dev-from-inside build (ruling 875f4b8b collapsed the prior two-step
+//! `submit` + `seal` into this single command; `submit` is no longer a
+//! CLI verb — see `cmd_seal`). Runs INSIDE the user-desktop guest.
 //!
-//! Runs INSIDE the user-desktop guest. Packages a set of boot assets into
-//! the outbox vdisk with the exact protocol dom0's scan expects — assets +
-//! `SHA256SUMS` + `KIND`, everything fsynced, `COMMIT` written LAST — so a
-//! torn submission is structurally impossible to ingest. dom0's cockpit
-//! then scans ([S]), the operator reviews and authorizes with a signature,
-//! and the candidate promotes to the live ESP. The guest never touches the
-//! live path, never signs, and cleans up its own outbox.
+//! Three modes:
+//! - **assets given** (the everyday dev-loop rune): assemble a candidate
+//!   from ASSETS, push it into dom0's pending area over ssh (ruling
+//!   943edd00 — no shared outbox block device, dom0 is the single writer
+//!   of its own pending), then sign the SHA256SUMS it just computed
+//!   LOCALLY (no re-fetch) and push the signature. One command, one
+//!   touch. Pass `--sig` to attach a signature made elsewhere instead —
+//!   the guest is a courier, never a signer, in that case.
+//! - **--sums PATH**: sign that file in place, print the `.sig` path;
+//!   delivery to dom0's pending is yours (the mudra-desk / any-machine-
+//!   holding-a-key courier flow).
+//! - **zero-arg**: sign whatever's already pending-and-unsigned on dom0 —
+//!   the recovery path when a push landed but the sign step didn't (the
+//!   touch failed, or was interrupted).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use rotten_apple_staging::{candidate_id, write_sums, COMMIT, KIND, OUTBOX_CANDIDATES, SIG, SUMS};
+use rotten_apple_staging::{candidate_id, write_sums, KIND, SIG, SUMS};
 
 /// dom0's own pending area — the single source of truth for a candidate
-/// awaiting authorization, whether it arrived via the (dormant) outbox
-/// scan or the push transport below. Referenced from the cockpit crate
-/// rather than duplicated, so the two sides of this seam can never skew.
+/// awaiting authorization. Referenced from the cockpit crate rather than
+/// duplicated, so the two sides of this seam can never skew.
 use rotten_apple_cockpit::staging_panel::PENDING_ROOT;
-
-/// Where the guest's udev names the outbox filesystem (mkfs.ext4 -L).
-const OUTBOX_BY_LABEL: &str = "/dev/disk/by-label/ra-outbox";
-const OUTBOX_MARKER: &str = ".rotten-apple-outbox";
-const MNT: &str = "/run/rotten-apple/outbox";
 
 // ---------------------------------------------------------------------------
 // The push transport (operator ruling 943edd00) — the DEFAULT since this
@@ -267,360 +271,234 @@ fn assemble_candidate_dir(
     Ok(sums)
 }
 
-/// The default transport since ruling 943edd00 — see the module-level
-/// note above for the bug it replaces. Assembles the candidate locally,
-/// pushes assets + manifest + the `.staged` marker (in that order — dom0
-/// must never observe a half-pushed candidate), then reaps any superseded
-/// same-kind sibling on dom0's side (the invariant `Staging::stage` would
-/// have enforced if this had gone through the outbox instead).
+/// What [`push_candidate`] pushed — everything `cmd_seal` needs to finish
+/// the job (sign locally, or acknowledge a provided `--sig`) without
+/// re-fetching anything dom0 already has straight from us.
+struct PushedCandidate {
+    id: String,
+    /// Local scratch dir holding the assembled assets + SHA256SUMS + KIND.
+    dir: PathBuf,
+    sums: String,
+    remote_dir: String,
+}
+
+/// Assemble a candidate from `assets` and push it into dom0's pending area
+/// over ssh (ruling 943edd00 — no shared outbox block device, dom0 is the
+/// single writer of its own pending). Order: assets, then the manifest
+/// pair, then the `.staged` completeness marker LAST — dom0 must never be
+/// able to observe a half-pushed candidate.
 ///
-/// Runs as the plain invoking user — see [`cmd_submit`]'s geteuid guard —
+/// Runs as the plain invoking user — see [`cmd_seal`]'s geteuid guard —
 /// because the operator's `~/.ssh` key (via their agent) is what's
 /// authorized for `root@dom0`; under sudo, `$HOME` becomes `/root` and
 /// that key is unreachable.
-fn submit_push(
+fn push_candidate(
     assets: &[PathBuf],
     names: &[String],
     kind: &str,
     label: Option<String>,
-    sig: Option<PathBuf>,
-    clean: bool,
-) -> ExitCode {
-    let scratch_root = push_scratch_root();
-    if clean {
-        match std::fs::remove_dir_all(&scratch_root) {
-            Ok(()) => println!("cleaned local push scratch ({})", scratch_root.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("submit: clean {}: {e}", scratch_root.display()),
-        }
-        println!(
-            "note: --clean only clears THIS guest's local scratch — dom0's \
-             single-candidate-per-kind reap (below, after every push) is what \
-             actually supersedes anything already pending there."
-        );
-        if assets.is_empty() {
-            return ExitCode::SUCCESS;
-        }
-    }
-
+) -> Result<PushedCandidate, ExitCode> {
     let label = label.unwrap_or_else(|| kind.to_string());
-    let dir = scratch_root.join(&label);
-    let sums = match assemble_candidate_dir(&dir, assets, names, kind) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    let dir = push_scratch_root().join(&label);
+    let sums = assemble_candidate_dir(&dir, assets, names, kind).map_err(|e| {
+        eprintln!("seal: {e}");
+        ExitCode::from(2)
+    })?;
     let id = candidate_id(&sums);
     let remote_dir = format!("{PENDING_ROOT}/{id}");
 
     println!("==> pushing candidate {id} ({kind}, {} asset(s)) to root@{DOM0_HOST}", names.len());
-    if let Err(e) = ssh_run(&mkdir_p_cmd(&remote_dir)) {
-        eprintln!("submit: {e}");
-        return ExitCode::from(2);
-    }
-    // Order: assets, then the manifest pair, then the completeness marker
-    // LAST — dom0 must never be able to observe a half-pushed candidate.
+    ssh_run(&mkdir_p_cmd(&remote_dir)).map_err(|e| {
+        eprintln!("seal: {e}");
+        ExitCode::from(2)
+    })?;
     for name in names {
         let remote = format!("{remote_dir}/{name}");
-        if let Err(e) = ssh_push_file(&dir.join(name), &remote) {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
-        }
+        ssh_push_file(&dir.join(name), &remote).map_err(|e| {
+            eprintln!("seal: {e}");
+            ExitCode::from(2)
+        })?;
     }
     for manifest in [SUMS, KIND] {
         let remote = format!("{remote_dir}/{manifest}");
-        if let Err(e) = ssh_push_file(&dir.join(manifest), &remote) {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
-        }
+        ssh_push_file(&dir.join(manifest), &remote).map_err(|e| {
+            eprintln!("seal: {e}");
+            ExitCode::from(2)
+        })?;
     }
-    if let Err(e) = ssh_run(&touch_cmd(&format!("{remote_dir}/.staged"))) {
-        eprintln!("submit: {e}");
-        return ExitCode::from(2);
-    }
-    // A pre-made signature is the rare/manual path (normally `seal` pushes
-    // it separately, afterward) — pushed LAST of all so nothing on dom0
-    // ever looks authorizable (has_sig=true) before every other byte has
-    // actually landed.
-    if let Some(sig_path) = &sig {
-        let remote = format!("{remote_dir}/{SIG}");
-        if let Err(e) = ssh_push_file(sig_path, &remote) {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
-        }
-    }
+    ssh_run(&touch_cmd(&format!("{remote_dir}/.staged"))).map_err(|e| {
+        eprintln!("seal: {e}");
+        ExitCode::from(2)
+    })?;
 
-    if let Err(e) = ssh_run(&reap_other_kind_cmd(PENDING_ROOT, &id, kind)) {
-        // Best-effort: a failed reap means a fuller ESP later, not a
-        // broken promote now — worth saying, not worth failing over.
-        eprintln!("submit: reap of superseded {kind} candidate(s) failed (non-fatal): {e}");
-    }
-
-    println!();
-    println!("pushed: {remote_dir}/ ({} asset(s))", names.len());
-    println!("candidate id: {id}");
-    print!("{sums}");
-    if sig.is_some() {
-        println!("signature: included — dom0's auto_pass verifies and promotes within ~20s.");
-    } else {
-        println!();
-        println!("no signature yet. One rune finishes it:");
-        println!("  rotten-apple seal        # PIN + touch; signs, then pushes the signature");
-        println!("dom0's auto_pass then verifies and promotes within ~20s.");
-        println!("(Manual fallback: sign SHA256SUMS under rotten-apple-stage and push it");
-        println!(" yourself: ssh <opts> root@{DOM0_HOST} 'cat > {remote_dir}/{SIG}' < the .sig,");
-        println!(" or at the cockpit press [S] then [a].)");
-    }
-    let _ = std::io::stdout().flush();
-    ExitCode::SUCCESS
+    Ok(PushedCandidate { id, dir, sums, remote_dir })
 }
 
-pub fn cmd_submit(
-    assets: Vec<PathBuf>,
-    kind: String,
-    label: Option<String>,
-    device: Option<PathBuf>,
-    sig: Option<PathBuf>,
-    clean: bool,
-    via_outbox: bool,
-) -> ExitCode {
-    if assets.is_empty() && !clean {
-        eprintln!("submit: nothing to do — pass asset files, or --clean.");
-        return ExitCode::from(2);
+/// Best-effort reap of any OTHER pending candidate of the same kind —
+/// non-fatal: a failed reap means a fuller ESP later, not a broken
+/// promote now.
+fn reap_superseded(id: &str, kind: &str) {
+    if let Err(e) = ssh_run(&reap_other_kind_cmd(PENDING_ROOT, id, kind)) {
+        eprintln!("seal: reap of superseded {kind} candidate(s) failed (non-fatal): {e}");
     }
-    // Validate names before touching anything: flat basenames, no
-    // bookkeeping collisions (mirrors dom0's ingest rules — better to be
-    // refused here than staged-and-rejected there). Shared by both
-    // transports.
+}
+
+/// Validate asset paths before touching anything: flat basenames, no
+/// bookkeeping-name collisions (mirrors dom0's ingest rules — better to
+/// be refused here than staged-and-rejected there).
+fn validate_asset_names(assets: &[PathBuf], kind: &str) -> Result<Vec<String>, ExitCode> {
     let mut names: Vec<String> = Vec::new();
-    for a in &assets {
+    for a in assets {
         if !a.is_file() {
-            eprintln!("submit: not a file: {}", a.display());
-            return ExitCode::from(2);
+            eprintln!("seal: not a file: {}", a.display());
+            return Err(ExitCode::from(2));
         }
         let name = match a.file_name().and_then(|n| n.to_str()) {
             Some(n) => n.to_string(),
             None => {
-                eprintln!("submit: unusable file name: {}", a.display());
-                return ExitCode::from(2);
+                eprintln!("seal: unusable file name: {}", a.display());
+                return Err(ExitCode::from(2));
             }
         };
-        if name.starts_with('.') || [SUMS, SIG, KIND, COMMIT].contains(&name.as_str()) {
-            eprintln!("submit: asset name not allowed: {name}");
-            return ExitCode::from(2);
+        if name.starts_with('.') || [SUMS, SIG, KIND].contains(&name.as_str()) {
+            eprintln!("seal: asset name not allowed: {name}");
+            return Err(ExitCode::from(2));
         }
-        if let Err(e) = check_asset_name_for_kind(&kind, &name) {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
+        if let Err(e) = check_asset_name_for_kind(kind, &name) {
+            eprintln!("seal: {e}");
+            return Err(ExitCode::from(2));
         }
         if names.contains(&name) {
-            eprintln!("submit: duplicate asset basename: {name}");
-            return ExitCode::from(2);
+            eprintln!("seal: duplicate asset basename: {name}");
+            return Err(ExitCode::from(2));
         }
         names.push(name);
     }
-
-    if via_outbox {
-        // The dormant fallback (ruling 943edd00 retired this as the
-        // default, but did not delete it): the shared outbox.img block
-        // device is exactly the incoherency that ruling fixes — two block
-        // layers over one file, which this cycle read back a corrupted
-        // initrd for a correctly-built+signed candidate. Opt-in only.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("submit: --via-outbox mounts the outbox — run with sudo.");
-            return ExitCode::from(2);
-        }
-        let device = device.unwrap_or_else(|| PathBuf::from(OUTBOX_BY_LABEL));
-        if let Err(e) = mount_outbox_rw(&device) {
-            eprintln!("submit: {e}");
-            return ExitCode::from(2);
-        }
-        // From here on, always unmount on the way out.
-        let code = submit_mounted(&assets, &names, &kind, label, sig, clean);
-        umount_outbox();
-        return code;
-    }
-
-    // Default since ruling 943edd00: push straight into dom0's own
-    // pending over ssh — no shared block device, dom0 is the single
-    // writer of its own state. Must run as the plain user: the
-    // operator's ~/.ssh key (via their agent) is what's authorized for
-    // root@dom0, and sudo's $HOME=/root can't reach it.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("submit: run WITHOUT sudo — the push goes over YOUR ssh key");
-        eprintln!("(via your agent); root's $HOME has none. Pass --via-outbox");
-        eprintln!("if you specifically need the old mount-based path.");
-        return ExitCode::from(2);
-    }
-    submit_push(&assets, &names, &kind, label, sig, clean)
+    Ok(names)
 }
 
-/// Mount the outbox device rw at [`MNT`]. The error text explains the
-/// most common cause (not inside the guest / pre-#20 lift).
-fn mount_outbox_rw(device: &Path) -> Result<(), String> {
-    if !device.exists() {
-        return Err(format!(
-            "outbox device not found at {}.\n\
-             Are you inside the rotten-apple guest, with the outbox disk\n\
-             attached? (dom0 binds <esp>/rotten-apple/outbox.img and the\n\
-             manifest hands it to this guest; a lift older than #20 has\n\
-             no outbox — re-lift first.) Override with --device.",
-            device.display()
-        ));
-    }
-    std::fs::create_dir_all(MNT).map_err(|e| format!("mkdir {MNT}: {e}"))?;
-    let mounted = Command::new("mount")
-        .arg(device)
-        .arg(MNT)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !mounted {
-        return Err(format!("mount {} at {MNT} failed.", device.display()));
-    }
-    Ok(())
-}
-
-fn umount_outbox() {
-    let _ = Command::new("umount").arg(MNT).output();
-}
-
-fn submit_mounted(
+/// The collapsed "everyday rune" (ruling 875f4b8b): assemble + push a
+/// candidate from ASSETS, then either attach a pre-made `--sig` (courier
+/// case, no local signing) or sign the SHA256SUMS just computed LOCALLY
+/// and push that signature — no re-fetch from dom0, unlike the zero-arg
+/// path below, because we already hold the exact bytes we just sent.
+fn seal_push_and_sign(
     assets: &[PathBuf],
-    names: &[String],
     kind: &str,
     label: Option<String>,
     sig: Option<PathBuf>,
-    clean: bool,
+    namespace: &str,
+    key_handle: &Path,
 ) -> ExitCode {
-    let root = Path::new(MNT);
-    if !root.join(OUTBOX_MARKER).is_file() {
-        eprintln!("submit: mounted filesystem carries no outbox marker — refusing.");
-        return ExitCode::from(2);
-    }
-    let candidates = root.join(OUTBOX_CANDIDATES);
-
-    if clean {
-        if let Ok(rd) = std::fs::read_dir(&candidates) {
-            for ent in rd.flatten() {
-                if ent.path().is_dir() {
-                    match std::fs::remove_dir_all(ent.path()) {
-                        Ok(()) => println!("cleaned: {}", ent.file_name().to_string_lossy()),
-                        Err(e) => eprintln!(
-                            "submit: clean {}: {e}",
-                            ent.file_name().to_string_lossy()
-                        ),
-                    }
-                }
-            }
-        }
-        if assets.is_empty() {
-            return ExitCode::SUCCESS;
-        }
-    }
-
-    let label = label.unwrap_or_else(|| kind.to_string());
-    let dir = candidates.join(&label);
-    // Same label resubmits: replace wholesale — never merge into a
-    // half-old candidate.
-    let _ = std::fs::remove_dir_all(&dir);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("submit: mkdir {}: {e}", dir.display());
-        return ExitCode::from(2);
-    }
-
-    for (a, name) in assets.iter().zip(names) {
-        if let Err(e) = std::fs::copy(a, dir.join(name)) {
-            eprintln!("submit: copy {}: {e}", a.display());
-            return ExitCode::from(2);
-        }
-    }
-    let sums = match write_sums(&dir) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("submit: hash assets: {e}");
-            return ExitCode::from(2);
-        }
+    let names = match validate_asset_names(assets, kind) {
+        Ok(n) => n,
+        Err(code) => return code,
     };
-    if let Err(e) = std::fs::write(dir.join(KIND), kind) {
-        eprintln!("submit: write KIND: {e}");
-        return ExitCode::from(2);
-    }
-    if let Some(s) = &sig
-        && let Err(e) = std::fs::copy(s, dir.join(SIG))
-    {
-        eprintln!("submit: copy signature {}: {e}", s.display());
-        return ExitCode::from(2);
-    }
 
-    // The ordering that makes torn submissions unreadable: every byte on
-    // disk BEFORE the COMMIT marker exists.
-    if let Err(e) = sync_dir_tree(&dir) {
-        eprintln!("submit: fsync candidate: {e}");
-        return ExitCode::from(2);
-    }
-    if let Err(e) = std::fs::write(dir.join(COMMIT), b"") {
-        eprintln!("submit: write COMMIT: {e}");
-        return ExitCode::from(2);
-    }
-    if let Err(e) = sync_dir_tree(&dir) {
-        eprintln!("submit: fsync COMMIT: {e}");
-        return ExitCode::from(2);
-    }
+    let pushed = match push_candidate(assets, &names, kind, label) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
 
-    let id = candidate_id(&sums);
-    println!();
-    println!("submitted: candidates/{label} ({kind}, {} asset(s))", names.len());
-    println!("candidate id at the cockpit: {id}");
-    print!("{sums}");
-    if sig.is_some() {
-        println!("signature: included (SHA256SUMS.sig rides with the candidate)");
-        println!("dom0 verifies and promotes it on its next outbox scan.");
-    } else {
+    if let Some(sig_path) = &sig {
+        // Courier case: the guest attaches a signature made elsewhere and
+        // never signs locally. Pushed LAST of all so nothing on dom0 ever
+        // looks authorizable (has_sig=true) before every other byte has
+        // actually landed.
+        let remote = format!("{}/{SIG}", pushed.remote_dir);
+        if let Err(e) = ssh_push_file(sig_path, &remote) {
+            eprintln!("seal: {e}");
+            return ExitCode::from(2);
+        }
+        reap_superseded(&pushed.id, kind);
         println!();
-        println!("no signature yet. One rune finishes it:");
-        println!("  sudo rotten-apple seal        # PIN + touch; signs in place");
-        println!("dom0 then verifies and promotes on its next outbox scan.");
-        println!("(Manual fallback: sign SHA256SUMS under rotten-apple-stage and");
-        println!(" deliver it to /esp/rotten-apple/pending/{id}/,");
-        println!(" or at the cockpit press [S] then [a].)");
+        println!("pushed + signed (courier): candidate {} ({kind}, {} asset(s))",
+                  pushed.id, names.len());
+        print!("{}", pushed.sums);
+        println!("dom0's auto_pass verifies and promotes within ~20s.");
+        let _ = std::io::stdout().flush();
+        return ExitCode::SUCCESS;
     }
+
+    if let Err(e) = ensure_key_attached() {
+        eprintln!("seal: {e}");
+        return ExitCode::from(2);
+    }
+    println!("==> candidate {}", pushed.id);
+    print!("{}", pushed.sums);
+    let sig_path = match sign_one(&pushed.dir.join(SUMS), namespace, key_handle) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let remote_sig = format!("{}/{SIG}", pushed.remote_dir);
+    if let Err(e) = ssh_push_file(&sig_path, &remote_sig) {
+        eprintln!("seal: {e}");
+        return ExitCode::from(2);
+    }
+    reap_superseded(&pushed.id, kind);
+
+    println!();
+    println!("sealed + pushed: candidate {} ({kind}, {} asset(s)).", pushed.id, names.len());
+    println!("dom0's auto_pass verifies and promotes within ~20s — the guidance");
+    println!("band announces it; reboot when ready.");
     let _ = std::io::stdout().flush();
     ExitCode::SUCCESS
 }
 
-/// `rotten-apple seal` — the mudra-shaped signer for dev-from-inside.
+/// `rotten-apple seal` — the mudra-shaped signer for dev-from-inside, and
+/// (ruling 875f4b8b) the ONE operator-facing verb: `submit` no longer
+/// exists as a separate command.
 ///
-/// Signs a candidate's SHA256SUMS with the master key under the
-/// rotten-apple-stage namespace, producing SHA256SUMS.sig. Delegates the
-/// crypto to the signing crate's seal (which shells to ssh-keygen -Y sign
-/// against the FIDO2-resident key) — this function is only resolution,
-/// the touch prompt, and next-step guidance.
-///
-/// TWO modes:
-/// - **zero-arg** (the console flow, one rune): find the committed
-///   candidate in the outbox, sign its SHA256SUMS IN PLACE, fsync. The
-///   signature rides the candidate; dom0's next scan verifies and
-///   promotes. Needs sudo for the mount — key discovery still resolves
-///   the INVOKING user's home, not root's.
-/// - **explicit path**: sign that file, then courier the .sig yourself
-///   (the mudra-desk / bare-metal case).
+/// THREE modes — see the module doc for the full picture:
+/// - `assets` given → [`seal_push_and_sign`].
+/// - `sums` given → sign that file in place, courier the `.sig` yourself.
+/// - neither → [`seal_dom0_pending`] (sign whatever's already pending).
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_seal(
+    assets: Vec<PathBuf>,
+    kind: String,
     sums: Option<PathBuf>,
     namespace: String,
     key: Option<PathBuf>,
     key_number: Option<u32>,
     label: Option<String>,
-    via_outbox: bool,
+    sig: Option<PathBuf>,
+    clean: bool,
 ) -> ExitCode {
+    if sums.is_some() && !assets.is_empty() {
+        eprintln!("seal: pass either --sums <PATH> or asset files, not both.");
+        return ExitCode::from(2);
+    }
+
+    // The sudo guard applies to every path except --sums (which never
+    // touches dom0 or ssh at all): the push transport needs the INVOKING
+    // user's own ~/.ssh key (via their agent), and sudo's $HOME=/root
+    // can't reach it — neither can push_scratch_root's per-user home.
+    if sums.is_none() && unsafe { libc::geteuid() } == 0 {
+        eprintln!("seal: run WITHOUT sudo — the push goes over YOUR ssh key");
+        eprintln!("(via your agent); root's $HOME has none.");
+        return ExitCode::from(2);
+    }
+
+    if clean {
+        let scratch_root = push_scratch_root();
+        match std::fs::remove_dir_all(&scratch_root) {
+            Ok(()) => println!("cleaned local push scratch ({})", scratch_root.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("seal: clean {}: {e}", scratch_root.display()),
+        }
+        println!(
+            "note: --clean only clears THIS guest's local scratch — dom0's \
+             single-candidate-per-kind reap (after every push) is what \
+             actually supersedes anything already pending there."
+        );
+        if assets.is_empty() && sums.is_none() {
+            return ExitCode::SUCCESS;
+        }
+    }
+
     // Key handle: --key, else -n <number>, else MUDRA_SIGN_KEY (parity
     // with the mudra desk), else the canonical fleet home's first handle.
-    // `invoker_key_home` resolves for the human who typed sudo when we
-    // ARE under sudo (the --via-outbox path still needs the mount), but
-    // since ruling 943edd00 the plain, non-sudo $HOME is the primary
-    // case — this logic already covers both without change.
     let key_handle = key
         .or_else(|| {
             key_number.map(|n| rotten_apple_signing::enroll::key_path(&invoker_key_home(), n))
@@ -638,30 +516,32 @@ pub fn cmd_seal(
         return ExitCode::from(2);
     }
 
-    match sums {
-        Some(path) => {
-            if !path.is_file() {
-                eprintln!("seal: no such file: {}", path.display());
-                eprintln!("Pass the SHA256SUMS a `submit` (or `build-dom0`) produced,");
-                eprintln!("or pass nothing to seal the candidate waiting on dom0.");
-                return ExitCode::from(2);
-            }
-            match sign_one(&path, &namespace, &key_handle) {
-                Ok(sig) => {
-                    println!();
-                    println!("sealed: {}", sig.display());
-                    println!("Now get it to dom0's pending candidate:");
-                    println!("  rotten-apple submit <assets…> --sig {}", sig.display());
-                    println!("(or push just the .sig yourself: ssh <opts> root@{DOM0_HOST}");
-                    println!(" 'cat > {PENDING_ROOT}/<id>/{SIG}' < {}.)", sig.display());
-                    ExitCode::SUCCESS
-                }
-                Err(code) => code,
-            }
+    if let Some(path) = sums {
+        if !path.is_file() {
+            eprintln!("seal: no such file: {}", path.display());
+            eprintln!("Pass a SHA256SUMS file, or pass asset files to push + sign a");
+            eprintln!("new candidate, or pass nothing to seal what's pending on dom0.");
+            return ExitCode::from(2);
         }
-        None if via_outbox => seal_outbox_candidate(&namespace, &key_handle, label),
-        None => seal_dom0_pending(&namespace, &key_handle, label),
+        return match sign_one(&path, &namespace, &key_handle) {
+            Ok(sig) => {
+                println!();
+                println!("sealed: {}", sig.display());
+                println!("Now get it to dom0's pending candidate:");
+                println!("  rotten-apple seal <assets…> --sig {}", sig.display());
+                println!("(or push just the .sig yourself: ssh <opts> root@{DOM0_HOST}");
+                println!(" 'cat > {PENDING_ROOT}/<id>/{SIG}' < {}.)", sig.display());
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        };
     }
+
+    if !assets.is_empty() {
+        return seal_push_and_sign(&assets, &kind, label, sig, &namespace, &key_handle);
+    }
+
+    seal_dom0_pending(&namespace, &key_handle, label)
 }
 
 /// The default zero-arg flow since ruling 943edd00: no outbox mount —
@@ -697,7 +577,7 @@ fn seal_dom0_pending(namespace: &str, key_handle: &Path, label: Option<String>) 
             match ids.len() {
                 0 => {
                     eprintln!("seal: no pending candidate on dom0 is staged and unsigned.");
-                    eprintln!("Push one first: rotten-apple submit <assets…>");
+                    eprintln!("Push one first: rotten-apple seal <assets…>");
                     return ExitCode::from(2);
                 }
                 1 => ids[0].to_string(),
@@ -756,36 +636,6 @@ fn seal_dom0_pending(namespace: &str, key_handle: &Path, label: Option<String>) 
     println!("the status band announces the promote; reboot when ready.");
     println!("(On a dom0 older than this feature: [S] rescan → [a] authorize.)");
     ExitCode::SUCCESS
-}
-
-/// The zero-arg flow: mount the outbox, find THE committed candidate,
-/// sign its SHA256SUMS where it lies, fsync, unmount. One command, one
-/// touch — everything else about the old flow (copying sums out,
-/// resubmitting with --sig) existed only because seal couldn't reach the
-/// outbox itself.
-fn seal_outbox_candidate(
-    namespace: &str,
-    key_handle: &Path,
-    label: Option<String>,
-) -> ExitCode {
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("seal: reaching the outbox needs the mount — run: sudo rotten-apple seal");
-        return ExitCode::from(2);
-    }
-    // The key first, the mount second: fail before touching the outbox
-    // when there is nothing to sign WITH.
-    if let Err(e) = ensure_key_attached() {
-        eprintln!("seal: {e}");
-        return ExitCode::from(2);
-    }
-    let device = PathBuf::from(OUTBOX_BY_LABEL);
-    if let Err(e) = mount_outbox_rw(&device) {
-        eprintln!("seal: {e}");
-        return ExitCode::from(2);
-    }
-    let code = seal_mounted(namespace, key_handle, label);
-    umount_outbox();
-    code
 }
 
 /// dom0's usbipd, reachable on the guest bridge.
@@ -892,71 +742,6 @@ fn grant_hidraw_to_invoker() {
     }
 }
 
-fn seal_mounted(namespace: &str, key_handle: &Path, label: Option<String>) -> ExitCode {
-    let root = Path::new(MNT);
-    if !root.join(OUTBOX_MARKER).is_file() {
-        eprintln!("seal: mounted filesystem carries no outbox marker — refusing.");
-        return ExitCode::from(2);
-    }
-    let committed = find_committed_candidates(root);
-    let dir = match (committed.len(), &label) {
-        (0, _) => {
-            eprintln!("seal: no committed candidate in the outbox.");
-            eprintln!("Build and submit one first (build-dom0 prints the exact runes).");
-            return ExitCode::from(2);
-        }
-        (_, Some(want)) => match committed.iter().find(|(l, _)| l == want) {
-            Some((_, d)) => d.clone(),
-            None => {
-                eprintln!("seal: no committed candidate labelled {want:?}. Present:");
-                for (l, _) in &committed {
-                    eprintln!("  - {l}");
-                }
-                return ExitCode::from(2);
-            }
-        },
-        (1, None) => committed[0].1.clone(),
-        (n, None) => {
-            eprintln!("seal: {n} candidates in the outbox — pick one with --label:");
-            for (l, _) in &committed {
-                eprintln!("  - {l}");
-            }
-            return ExitCode::from(2);
-        }
-    };
-
-    let sums_path = dir.join(SUMS);
-    let sums = match std::fs::read_to_string(&sums_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("seal: read {}: {e}", sums_path.display());
-            return ExitCode::from(2);
-        }
-    };
-    let id = candidate_id(&sums);
-    println!("==> candidate {id}");
-    print!("{sums}");
-
-    match sign_one(&sums_path, namespace, key_handle) {
-        Ok(_) => {}
-        Err(code) => return code,
-    }
-    // The signature must be durable BEFORE we report success — the whole
-    // point of signing in place is that there is no second delivery step
-    // to retry if this one tears.
-    if let Err(e) = sync_dir_tree(&dir) {
-        eprintln!("seal: fsync signature: {e}");
-        return ExitCode::from(2);
-    }
-
-    println!();
-    println!("sealed + delivered: the signature rides candidate {id}.");
-    println!("dom0 verifies and promotes it on its next outbox scan (~20s) —");
-    println!("the cockpit's status band announces the promote; reboot when ready.");
-    println!("(On a dom0 older than this feature: [S] rescan → [a] authorize.)");
-    ExitCode::SUCCESS
-}
-
 /// Sign one file under `namespace`, with the touch prompt. Returns the
 /// .sig path, or the exit code to bubble.
 fn sign_one(path: &Path, namespace: &str, key_handle: &Path) -> Result<PathBuf, ExitCode> {
@@ -993,27 +778,10 @@ fn sign_one(path: &Path, namespace: &str, key_handle: &Path) -> Result<PathBuf, 
             eprintln!("handle was enrolled from — each handle is bound to one");
             eprintln!("physical key. Enrolled handles here: {nums}.");
             eprintln!("Insert that key, or name the one you plugged in:");
-            eprintln!("  sudo rotten-apple seal -n <number-of-the-inserted-key>");
+            eprintln!("  rotten-apple seal -n <number-of-the-inserted-key>");
         }
         ExitCode::from(3)
     })
-}
-
-/// Every committed candidate in a mounted outbox, as (label, dir).
-/// Uncommitted dirs (mid-write or torn) are invisible here exactly as
-/// they are to dom0's scan.
-fn find_committed_candidates(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(root.join(OUTBOX_CANDIDATES)) {
-        for ent in rd.flatten() {
-            let dir = ent.path();
-            if dir.is_dir() && dir.join(COMMIT).is_file() && dir.join(SUMS).is_file() {
-                out.push((ent.file_name().to_string_lossy().into_owned(), dir));
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
 }
 
 /// The key home of the human who invoked us: under sudo, $HOME says
@@ -1067,58 +835,15 @@ fn check_asset_name_for_kind(kind: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// fsync every file in `dir`, then the directory itself.
-fn sync_dir_tree(dir: &Path) -> std::io::Result<()> {
-    for ent in std::fs::read_dir(dir)?.flatten() {
-        if ent.path().is_file() {
-            std::fs::File::open(ent.path())?.sync_all()?;
-        }
-    }
-    std::fs::File::open(dir)?.sync_all()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn committed_candidates_are_found_and_torn_ones_are_invisible() {
-        // seal's discovery must see exactly what dom0's scan would see:
-        // COMMIT is the one truth. A dir mid-write (no COMMIT) or without
-        // a manifest must be invisible — signing a torn candidate would
-        // waste the operator's touch on bytes dom0 will refuse.
-        let t = std::env::temp_dir().join(format!("ra-seal-find-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&t);
-        let mk = |label: &str, commit: bool, sums: bool| {
-            let d = t.join(OUTBOX_CANDIDATES).join(label);
-            std::fs::create_dir_all(&d).unwrap();
-            if sums {
-                std::fs::write(d.join(SUMS), "aa  x\n").unwrap();
-            }
-            if commit {
-                std::fs::write(d.join(COMMIT), "").unwrap();
-            }
-        };
-        mk("dom0-core", true, true);
-        mk("mid-write", false, true);
-        mk("no-manifest", true, false);
-
-        let found = find_committed_candidates(&t);
-        assert_eq!(
-            found.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
-            vec!["dom0-core"],
-        );
-        let _ = std::fs::remove_dir_all(&t);
-
-        // No candidates dir at all: empty, not an error.
-        assert!(find_committed_candidates(Path::new("/nonexistent-outbox")).is_empty());
-    }
-
-    #[test]
     fn dom0_core_assets_must_carry_the_names_the_boot_path_loads() {
         // The near-miss of 2026-07-20: a signed "dom0-pruned.cpio.gz"
         // would have promoted beside the real initrd and the reboot would
-        // have silently run the OLD image. The gate is at submit — the
+        // have silently run the OLD image. The gate is at seal — the
         // last moment a rename is cheap.
         assert!(check_asset_name_for_kind("dom0-core", "initrd.cpio.gz").is_ok());
         assert!(check_asset_name_for_kind("dom0-core", "vmlinuz").is_ok());
@@ -1129,6 +854,42 @@ mod tests {
         assert!(e.unwrap_err().contains("initrd.cpio.gz"), "the fix must be named");
         // Other kinds stay free-form.
         assert!(check_asset_name_for_kind("daemon:orchestratord", "orchestratord").is_ok());
+    }
+
+    #[test]
+    fn validate_asset_names_rejects_missing_dotfiles_and_bookkeeping_collisions() {
+        let root = fake_pending_root("validate");
+        let real = root.join("initrd.cpio.gz");
+        std::fs::write(&real, b"bytes").unwrap();
+
+        assert_eq!(
+            validate_asset_names(std::slice::from_ref(&real), "dom0-core")
+                .unwrap(),
+            vec!["initrd.cpio.gz".to_string()],
+        );
+
+        let missing = root.join("does-not-exist");
+        assert!(validate_asset_names(&[missing], "dom0-core").is_err(),
+                "a nonexistent path must be refused before anything is touched");
+
+        // A bookkeeping name (SHA256SUMS/SHA256SUMS.sig/KIND) can never be
+        // a legitimate asset — it would collide with the manifest itself.
+        let sums_named = root.join(SUMS);
+        std::fs::write(&sums_named, b"x").unwrap();
+        assert!(validate_asset_names(&[sums_named], "daemon:x").is_err(),
+                "an asset literally named SHA256SUMS must be refused");
+
+        // Two different source paths that happen to basename the same
+        // (e.g. two different build dirs' "vmlinuz") must be refused —
+        // whichever pushed second would silently clobber the first.
+        let other_dir = root.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let dup_elsewhere = other_dir.join("initrd.cpio.gz");
+        std::fs::write(&dup_elsewhere, b"different bytes, same name").unwrap();
+        assert!(validate_asset_names(&[real.clone(), dup_elsewhere], "dom0-core").is_err(),
+                "two assets basenaming the same must be refused");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1359,11 +1120,12 @@ mod tests {
         // The reason to compute the id locally via
         // rotten_apple_staging::candidate_id at all: dom0 must
         // independently derive the SAME id from the SAME bytes through
-        // its OWN ingest path (Staging::stage, via the outbox) so a
-        // pushed candidate lands exactly where dom0 would expect to find
-        // it if it had staged those bytes itself. This proves that
-        // equivalence across the crate boundary, not just that
-        // candidate_id agrees with itself.
+        // its OWN ingest path (Staging::stage — the bare-metal lift's ESP
+        // staging still uses it, see thin_dom0_efi.rs) so a pushed
+        // candidate lands exactly where dom0 would expect to find it if
+        // it had staged those bytes itself. This proves that equivalence
+        // across the crate boundary, not just that candidate_id agrees
+        // with itself.
         let root = fake_pending_root("idmatch");
         let asset = root.join("vmlinuz-src");
         std::fs::write(&asset, b"identical kernel bytes").unwrap();

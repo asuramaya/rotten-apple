@@ -712,10 +712,8 @@ fn run_active(
             if state.backend_name.is_some() {
                 let manifest_name = Profile::load(&state.config.manifest_path)
                     .ok().map(|p| p.name().to_string());
-                let already_running = state.snapshot.as_ref()
-                    .zip(manifest_name.as_ref())
-                    .is_some_and(|(snap, name)|
-                        snap.domains.iter().any(|d| &d.name == name));
+                let already_running = manifest_name.as_deref()
+                    .is_some_and(|name| guest_exists_by_name(&state.snapshot, name));
                 if already_running {
                     state.toast = Some((Instant::now(),
                         "autostart skipped: guest already running".into(),
@@ -745,12 +743,7 @@ fn run_active(
         // a slow create can't make us attach devices to a domain that
         // does not exist yet.
         if let Some(want) = state.desktop_autolaunch.clone() {
-            let domid = state.snapshot.as_ref().and_then(|snap| {
-                snap.domains.iter()
-                    .find(|d| d.name == want
-                        && matches!(d.state, GuestState::Running | GuestState::Idle))
-                    .and_then(|d| handle_to_domid(&d.handle))
-            });
+            let domid = live_domid_by_name(&state.snapshot, &want);
             if let Some(domid) = domid {
                 state.desktop_autolaunch = None; // fire-once
                 let _ = cmd_tx.send(Cmd::LaunchDesktop { domid });
@@ -1967,6 +1960,33 @@ fn handle_to_domid(h: &GuestHandle) -> Option<u32> {
     h.0.parse::<u32>().ok()
 }
 
+/// The CURRENT domid of the running (or Idle) domain named `name`, if any.
+/// Resolved fresh from the snapshot every call — never cache this, because
+/// a domid captured earlier goes stale the instant the domain is destroyed
+/// and recreated. Shared by desktop-autolaunch, [D], and [C] so "present
+/// the live guest" always means the same thing everywhere (metal
+/// 2026-07-21: a presenter that latched onto a domid at launch time kept
+/// serving a dead domain while the real guest ran under a different one).
+fn live_domid_by_name(snapshot: &Option<Snapshot>, name: &str) -> Option<u32> {
+    snapshot.as_ref()?.domains.iter()
+        .find(|d| d.name == name
+            && matches!(d.state, GuestState::Running | GuestState::Idle))
+        .and_then(|d| handle_to_domid(&d.handle))
+}
+
+/// Whether ANY domain named `name` currently exists, in any state —
+/// including Stopped. Guards guest-create: libxl does not enforce unique
+/// domain names, so a create call issued while a same-named domain already
+/// exists (running OR stopped) does not error, it just makes a second one.
+/// [C] used to call `create_guest` unconditionally and no other guard sat
+/// in front of it — the metal 2026-07-21 create-loop (`ok domid 1 … ok
+/// domid 2 … ok domid 1`) was this: user-desktop already up, [C] pressed
+/// again, another domain created under the same name each time.
+fn guest_exists_by_name(snapshot: &Option<Snapshot>, name: &str) -> bool {
+    snapshot.as_ref().is_some_and(|snap|
+        snap.domains.iter().any(|d| !is_dom0(&d.handle) && d.name == name))
+}
+
 /// Human-friendly label for the action — used as the success toast and
 /// as the prefix of the error toast.
 fn action_label(cmd: &Cmd) -> String {
@@ -2014,29 +2034,63 @@ fn panel_connector_mode() -> (u32, u32) {
 /// `[D]` — put a guest's desktop on the panel.
 ///
 /// Attaches BOTH devices (display AND input) then starts the presenter.
-/// If a presenter is already serving, SIGUSR1 re-takes the panel rather
-/// than starting a second one — panel possession is a toggled state, not
-/// a process lifetime (ruling 58b0d7e3).
+/// If a presenter is already serving THIS domid, SIGUSR1 re-takes the
+/// panel rather than starting a second one — panel possession is a
+/// toggled state, not a process lifetime (ruling 58b0d7e3). If a presenter
+/// is alive but serving a DIFFERENT (necessarily stale) domid, it is
+/// killed and replaced: the presenter's target domid is fixed at spawn
+/// (see `crates/cli`'s `presenter` subcommand — SIGUSR1 only raises
+/// `want`, it cannot re-point an already-running process), so reusing it
+/// for a new domid is not possible.
 ///
 /// Attaching the display without the input is what trapped the operator
 /// on 2026-07-20: a login screen that cannot be typed into. Both, always.
+///
+/// Metal 2026-07-21: the presenter was launched once for domid 1, that
+/// domain died and user-desktop came back up as domid 2, and every later
+/// `[D]` matched "a presenter" on process name alone and just re-took the
+/// panel — the same stale process, forever waiting on domid 1's frontend
+/// ring. Matching on domid (via `/proc/<pid>/cmdline`) is what catches that.
 fn launch_desktop(domid: u32) -> EventEntry {
     use std::process::Command;
 
-    // Already serving? Re-take the panel and we're done.
-    let running = Command::new("pgrep")
-        .args(["-f", "[b]in/rotten-apple presenter"])
+    let name = format!("{domid}");
+    let presenter_pattern = "[b]in/rotten-apple presenter";
+    let presenter_pids: Vec<String> = Command::new("pgrep")
+        .args(["-f", presenter_pattern])
         .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false);
-    if running {
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout)
+            .lines().map(str::to_string).collect())
+        .unwrap_or_default();
+
+    if !presenter_pids.is_empty() {
+        // A presenter process is alive — but is it serving the domid we
+        // actually want? Check its argv, not just its name: `presenter
+        // {domid}` is a positional arg, present verbatim in /proc/<pid>/cmdline.
+        let serving_this_domid = presenter_pids.iter().any(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map(|c| c.split('\0').any(|arg| arg == name))
+                .unwrap_or(false)
+        });
+        if serving_this_domid {
+            let _ = Command::new("pkill")
+                .args(["-USR1", "-f", presenter_pattern])
+                .status();
+            return EventEntry::success("desktop: panel re-taken (presenter was already serving)");
+        }
+        // Stale — pointed at a domid that is no longer the live guest.
+        // Kill it and fall through to spawn a fresh one for `domid`.
         let _ = Command::new("pkill")
-            .args(["-USR1", "-f", "[b]in/rotten-apple presenter"])
+            .args(["-TERM", "-f", presenter_pattern])
             .status();
-        return EventEntry::success("desktop: panel re-taken (presenter was already serving)");
+        // Best-effort grace period for the VT/dbuf release the sink's Drop
+        // performs on exit; the new presenter below still works even if
+        // this races, it would just briefly contend for the panel.
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
-    let name = format!("{domid}");
     let dev_dir = format!("/local/domain/{domid}/device");
     let has_dev = |kind: &str| {
         Command::new("xenstore-ls")
@@ -3571,8 +3625,34 @@ impl State {
                 }
                 None
             }
-            KeyCode::Char('c') | KeyCode::Char('C') => Some(Cmd::CreateFromManifest(
-                self.config.manifest_path.clone())),
+            // [C] used to call create_guest unconditionally — no guard, no
+            // idempotence. libxl happily makes a second domain under a
+            // duplicate name, so every press while user-desktop was already
+            // up (or merely stopped) minted another one (metal 2026-07-21).
+            // Now: running → present the LIVE domid instead of recreating;
+            // exists-but-stopped → refuse and say so; truly absent → create.
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                let name = self.primary_guest.clone();
+                match name.as_deref().and_then(|n| live_domid_by_name(&self.snapshot, n)) {
+                    Some(domid) => {
+                        self.toast(ToastKind::Info,
+                            "already running — showing it on the panel".into());
+                        Some(Cmd::LaunchDesktop { domid })
+                    }
+                    None if name.as_deref()
+                        .is_some_and(|n| guest_exists_by_name(&self.snapshot, n)) =>
+                    {
+                        self.toast(ToastKind::Error,
+                            "already exists but is not running — start it, \
+                             don't recreate it".into());
+                        None
+                    }
+                    None => {
+                        self.last_create_error = None;   // a retry clears the old complaint
+                        Some(Cmd::CreateFromManifest(self.config.manifest_path.clone()))
+                    }
+                }
+            }
             // No uppercase alias — 'N' is the Network panel, a different
             // deliberate action (see the comment above).
             KeyCode::Char('n') => {
@@ -5569,6 +5649,90 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(cmd, Some(Cmd::CreateFromManifest(_))),
                 "Enter on the ghost row must create: {cmd:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // Metal 2026-07-21: user-desktop already running at domid 2, but
+    // create_guest kept looping (ok domid 1 … ok domid 2 … ok domid 1) and
+    // the presenter sat forever on a dead domid 1. `live_domid_by_name`
+    // and `guest_exists_by_name` are the guards that close both holes;
+    // these pin their behavior directly, then through the [C] key that
+    // had no guard at all.
+
+    #[test]
+    fn live_domid_by_name_resolves_the_current_domid_not_a_stale_one() {
+        let snap = Some(Snapshot {
+            domains: vec![
+                dom("Domain-0", "0", GuestState::Running),
+                dom("user-desktop", "2", GuestState::Running),
+            ],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(live_domid_by_name(&snap, "user-desktop"), Some(2));
+        assert_eq!(live_domid_by_name(&snap, "no-such-guest"), None);
+    }
+
+    #[test]
+    fn live_domid_by_name_ignores_a_stopped_domain() {
+        // Stopped is not "live" — there is no frontend to present.
+        let snap = Some(Snapshot {
+            domains: vec![dom("user-desktop", "2", GuestState::Stopped)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert_eq!(live_domid_by_name(&snap, "user-desktop"), None);
+    }
+
+    #[test]
+    fn guest_exists_by_name_is_true_regardless_of_state() {
+        // create's guard must fire even for a STOPPED same-named domain —
+        // libxl does not reject a duplicate name, it just makes another one.
+        let snap = Some(Snapshot {
+            domains: vec![dom("user-desktop", "2", GuestState::Stopped)],
+            host: None,
+            net: NetView::default(),
+        });
+        assert!(guest_exists_by_name(&snap, "user-desktop"));
+        assert!(!guest_exists_by_name(&snap, "no-such-guest"));
+        assert!(!guest_exists_by_name(&None, "user-desktop"));
+    }
+
+    #[test]
+    fn c_presents_the_running_guest_instead_of_recreating_it() {
+        // The exact metal bug: [C] had no idempotence guard and kept
+        // calling create_guest on an already-running domain. Now it must
+        // resolve the LIVE domid and dispatch LaunchDesktop, never Create.
+        let mut s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "2", GuestState::Running),
+        ]);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+        assert!(matches!(cmd, Some(Cmd::LaunchDesktop { domid: 2 })),
+            "[C] on a running guest must present it, not recreate it: {cmd:?}");
+    }
+
+    #[test]
+    fn c_refuses_to_duplicate_a_stopped_guest() {
+        // Exists but not running: still must not create a second one.
+        let mut s = state_with(vec![
+            dom("Domain-0", "0", GuestState::Running),
+            dom("user-desktop", "2", GuestState::Stopped),
+        ]);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+        assert!(cmd.is_none(),
+            "[C] on a stopped-but-existing guest must refuse, not create: {cmd:?}");
+    }
+
+    #[test]
+    fn c_creates_when_the_guest_truly_does_not_exist() {
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+        assert!(matches!(cmd, Some(Cmd::CreateFromManifest(_))),
+            "[C] must still create when there is truly nothing to present: {cmd:?}");
     }
 
     #[test]

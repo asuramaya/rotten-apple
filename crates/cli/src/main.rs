@@ -41,8 +41,8 @@ enum Commands {
 
     /// Interim guest-desktop presenter (dom0): minimal VNC client that
     /// paints a guest's headless desktop onto /dev/fb0 (VT2) and injects
-    /// dom0's keyboard (grabbed) + mouse. Ctrl+] detaches back to the
-    /// cockpit on VT1. The product path is the displif presenter (#19);
+    /// dom0's keyboard (grabbed) + mouse. Super+Shift+Esc detaches back to
+    /// the cockpit on VT1. The product path is the displif presenter (#19);
     /// this exists so a desktop reaches the panel with no reboot.
     Fbview {
         /// VNC server address, e.g. 10.42.0.125:5900 (the guest's vif IP)

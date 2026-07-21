@@ -6125,6 +6125,7 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
             },
             has_sig: false,
             promoted: false,
+            staged_at: None,
         }
     }
 

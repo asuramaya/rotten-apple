@@ -70,6 +70,19 @@ const KEY_LEFTMETA: u16 = 125;
 const KEY_RIGHTMETA: u16 = 126;
 const EVIOCGRAB: c_ulong = 0x4004_4590;
 
+// Lock-key codes (input-event-codes.h) and the LED-class event they should
+// drive back onto the physical keyboard (operator report 2026-07-21: while
+// EVIOCGRAB'd, the kernel's own LED handling is suppressed and the guest
+// only toggles a virtual vkbd LED the operator can't see — so dom0 must
+// mirror the lock state onto the real hardware LED itself while forwarding).
+const KEY_CAPSLOCK: u16 = 58;
+const KEY_NUMLOCK: u16 = 69;
+const KEY_SCROLLLOCK: u16 = 70;
+const EV_LED: u16 = 0x11;
+const LED_NUML: u16 = 0x00;
+const LED_CAPSL: u16 = 0x01;
+const LED_SCROLLL: u16 = 0x02;
+
 use std::os::raw::c_ulong;
 
 #[repr(C)]
@@ -125,6 +138,20 @@ impl InRing {
         // Publish in_prod (octet 4).
         unsafe { std::ptr::write_volatile(self.page.add(4) as *mut u32, self.in_prod) };
     }
+}
+
+/// The 24-byte `struct input_event` (the same layout the read loop below
+/// parses: 16 bytes of timestamp, then type/code u16, then value i32) for
+/// an EV_LED report — the wire format for setting a keyboard's own LED via
+/// `write()` on its evdev node. Timestamp is zeroed; the kernel doesn't
+/// need caller-supplied timing to actuate a LED. Pure and unit-testable —
+/// the part of this fix that doesn't need a real evdev fd or a keyboard.
+fn led_event(led_code: u16, on: bool) -> [u8; 24] {
+    let mut e = [0u8; 24];
+    e[16..18].copy_from_slice(&EV_LED.to_ne_bytes());
+    e[18..20].copy_from_slice(&led_code.to_ne_bytes());
+    e[20..24].copy_from_slice(&(on as i32).to_ne_bytes());
+    e
 }
 
 pub fn key_event(keycode: u16, pressed: bool) -> [u8; EVT] {
@@ -348,6 +375,17 @@ pub fn serve_input(
         .collect();
     let mut grabbed = false;
     let (mut meta, mut shift) = (false, false);
+    // Locally-tracked lock state, mirrored onto the physical keyboard's own
+    // LED while grabbed (see the EV_KEY arm below). Best-effort visibility,
+    // not a source of truth: it starts false regardless of the keyboard's
+    // actual LED state at grab time, and while ungrabbed the kernel drives
+    // the LED itself again (console is fully back in control) without this
+    // code being told, so a toggle made while ungrabbed is invisible to it
+    // until the NEXT toggle while grabbed flips it back in sync. Simple on
+    // purpose — this is visibility, not correctness (operator report
+    // 2026-07-21: the caps LED doesn't light and lock-state desyncs under
+    // the grab).
+    let (mut caps_lock, mut num_lock, mut scroll_lock) = (false, false, false);
     let (mut rel_x, mut rel_y, mut rel_z) = (0i32, 0i32, 0i32);
     let mut slot: u8 = 0;
     let (mut mt_x, mut mt_y) = (0i32, 0i32);
@@ -427,6 +465,40 @@ pub fn serve_input(
                         }
                         if value == 2 {
                             continue; // autorepeat: the frontend repeats
+                        }
+                        // Caps/Num/Scroll Lock LED sync: while grabbed, the
+                        // kernel's own LED handling is suppressed for this
+                        // device, and the guest only has a virtual vkbd LED
+                        // the operator can never see — so dom0 must drive
+                        // the physical LED itself to match what it just
+                        // forwarded. Toggle on the press (value==1), same
+                        // as the kernel's own lock semantics. Best-effort:
+                        // a failed LED write must never break forwarding,
+                        // so the write()'s result is discarded.
+                        if grabbed && value == 1 {
+                            let lock_led = match code {
+                                KEY_CAPSLOCK => { caps_lock = !caps_lock; Some((LED_CAPSL, caps_lock)) }
+                                KEY_NUMLOCK => { num_lock = !num_lock; Some((LED_NUML, num_lock)) }
+                                KEY_SCROLLLOCK => {
+                                    scroll_lock = !scroll_lock;
+                                    Some((LED_SCROLLL, scroll_lock))
+                                }
+                                _ => None,
+                            };
+                            if let Some((led, on)) = lock_led {
+                                let ev_bytes = led_event(led, on);
+                                for (d, f) in &files {
+                                    if d.keyboard {
+                                        unsafe {
+                                            libc::write(
+                                                f.as_raw_fd(),
+                                                ev_bytes.as_ptr() as *const c_void,
+                                                24,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if grabbed {
                             ring.post(&key_event(code, value == 1));
@@ -523,6 +595,27 @@ mod tests {
         assert_eq!(e[2], 2);
         assert_eq!(i32::from_le_bytes([e[8], e[9], e[10], e[11]]), 100);
         assert_eq!(i32::from_le_bytes([e[12], e[13], e[14], e[15]]), 200);
+    }
+
+    #[test]
+    fn led_event_matches_the_input_event_wire_layout() {
+        // Same 24-byte struct input_event the read loop parses above —
+        // type/code at 16/18, value at 20, all native-endian — just built
+        // instead of read. Zeroed timestamp (octets 0..16).
+        let e = led_event(LED_CAPSL, true);
+        assert_eq!(&e[0..16], &[0u8; 16], "timestamp is zeroed, not garbage");
+        assert_eq!(u16::from_ne_bytes([e[16], e[17]]), EV_LED);
+        assert_eq!(u16::from_ne_bytes([e[18], e[19]]), LED_CAPSL);
+        assert_eq!(i32::from_ne_bytes([e[20], e[21], e[22], e[23]]), 1);
+        assert_eq!(e.len(), 24);
+
+        let e = led_event(LED_NUML, false);
+        assert_eq!(u16::from_ne_bytes([e[18], e[19]]), LED_NUML);
+        assert_eq!(i32::from_ne_bytes([e[20], e[21], e[22], e[23]]), 0);
+
+        let e = led_event(LED_SCROLLL, true);
+        assert_eq!(u16::from_ne_bytes([e[18], e[19]]), LED_SCROLLL);
+        assert_eq!(i32::from_ne_bytes([e[20], e[21], e[22], e[23]]), 1);
     }
 
     #[test]

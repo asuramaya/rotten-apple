@@ -173,7 +173,13 @@ impl Staging {
             refresh_sig(src_dir, &dst)?;
             let kind = std::fs::read_to_string(dst.join(KIND))
                 .unwrap_or_default().trim().to_string();
-            return Ok(Candidate { id, kind, assets });
+            let cand = Candidate { id, kind, assets };
+            // Re-verify the invariant even on the cache-hit path: cheap
+            // (a list() + a few get()s, no asset bytes touched), and it
+            // closes any gap where a same-kind sibling appeared through a
+            // path other than this candidate's own original stage().
+            self.reap_superseded(&cand);
+            return Ok(cand);
         }
 
         // Fresh (or redo): verify every asset's bytes, then copy wholesale.
@@ -199,7 +205,47 @@ impl Staging {
         // Completion marker LAST: its presence is the proof that every asset
         // was fully copied, which is what the fast path above trusts.
         std::fs::write(dst.join(STAGED), b"").map_err(StageError::Io)?;
-        Ok(Candidate { id, kind: kind.to_string(), assets })
+        let cand = Candidate { id, kind: kind.to_string(), assets };
+        self.reap_superseded(&cand);
+        Ok(cand)
+    }
+
+    /// Enforce the single-candidate-per-KIND invariant (operator ruling
+    /// 04b2b477): the ESP is tiny and only one image of a given kind ever
+    /// boots, so a superseded pending candidate is dead weight — worse,
+    /// dead weight that can fill the ESP out from under a live authorize.
+    /// The operator's actual incident: a superseded 144M candidate sat
+    /// behind the current one, and `authorize()` failed ENOSPC trying to
+    /// promote past it. Called after every successful [`Staging::stage`]:
+    /// drop every OTHER pending candidate whose kind matches `keep`'s.
+    /// Per-KIND, not global — a `daemon:*` candidate coexists with
+    /// `dom0-core`; they are different boot decisions, each capped at one.
+    ///
+    /// Best-effort: a reap that fails to remove a directory is logged
+    /// (stderr — this crate is deliberately narrow/log-agnostic, and
+    /// stderr is dom0's own forensic surface, same as `fbview`'s
+    /// diagnostics) and does not fail the stage that triggered it; the
+    /// worst case is the ESP stays tighter than it should, not a promote
+    /// that silently didn't happen.
+    fn reap_superseded(&self, keep: &Candidate) {
+        let Ok(pending) = self.list() else { return };
+        for other in pending {
+            if other.kind != keep.kind || other.id == keep.id {
+                continue;
+            }
+            let dir = self.pending_root.join(&other.id);
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => eprintln!(
+                    "staging: reaped superseded pending candidate {} (kind={}, \
+                     superseded by {})",
+                    other.id, other.kind, keep.id
+                ),
+                Err(e) => eprintln!(
+                    "staging: superseded candidate {} (kind={}) could not be reaped: {e}",
+                    other.id, other.kind
+                ),
+            }
+        }
     }
 
     /// Load one pending candidate.
@@ -266,10 +312,25 @@ impl Staging {
         Ok(verdict)
     }
 
-    /// Copy each asset from `pending/<id>` to the live root, re-verifying its
-    /// hash immediately before writing (defends against a pending-area tamper
-    /// between stage and promote) and via temp+rename (a crash never leaves a
-    /// half-written live asset).
+    /// Move each asset from `pending/<id>` to the live root, re-verifying its
+    /// hash immediately before the move (defends against a pending-area
+    /// tamper between stage and promote).
+    ///
+    /// RENAME, NOT COPY (operator ruling 04b2b477's ESP-headroom half): in
+    /// production `pending_root` and `live_root` are the SAME filesystem
+    /// (both the ESP vfat), so a `rename()` between them is one atomic
+    /// metadata op — crash-safe, like the old temp+copy+rename, but needing
+    /// ZERO transient extra space. The old path briefly needed a full
+    /// second copy of the asset (144M for dom0-core) — headroom the ESP
+    /// doesn't have, which is exactly the ENOSPC class of incident this
+    /// ruling exists to close. Fall back to copy-to-temp+rename on ANY
+    /// rename failure (not just EXDEV — the temp+copy path is always
+    /// correct, just sometimes unnecessary, so there's no reason to
+    /// pattern-match the OS error to decide when it's safe to use it): a
+    /// dev box's tempdir-based tests usually put pending/live on the same
+    /// fs (rename succeeds directly), but production is not guaranteed to
+    /// keep them there forever, and a cross-device pending/live pairing in
+    /// a dev or test harness must still promote correctly.
     fn promote(&self, cand: &Candidate) -> Result<(), StageError> {
         std::fs::create_dir_all(&self.live_root).map_err(StageError::Io)?;
         let src = self.pending_root.join(&cand.id);
@@ -277,9 +338,11 @@ impl Staging {
             if &sha256_file(&src.join(name))? != want {
                 return Err(StageError::HashMismatch { asset: name.clone() });
             }
-            let tmp = self.live_root.join(format!(".{name}.staging"));
-            std::fs::copy(src.join(name), &tmp).map_err(StageError::Io)?;
-            std::fs::rename(&tmp, self.live_root.join(name)).map_err(StageError::Io)?;
+            let from = src.join(name);
+            let to = self.live_root.join(name);
+            if std::fs::rename(&from, &to).is_err() {
+                copy_then_rename(&from, &to, &self.live_root, name)?;
+            }
         }
         Ok(())
     }
@@ -376,6 +439,20 @@ impl Staging {
         }
         std::fs::remove_dir_all(dir).map_err(StageError::Io)
     }
+}
+
+/// `promote`'s fallback for when a plain `rename()` can't place the asset
+/// directly (cross-device pending/live, or any other rename failure) —
+/// copy the bytes into a same-dir temp file, then rename THAT into place,
+/// so a crash mid-copy leaves only a `.{name}.staging` orphan behind, never
+/// a half-written `name` (the one thing anything actually boots from).
+/// A free function (not a `Staging` method) because it needs no state
+/// beyond its arguments — which also makes it directly unit-testable
+/// without a `Staging` instance or a manufactured cross-device mount.
+fn copy_then_rename(from: &Path, to: &Path, live_dir: &Path, name: &str) -> Result<(), StageError> {
+    let tmp = live_dir.join(format!(".{name}.staging"));
+    std::fs::copy(from, &tmp).map_err(StageError::Io)?;
+    std::fs::rename(&tmp, to).map_err(StageError::Io)
 }
 
 /// Generate `SHA256SUMS` for every regular file in `dir` (excluding the
@@ -888,5 +965,115 @@ mod tests {
         // Byte-identical: live.
         std::fs::write(tmp.path().join("live/initrd.cpio.gz"), b"rootfs-v2").unwrap();
         assert!(st.assets_match_live(&c.id).unwrap());
+    }
+
+    #[test]
+    fn staging_superseded_same_kind_candidate_is_reaped() {
+        // Operator ruling 04b2b477 / the actual incident: a superseded
+        // 144M candidate sat behind the current one and filled the ESP,
+        // so authorize() failed ENOSPC. One candidate per KIND, not one
+        // total — a different-kind candidate must survive untouched.
+        let tmp = tempfile::tempdir().unwrap();
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+
+        let src_a = tmp.path().join("src_a");
+        make_src(&src_a, &[("vmlinuz", b"kernel A")]);
+        let a = st.stage(&src_a, "dom0-core").unwrap();
+
+        let src_daemon = tmp.path().join("src_daemon");
+        make_src(&src_daemon, &[("orchestratord", b"daemon bytes")]);
+        let d = st.stage(&src_daemon, "daemon:orchestratord").unwrap();
+
+        // A second, DIFFERENT-content dom0-core candidate supersedes A.
+        let src_b = tmp.path().join("src_b");
+        make_src(&src_b, &[("vmlinuz", b"kernel B - different bytes entirely")]);
+        let b = st.stage(&src_b, "dom0-core").unwrap();
+        assert_ne!(a.id, b.id, "different content must land in a different slot");
+
+        let pending = st.list().unwrap();
+        let ids: Vec<&str> = pending.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains(&b.id.as_str()), "the new dom0-core candidate stays");
+        assert!(!ids.contains(&a.id.as_str()), "the superseded dom0-core candidate is reaped");
+        assert!(ids.contains(&d.id.as_str()), "a different-kind candidate is untouched");
+        assert_eq!(pending.len(), 2, "exactly one dom0-core + the daemon candidate");
+        assert!(!tmp.path().join("pending").join(&a.id).exists(),
+                "the reaped candidate's directory must actually be gone — that's the \
+                 ESP space the ENOSPC incident needed back");
+    }
+
+    #[test]
+    fn restaging_identical_content_does_not_reap_itself() {
+        // The cache-hit fast path also re-verifies the invariant (belt);
+        // it must never treat the candidate it's about to return as its
+        // own superseded sibling.
+        let tmp = tempfile::tempdir().unwrap();
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let src = tmp.path().join("src");
+        make_src(&src, &[("vmlinuz", b"kernel")]);
+        let c1 = st.stage(&src, "dom0-core").unwrap();
+        let c2 = st.stage(&src, "dom0-core").unwrap(); // identical content -> fast path
+        assert_eq!(c1.id, c2.id);
+        assert_eq!(st.list().unwrap().len(), 1, "restaging itself must not reap itself");
+    }
+
+    #[test]
+    fn promote_via_rename_moves_the_asset_and_stays_idempotent() {
+        // pending_root and live_root as siblings under one tempdir are the
+        // SAME filesystem — exactly the production shape (both the ESP
+        // vfat) this fix targets, so this exercises the rename path
+        // directly, not the copy fallback.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("vmlinuz", b"kernel bytes")]);
+        let live = tmp.path().join("live");
+        let st = Staging::new(tmp.path().join("pending"), &live);
+        let c = st.stage(&src, "dom0-core").unwrap();
+        let pending_asset = tmp.path().join("pending").join(&c.id).join("vmlinuz");
+        assert!(pending_asset.is_file(), "staged asset starts out in pending");
+
+        st.promote_local(&c.id).unwrap();
+
+        // (rename semantics) asset moved OUT of pending, INTO live.
+        assert!(!pending_asset.exists(), "rename must remove the pending copy");
+        assert_eq!(std::fs::read(live.join("vmlinuz")).unwrap(), b"kernel bytes");
+
+        // (interaction a) trim_promoted_assets on an already-absent asset
+        // must be a clean no-op, not an error — the cockpit calls this
+        // best-effort after every promote regardless of which path moved
+        // the bytes.
+        st.trim_promoted_assets(&c.id).unwrap();
+
+        // (interaction b) the .staged fast path must still short-circuit a
+        // re-scan even though the asset is gone from pending — it must NOT
+        // resurrect the asset onto the ESP.
+        st.stage(&src, "dom0-core").unwrap();
+        assert!(!pending_asset.exists(),
+                "a re-stage of identical content must not resurrect a promoted asset");
+
+        // (interaction c) assets_match_live reads live, not pending — must
+        // still say yes, and stay idempotent on a second look.
+        assert!(st.assets_match_live(&c.id).unwrap());
+        assert!(st.assets_match_live(&c.id).unwrap(), "idempotent on repeat calls");
+    }
+
+    #[test]
+    fn copy_then_rename_places_correct_bytes_and_leaves_no_temp_behind() {
+        // Direct coverage of promote()'s fallback branch. Manufacturing a
+        // genuine cross-device rename FAILURE needs a real second mount
+        // (root, unavailable in this sandbox), so this can't force
+        // std::fs::rename to actually hit EXDEV — but that trigger
+        // condition is Linux's own documented rename() semantics, not our
+        // logic. What IS our logic, and what's worth pinning directly, is
+        // that the fallback writes byte-correct content at the real name
+        // and doesn't leave its `.{name}.staging` intermediate behind.
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let from = tmp.path().join("src_asset");
+        std::fs::write(&from, b"payload bytes").unwrap();
+        let to = live.join("vmlinuz");
+        copy_then_rename(&from, &to, &live, "vmlinuz").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"payload bytes");
+        assert!(!live.join(".vmlinuz.staging").exists(), "temp file must not linger");
     }
 }

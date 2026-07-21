@@ -28,7 +28,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use rotten_apple_bootstrapper::thin_dom0_esp_state::{OUTBOX_LOOP_DEV, OUTBOX_MARKER};
-use rotten_apple_staging::{Candidate, Staging, Verdict, SIG};
+use rotten_apple_staging::{Candidate, Staging, Verdict, SIG, SUMS};
 
 use crate::widgets::centered_rect_abs;
 
@@ -71,6 +71,12 @@ pub struct Entry {
     pub has_sig: bool,
     /// Whether this candidate already promoted (marker present).
     pub promoted: bool,
+    /// When this candidate was staged, Unix seconds (operator ask,
+    /// 2026-07-21: same-looking candidates are indistinguishable without
+    /// one). See [`candidate_staged_at`] for exactly which mtime this is
+    /// and why. None only if even the pending dir's own metadata can't be
+    /// read (unusual filesystem trouble) — never a reason to hide the row.
+    pub staged_at: Option<u64>,
 }
 
 fn staging() -> Staging {
@@ -161,11 +167,60 @@ pub fn list_pending() -> Vec<Entry> {
             let dir = Path::new(PENDING_ROOT).join(&cand.id);
             let has_sig = dir.join(SIG).is_file();
             let promoted = dir.join(PROMOTED_MARKER).is_file();
-            Entry { cand, has_sig, promoted }
+            let staged_at = candidate_staged_at(&cand.id);
+            Entry { cand, has_sig, promoted, staged_at }
         })
         .collect();
     v.sort_by(|a, b| a.cand.id.cmp(&b.cand.id));
     v
+}
+
+/// The pending candidate's stage-time mtime, in Unix seconds: `SHA256SUMS`'s
+/// mtime — written once, at stage time, and untouched by a cache-hit
+/// re-stage (`Staging::stage`'s fast path never rewrites it) — or, failing
+/// that, the candidate dir's own mtime. NOT the guest's `COMMIT` marker
+/// time: dom0 never copies `COMMIT` into pending (only the assets, SUMS,
+/// KIND, and the sidecar signature do), so this is the truest submit time
+/// this side of the outbox actually has, exactly as the operator ask
+/// anticipated ("the outbox COMMIT is the truest submit time but pending
+/// is what you have").
+fn candidate_staged_at(id: &str) -> Option<u64> {
+    let dir = Path::new(PENDING_ROOT).join(id);
+    let mtime = dir.join(SUMS).metadata().and_then(|m| m.modified())
+        .or_else(|_| dir.metadata().and_then(|m| m.modified()))
+        .ok()?;
+    mtime.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// Format a Unix timestamp as `YYYY-MM-DD HH:MM:SS` (UTC), down to the
+/// second — the bar the operator set: two candidates staged seconds apart
+/// must be visually distinguishable in the [S] list. No `chrono`/`time`
+/// dependency for one string: a small proleptic-Gregorian civil-date
+/// algorithm (Howard Hinnant's `civil_from_days`) instead.
+pub fn format_epoch_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+/// Civil (year, month, day) from days-since-1970-01-01 — Howard Hinnant's
+/// `civil_from_days`, proleptic Gregorian and exact for any day this
+/// pipeline will ever see (candidates are staged well after 1970, and this
+/// box will be long retired before the algorithm's own limits matter).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }
 
 /// Verify + promote one candidate. Returns the note for the panel (also
@@ -406,8 +461,12 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
         } else {
             Span::styled("no signature", dim)
         };
+        // Down to the second — same-looking candidates staged seconds
+        // apart must be tellable apart (operator ask, 2026-07-21).
+        let staged = e.staged_at.map(format_epoch_secs)
+            .unwrap_or_else(|| "unknown stage time".to_string());
         let row = format!(
-            "{marker}{}  {:<14} {} asset(s)  ",
+            "{marker}{}  {:<14} {} asset(s)  {staged}  ",
             e.cand.id,
             e.cand.kind,
             e.cand.assets.len()
@@ -477,6 +536,7 @@ mod tests {
             cand: Candidate { id: id.into(), kind: "dom0-core".into(), assets: Vec::new() },
             has_sig,
             promoted,
+            staged_at: None,
         }
     }
 
@@ -503,5 +563,28 @@ mod tests {
     #[test]
     fn pending_attention_is_zero_on_an_empty_list() {
         assert_eq!(pending_attention_count(&[]), 0);
+    }
+
+    #[test]
+    fn format_epoch_secs_matches_known_utc_wall_clock() {
+        // Cross-checked against `date -u -d @<epoch>` — including a leap
+        // day, since a hand-rolled civil-date algorithm is exactly where a
+        // Feb 29 bug would hide.
+        assert_eq!(format_epoch_secs(0), "1970-01-01 00:00:00");
+        assert_eq!(format_epoch_secs(1_753_084_623), "2025-07-21 07:57:03");
+        assert_eq!(format_epoch_secs(1_700_000_000), "2023-11-14 22:13:20");
+        assert_eq!(format_epoch_secs(951_825_600), "2000-02-29 12:00:00"); // leap day
+        assert_eq!(format_epoch_secs(1_735_689_600), "2025-01-01 00:00:00");
+    }
+
+    #[test]
+    fn two_candidates_seconds_apart_are_distinguishable() {
+        // The actual bar the operator set: same-looking candidates must be
+        // tellable apart down to the second.
+        let a = format_epoch_secs(1_753_084_623);
+        let b = format_epoch_secs(1_753_084_624);
+        assert_ne!(a, b);
+        assert_eq!(a, "2025-07-21 07:57:03");
+        assert_eq!(b, "2025-07-21 07:57:04");
     }
 }

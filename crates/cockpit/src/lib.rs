@@ -231,6 +231,8 @@ pub fn run(config: CockpitConfig) -> io::Result<()> {
             execute_disable_cockpit_boot_and_reboot(),
         PostUiAction::AttachConsole(domid) =>
             execute_attach_console_after_teardown(domid, &config.manifest_path),
+        PostUiAction::Dom0Shell =>
+            execute_dom0_shell_after_teardown(&config.manifest_path),
     }
 }
 
@@ -524,6 +526,77 @@ fn execute_attach_console_after_teardown(
     Err(io::Error::other(format!("re-exec cockpit failed: {err}")))
 }
 
+/// `[!]` flow: terminal is already torn down. Spawn an interactive
+/// `/bin/sh` on dom0 ITSELF — busybox ash, the only shell this rootfs
+/// ships (`crates/bootstrapper/src/thin_dom0_rootfs.rs`: dom0 is
+/// busybox-init, no bash) — and wait. On exit, re-exec the cockpit so the
+/// operator lands back in the TUI without typing a command. Mirrors
+/// `execute_attach_console_after_teardown` exactly (suspend → exec →
+/// re-exec); the only real difference is WHAT is exec'd — dom0's own
+/// shell, not a guest's console — so there is no domid, no guest
+/// transcript tail, no "refuse on dom0" guard (there is no guest to
+/// refuse).
+///
+/// Break-glass, not everyday: no footer key, discreet keybinding, [?]
+/// help documents it under ADVANCED only (see the key handler). It
+/// crosses no trust boundary — physical presence at dom0's own panel
+/// already implies full dom0 control (`docs/TRUST.md` §4.1: "physical
+/// presence at the cockpit ... presence *is* authority"); this verb
+/// surfaces access already held, for the skilled operator who wants it
+/// without reaching for another tty or an SSH session.
+fn execute_dom0_shell_after_teardown(manifest_path: &std::path::Path) -> io::Result<()> {
+    // STDOUT, not stderr — same reasoning as the console-attach banner
+    // above: under ThinDom0 the cockpit's fd 2 is redirected to a log
+    // file, so stderr here would be invisible to the person at the
+    // keyboard.
+    println!();
+    println!("==> DOM0 SHELL — you are root on dom0, the trust root of this");
+    println!("    machine. Everything here can see and touch every guest.");
+    println!("    Type `exit` or press Ctrl-D to return to the cockpit.");
+    println!();
+    let status = std::process::Command::new("/bin/sh").status();
+    // Reset the VT before saying anything: an interactive shell session is
+    // if anything MORE likely than a guest console to leave a raw or
+    // alternate-screen mode active (ncurses tools, `clear`, a stray
+    // escape) — same reset as the console-attach path (metal 2026-07-19).
+    {
+        use io::Write as _;
+        print!("\x1bc");
+        let _ = io::stdout().flush();
+    }
+    match status {
+        Ok(s) if s.success() => {
+            println!();
+            println!("==> dom0 shell exited; restoring cockpit.");
+        }
+        Ok(s) => {
+            println!();
+            println!("==> dom0 shell exited with {s}.");
+            // Linger so the exit status is actually readable before the
+            // re-exec repaints the screen (same reasoning as the console
+            // path's non-zero-exit linger).
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        Err(e) => {
+            println!();
+            println!("==> could not spawn /bin/sh: {e}");
+            return Ok(());
+        }
+    }
+    // Re-exec the cockpit so we land back in the TUI without the user
+    // having to remember the command. Uses /proc/self/exe so the path is
+    // correct regardless of where rotten-apple lives on disk. --manifest
+    // MUST ride along: without it clap refills its default and the
+    // cockpit comes back believing a different guest is primary.
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new("/proc/self/exe")
+        .arg("cockpit")
+        .arg("--manifest")
+        .arg(manifest_path)
+        .exec();
+    Err(io::Error::other(format!("re-exec cockpit failed: {err}")))
+}
+
 fn execute_reboot_after_teardown() -> io::Result<()> {
     eprintln!();
     eprintln!("==> rebooting now (TUI torn down).");
@@ -556,6 +629,11 @@ enum PostUiAction {
     /// `[t]` on a domain: tear down the TUI, exec `xl console <domid>`,
     /// re-exec the cockpit when the user detaches.
     AttachConsole(u32),
+    /// `[!]` dom0 break-glass shell: tear down the TUI, exec `/bin/sh` on
+    /// dom0 itself (not a guest console), re-exec the cockpit on exit.
+    /// Same round-trip shape as `AttachConsole`, no domid — the target
+    /// IS dom0.
+    Dom0Shell,
 }
 
 fn execute_lift_after_teardown(_config: &CockpitConfig) -> io::Result<()> {
@@ -842,6 +920,11 @@ fn run_active(
     // to attach to a guest console; on detach the executor re-execs us.
     if let Some(domid) = state.pending_console_attach {
         return Ok(PostUiAction::AttachConsole(domid));
+    }
+    // [!] same precedence, same suspend/exec/re-exec shape as [t] — just
+    // a dom0 shell instead of a guest console.
+    if state.pending_dom0_shell {
+        return Ok(PostUiAction::Dom0Shell);
     }
     // When the cockpit was launched by the systemd cockpit-boot override
     // on tty1, a clean exit leaves the unit stopped and tty1 goes blank
@@ -2437,6 +2520,12 @@ struct State {
     /// loop notices it, exits cleanly, and the post-UI dispatcher
     /// runs `xl console <domid>` then re-execs the cockpit.
     pending_console_attach: Option<u32>,
+    /// Set by `[!]` (dom0 break-glass shell). Same shape as
+    /// `pending_console_attach` but there is no domid to carry — this
+    /// drops onto dom0 ITSELF, not a guest console. On the next loop
+    /// iteration the run loop notices it, exits cleanly, and the post-UI
+    /// dispatcher runs `/bin/sh` then re-execs the cockpit.
+    pending_dom0_shell: bool,
     /// When the loaded manifest has `[autostart] enabled = true`, this
     /// is the wall-clock deadline at which the cockpit auto-fires a
     /// `Cmd::CreateFromManifest` for the user-desktop guest. None when
@@ -2976,6 +3065,7 @@ impl State {
             host_specs: rotten_apple_detect::HostSpecs::probe(),
             event_verbosity: EventVerbosity::All,
             pending_console_attach: None,
+            pending_dom0_shell: false,
             autostart_deadline,
             desktop_autolaunch: None,
             primary_guest,
@@ -3853,6 +3943,26 @@ impl State {
                     }
                     None => {}
                 }
+                None
+            }
+            // [!] — dom0 break-glass shell. DELIBERATELY discreet: no
+            // footer hint, no letter mnemonic that reads as an everyday
+            // verb (unlike [t]/[D]/[C] etc, which the footer advertises).
+            // `!` is the decades-old shell-escape convention (vim, less,
+            // mutt) — a skilled operator recognizes it on sight, and it
+            // means nothing to anyone who wouldn't already know to look
+            // for it. Documented only in [?] help, under ADVANCED.
+            //
+            // Unlike [t] this needs no selected-domain / dom0 guard: the
+            // target IS dom0, always, unconditionally — there is nothing
+            // to refuse. Same suspend/exec/re-exec shape as [t] (see
+            // `execute_dom0_shell_after_teardown`): physical presence at
+            // this panel already implies full dom0 control (docs/TRUST.md
+            // §4.1), so this verb surfaces access already held rather
+            // than crossing any new trust boundary.
+            KeyCode::Char('!') => {
+                self.pending_dom0_shell = true;
+                self.should_quit = true;
                 None
             }
             _ => None,
@@ -5267,6 +5377,12 @@ fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
         key("Esc", "back out of any panel or prompt"),
         key("q", "quit the cockpit (it comes straight back)"),
         Line::raw(""),
+        Line::from(Span::styled("ADVANCED — skilled operators only",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+        key("!", "dom0 break-glass shell (busybox /bin/sh). Sitting at this"),
+        body("            panel already means you control dom0 — this just"),
+        body("            surfaces it. `exit` or Ctrl-D returns to the cockpit."),
+        Line::raw(""),
         head("IF SOMETHING WENT WRONG"),
         body("  Every failure is written to /var/lib/rotten-apple/log/ , which"),
         body("  lives on the internal disk and survives reboots. You don't need"),
@@ -5664,6 +5780,52 @@ mod tests {
         assert_eq!(s.pending_console_attach, Some(3));
         assert!(s.should_quit,
                 "Enter must exit the UI loop so the attach can actually run");
+    }
+
+    // -----------------------------------------------------------------
+    // [!] dom0 break-glass shell (2026-07-21 ruling: it belongs — physical
+    // presence at this panel already implies full dom0 control, the verb
+    // just surfaces it). Same suspend/exec/re-exec shape as [t]; unlike
+    // [t] it needs no selected-domain guard, since the target is always
+    // dom0 itself, never a guest.
+
+    #[test]
+    fn bang_queues_dom0_shell_and_exits_the_ui_loop_like_t() {
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert!(cmd.is_none(), "the dom0 shell rides the post-loop path, not a Cmd");
+        assert!(s.pending_dom0_shell, "must be armed for the post-loop dispatcher");
+        assert!(s.should_quit,
+                "must exit the UI loop so the shell can actually run, same as [t]");
+    }
+
+    #[test]
+    fn bang_works_with_dom0_selected_unlike_t() {
+        // [t] refuses on dom0 (xl console 0 dumps the boot log, confusing
+        // for "open THIS GUEST's terminal"). [!] has no such refusal: the
+        // target IS dom0, so there is nothing to guard against.
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.list_state.select(Some(0));
+        assert!(is_dom0(&s.selected_domain().unwrap().handle));
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert!(cmd.is_none());
+        assert!(s.pending_dom0_shell);
+        assert!(s.should_quit);
+    }
+
+    #[test]
+    fn bang_works_with_nothing_selected() {
+        // No guest, no manifest ghost row, no selection at all — [!]
+        // still fires, because it never looks at the selection.
+        let mut s = state_with(vec![]);
+        s.list_state.select(None);
+        let cmd = s.handle_key_normal(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert!(cmd.is_none());
+        assert!(s.pending_dom0_shell);
+        assert!(s.should_quit);
     }
 
     #[test]

@@ -765,6 +765,29 @@ for _dev in /sys/bus/usb/devices/*; do
     esac
 done
 
+# Pointer/touch input belt. The PCI/USB coldplug above lights the panel and
+# the NICs, but the laptop's touchpad + touchscreen are I2C-HID devices that
+# NOTHING autoloads here: they hang off the Intel LPSS controllers (a
+# serial-bus PCI class the display/net walk skips), and i2c_hid_acpi can only
+# bind AFTER its bus driver has enumerated the ACPI i2c clients — a three-deep
+# chicken-egg (lpss creates the platform devs -> designware creates the i2c
+# buses + clients -> i2c_hid_acpi binds) that modalias coldplug cannot resolve,
+# each link only enumerable once the previous driver loads. So load the chain
+# EXPLICITLY, bus-drivers-first, exactly the order proven on metal 2026-07-21
+# (dom0 booted acc0ecbe9c02 with a keyboard and no pointer; this belt made
+# ELAN2097 touchscreen + Synaptics touchpad appear in ~3s). Baked .ko files are
+# already in the image (DOM0_SEED_MODULES). timeout-guarded like every belt
+# above; -q so an absent variant on other hardware stays quiet, never a wedge.
+# Runs BEFORE the cockpit handoff, so the presenter opens a complete evdev set
+# at spawn — no late-add needed for the boot case.
+for _m in i8042 atkbd serio_raw psmouse \
+          usbhid hid hid_generic \
+          intel_lpss intel_lpss_pci intel_lpss_acpi \
+          i2c_designware_core i2c_designware_platform i2c_designware_pci \
+          i2c_hid i2c_hid_acpi hid_multitouch; do
+    try "input modprobe $_m" timeout 10 modprobe -q "$_m"
+done
+
 # Parse /proc/cmdline for rotten_apple.* hints. Defaults to empty.
 USER_ROOT_UUID=""
 DOM0_PINNED_CPU=""
@@ -3135,6 +3158,35 @@ mod tests {
             assert!(DOM0_SEED_MODULES.contains(&m),
                     "{m} missing from DOM0_SEED_MODULES");
         }
+    }
+
+    #[test]
+    fn init_loads_the_pointer_input_chain_bus_drivers_first() {
+        // 2026-07-21: acc0ecbe9c02 booted with a keyboard and NO pointer —
+        // /init never modprobed the I2C-HID chain, and modalias coldplug
+        // can't (bus driver must load before i2c_hid_acpi has a client to
+        // bind). Pin the belt AND its order: the designware/lpss bus
+        // drivers must appear before i2c_hid_acpi, or the touchpad/
+        // touchscreen never enumerate.
+        let s = render_init_script();
+        for m in ["i2c_hid_acpi", "i2c_designware_platform", "intel_lpss",
+                  "hid_multitouch", "psmouse"] {
+            assert!(s.contains(m), "/init must modprobe {m}");
+            // And they must be in the module closure so the .ko exists.
+            assert!(DOM0_SEED_MODULES.contains(&m),
+                    "{m} missing from DOM0_SEED_MODULES — /init would modprobe a file not in the image");
+        }
+        // rfind, not find: the rationale comment above the belt names
+        // i2c_hid_acpi too, so the LAST occurrence of each is the one in
+        // the actual modprobe list.
+        let bus = s.rfind("i2c_designware_platform").unwrap();
+        let hid = s.rfind("i2c_hid_acpi").unwrap();
+        assert!(bus < hid,
+                "the i2c bus driver must load before i2c_hid_acpi (the chicken-egg)");
+        // The belt is timeout-guarded like every other — a hung modprobe
+        // must not wedge PID 1 before the cockpit handoff.
+        assert!(s.contains("input modprobe"),
+                "the input belt must use the `try ... timeout` pattern");
     }
 
     #[test]

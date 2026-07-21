@@ -323,9 +323,16 @@ fn show_panic_recovery_screen(
 }
 
 /// `[s]` recovery key from BackendError. Replaces the cockpit process
-/// with /bin/bash so the user has an interactive root shell on tty1.
-/// When they exit the shell, getty respawns (if cockpit-boot still set),
-/// or systemd cycles getty (if not). Either way they're not stranded.
+/// with `/bin/sh` — busybox ash, the only shell ThinDom0's rootfs ships
+/// (see `execute_dom0_shell_after_teardown`'s doc: `/bin/busybox --install
+/// -s /bin` symlinks it in; there is no bash) — so the user has an
+/// interactive root shell on tty1. This is the PANIC-RECOVERY path
+/// (`show_panic_recovery_screen`'s `[s]` key too): exec'ing a binary that
+/// doesn't exist on this rootfs would ENOENT exactly when a stranded
+/// operator needs it most. No `--login`: busybox ash doesn't understand
+/// the flag (bash-only). When they exit the shell, getty respawns (if
+/// cockpit-boot still set), or systemd cycles getty (if not). Either way
+/// they're not stranded.
 fn execute_shell_after_teardown() -> io::Result<()> {
     let on_tty1 = is_on_systemd_cockpit_tty();
     eprintln!();
@@ -346,10 +353,8 @@ fn execute_shell_after_teardown() -> io::Result<()> {
     }
     eprintln!();
     use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new("/bin/bash")
-        .arg("--login")
-        .exec();
-    Err(io::Error::other(format!("exec /bin/bash failed: {err}")))
+    let err = std::process::Command::new("/bin/sh").exec();
+    Err(io::Error::other(format!("exec /bin/sh failed: {err}")))
 }
 
 /// `[d]` recovery key. The point-of-no-return escape hatch: undoes the
@@ -621,7 +626,7 @@ enum PostUiAction {
     None,
     ExecuteLift,
     Reboot,
-    /// BackendError recovery: replace cockpit with /bin/bash. Used when
+    /// BackendError recovery: replace cockpit with /bin/sh. Used when
     /// cockpit is the boot UI on tty1 and the backend won't initialize.
     DropToShell,
     /// BackendError recovery: undo cockpit-boot mode + systemctl reboot.

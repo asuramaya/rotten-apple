@@ -268,10 +268,27 @@ fn host_telemetry_json() -> Value {
             })
         })
         .collect();
+    let fans: Vec<Value> = t.fans.iter()
+        .map(|f| json!({ "label": f.label, "rpm": f.rpm }))
+        .collect();
+    let battery = t.battery.as_ref().map(|b| json!({
+        "capacity_pct": b.capacity_pct,
+        "status": b.status,
+        "power_w": b.power_w,
+        "on_ac": b.on_ac,
+    }));
+    let wifi = t.wifi.as_ref().map(|w| json!({
+        "iface": w.iface,
+        "signal_dbm": w.signal_dbm,
+        "link_quality": w.link_quality,
+    }));
     json!({
         "platform_profile": t.platform_profile,
         "platform_profile_choices": t.platform_profile_choices,
         "package_temp_c": t.package_temp_c,
+        "fans": fans,
+        "battery": battery,
+        "wifi": wifi,
         "gpus": gpus,
     })
 }

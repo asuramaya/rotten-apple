@@ -65,6 +65,10 @@ pub const DOM0_CORE_ASSET_NAMES: &[&str] =
     &["xen.efi", "vmlinuz", "initrd.cpio.gz", "xen.cfg"];
 /// Empty marker the guest writes LAST; dom0 ignores candidate dirs without it.
 pub const COMMIT: &str = "COMMIT";
+/// Marker written LAST in a pending candidate once all assets are copied —
+/// proves the copy is complete, so a re-scan of unchanged content skips the
+/// wholesale recopy (thread e324e953) while an interrupted stage is redone.
+pub const STAGED: &str = ".staged";
 
 /// A staged candidate: its assets, their hashes, and what kind of update it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,18 +145,43 @@ impl Staging {
     /// `SHA256SUMS` BEFORE acceptance — a candidate that doesn't match its own
     /// manifest is refused here, not discovered at promote time. Returns the
     /// [`Candidate`]. Idempotent: identical content maps to the same slot.
+    ///
+    /// IDEMPOTENT WITHOUT FLASH CHURN (thread e324e953, 2026-07-21): a candidate
+    /// the guest keeps in its outbox is re-scanned every cockpit pass (~20s). If
+    /// we already hold this exact content (same id = same `SHA256SUMS`) AND our
+    /// copy is complete (the `.staged` marker), we do NOT wipe-and-recopy the
+    /// assets (~143 MB) onto the ESP every pass — that was writing+erasing a
+    /// candidate-sized blob on flash every 20s, plus wiping the `.promoted`
+    /// marker so a spent candidate looked live-able again. We only bring a fresh
+    /// SIGNATURE across if one arrived (the seal-after-scan flow), and leave the
+    /// existing dir — markers and all — untouched.
     pub fn stage(&self, src_dir: &Path, kind: &str) -> Result<Candidate, StageError> {
         let sums = std::fs::read_to_string(src_dir.join(SUMS))
             .map_err(|e| StageError::BadManifest(format!("read {SUMS}: {e}")))?;
         let assets = parse_sums(&sums)?;
+
+        let id = short_id(&sums);
+        let dst = self.pending_root.join(&id);
+
+        // Fast path: identical content already fully staged. The `.staged`
+        // marker is written LAST on a good stage, so an INTERRUPTED prior
+        // stage (partial assets, no marker) falls through to a clean redo
+        // rather than being skipped forever.
+        let complete = dst.join(STAGED).is_file()
+            && std::fs::read_to_string(dst.join(SUMS)).ok().as_deref() == Some(sums.as_str());
+        if complete {
+            refresh_sig(src_dir, &dst)?;
+            let kind = std::fs::read_to_string(dst.join(KIND))
+                .unwrap_or_default().trim().to_string();
+            return Ok(Candidate { id, kind, assets });
+        }
+
+        // Fresh (or redo): verify every asset's bytes, then copy wholesale.
         for (name, want) in &assets {
             if &sha256_file(&src_dir.join(name))? != want {
                 return Err(StageError::HashMismatch { asset: name.clone() });
             }
         }
-
-        let id = short_id(&sums);
-        let dst = self.pending_root.join(&id);
         if dst.exists() {
             std::fs::remove_dir_all(&dst).map_err(StageError::Io)?;
         }
@@ -166,10 +195,10 @@ impl Staging {
         // guest is a courier, never a signer — carrying the signature is safe
         // because verification (authorize) is what gates, and a signature is
         // public data. Its presence saves the operator a manual file drop.
-        let sig_src = src_dir.join(SIG);
-        if sig_src.is_file() {
-            std::fs::copy(&sig_src, dst.join(SIG)).map_err(StageError::Io)?;
-        }
+        refresh_sig(src_dir, &dst)?;
+        // Completion marker LAST: its presence is the proof that every asset
+        // was fully copied, which is what the fast path above trusts.
+        std::fs::write(dst.join(STAGED), b"").map_err(StageError::Io)?;
         Ok(Candidate { id, kind: kind.to_string(), assets })
     }
 
@@ -355,6 +384,24 @@ impl Staging {
 /// ESP staging and the guest's `submit` tool — so the manifest format has
 /// exactly one producer. Names are the flat basenames `parse_sums` will
 /// re-validate on ingest.
+/// Bring a candidate's signature sidecar across only when it is new or
+/// changed — the seal-after-scan flow (the signature lands in the outbox
+/// AFTER the first stage) must reach pending without triggering a full
+/// asset recopy. Absent source signature = nothing to do.
+fn refresh_sig(src_dir: &Path, dst: &Path) -> Result<(), StageError> {
+    let sig_src = src_dir.join(SIG);
+    if !sig_src.is_file() {
+        return Ok(());
+    }
+    let dst_sig = dst.join(SIG);
+    let unchanged = dst_sig.is_file()
+        && std::fs::read(&sig_src).ok() == std::fs::read(&dst_sig).ok();
+    if !unchanged {
+        std::fs::copy(&sig_src, &dst_sig).map_err(StageError::Io)?;
+    }
+    Ok(())
+}
+
 pub fn write_sums(dir: &Path) -> Result<String, StageError> {
     let mut names = Vec::new();
     for ent in std::fs::read_dir(dir).map_err(StageError::Io)?.flatten() {
@@ -736,6 +783,61 @@ mod tests {
         st.reject(&c.id).unwrap();
         assert!(st.list().unwrap().is_empty());
         assert!(matches!(st.get(&c.id), Err(StageError::NotFound(_))));
+    }
+
+    #[test]
+    fn restaging_identical_content_skips_the_recopy_and_preserves_markers() {
+        // Thread e324e953: the guest keeps a promoted candidate in its
+        // outbox, so every ~20s pass re-staged it — wiping .promoted and
+        // rewriting 143MB onto ESP flash. A re-stage of identical content
+        // must touch NEITHER the assets nor the markers, only refresh a
+        // newly-arrived signature.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("initrd.cpio.gz", b"rootfs-bytes")]);
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let c = st.stage(&src, "dom0-core").unwrap();
+        let pdir = tmp.path().join("pending").join(&c.id);
+        assert!(pdir.join(STAGED).is_file(), "first stage writes the completion marker");
+
+        // Simulate the cockpit having promoted + trimmed it: drop the asset
+        // bytes, leave a .promoted marker. A naive re-stage would resurrect
+        // the 143MB and wipe .promoted.
+        std::fs::remove_file(pdir.join("initrd.cpio.gz")).unwrap();
+        std::fs::write(pdir.join(".promoted"), b"").unwrap();
+
+        // Re-stage identical content (what every pass does).
+        st.stage(&src, "dom0-core").unwrap();
+        assert!(pdir.join(".promoted").is_file(),
+                "the promoted marker must survive a re-stage");
+        assert!(!pdir.join("initrd.cpio.gz").is_file(),
+                "trimmed assets must NOT be resurrected onto flash");
+
+        // But a signature that ARRIVES after the first stage must cross.
+        std::fs::write(src.join(SIG), b"sig-bytes").unwrap();
+        st.stage(&src, "dom0-core").unwrap();
+        assert_eq!(std::fs::read(pdir.join(SIG)).unwrap(), b"sig-bytes",
+                   "a newly-arrived signature must reach pending without a recopy");
+    }
+
+    #[test]
+    fn an_interrupted_stage_is_redone_not_skipped() {
+        // The completion marker is what makes the skip safe: a partial
+        // stage (no marker) must be fully redone, never trusted.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("a", b"aaa"), ("b", b"bbb")]);
+        let st = Staging::new(tmp.path().join("pending"), tmp.path().join("live"));
+        let id = short_id(&std::fs::read_to_string(src.join(SUMS)).unwrap());
+        let pdir = tmp.path().join("pending").join(&id);
+        // Forge a partial pending: SUMS present, one asset, NO .staged marker.
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::copy(src.join(SUMS), pdir.join(SUMS)).unwrap();
+        std::fs::write(pdir.join("a"), b"aaa").unwrap();
+        // Stage must redo it completely (both assets + marker).
+        st.stage(&src, "dom0-core").unwrap();
+        assert!(pdir.join("b").is_file(), "the missing asset must be recopied");
+        assert!(pdir.join(STAGED).is_file(), "and the completion marker written");
     }
 
     #[test]

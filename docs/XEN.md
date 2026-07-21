@@ -36,10 +36,15 @@ dependency.**
 The crossing is the existing orchestratord channel over the guest bridge
 (`10.42.0.1`, the fabric), under the **connection-trust split** (`ffd1a2d`):
 
-- **Read** methods on the trusted-local transport (dom0's own Unix socket)
-  need no auth. From a guest (untrusted transport) they ride the same
-  node-signed envelope as everything else — but reads are cheap and a guest
-  may poll them freely once it holds a node key.
+- **Reads are UNAUTHENTICATED** (ruling `4115d9ad`). `host.telemetry` is
+  non-sensitive host truth; a guest may poll it freely, **before it holds a
+  node key** — requiring a key to read fan RPM is friction with no security
+  benefit, and a guest cannot harm anything by reading. This is the resolved
+  answer to the earlier §2/§5 ambiguity, and it matches `sutra_xen`'s coded
+  unauthenticated fetch. **Writes** (§4) require the node key.
+  *(Future: a multi-tenant posture with untrusted agent microvms MAY gate
+  telemetry per-envelope — `ssid` is the one mildly-sensitive field — but for
+  the primary desktop guest, unauthenticated read stands.)*
 - The family idiom is preserved **guest-side**: `sutra_xen` polls
   `host.telemetry`, caches it to a local atomic-rename `status.json`, and the
   pills read that file exactly as they read any other `status.json` today.
@@ -53,12 +58,20 @@ The crossing is the existing orchestratord channel over the guest bridge
 JSON-RPC method `host.telemetry`, no params. Returns a single document.
 Every field is **absence-tolerant**: a machine without fans/battery/wifi
 reports `[]`/`null`, never an error (the census portability bar, `484f756`).
+The canonical example — **the mock every pill suite tests against** — is
+`docs/host-telemetry.example.json`; drift between it and this schema is a
+diffable fact, not a bug report (Alfred's ask).
 
 ```jsonc
 {
   "platform_profile": "performance",              // string | null
   "platform_profile_choices": ["cool","quiet","balanced","performance"],
   "package_temp_c": 68.05,                         // f32 | null (x86_pkg_temp)
+  "cpu_power_w": 28.4,                             // f32 | null — actual RAPL package draw (phanspeed's headline)
+  "cpu_energy_uj": 123456789,                      // u64 | null — raw intel-rapl:0 counter (self-derive across polls)
+  "cpu_power_limit_w": 45.0,                       // f32 | null — RAPL PL1 (constraint_0_power_limit_uw)
+  "turbo_enabled": true,                           // bool | null — READ-only; CONTROL is RA-local (§4)
+  "epp": "balance_performance",                    // string | null — energy_performance_preference; same posture
   "fans": [                                        // [] on a fanless host
     { "label": "Processor Fan", "rpm": 2800 }
   ],
@@ -66,33 +79,47 @@ reports `[]`/`null`, never an error (the census portability bar, `484f756`).
     "capacity_pct": 72,                            // u32 | null
     "status": "Discharging",                       // Charging|Discharging|Full|… | null
     "power_w": 8.5,                                // f32 | null (power_now µW→W)
-    "on_ac": false                                 // bool | null (mains `online`)
+    "on_ac": false,                                // bool | null (mains `online`)
+    "energy_now_wh": 42.1,                         // f32 | null (energy_now µWh→Wh)
+    "energy_full_wh": 84.0,                        // f32 | null (energy_full µWh→Wh)
+    "remaining_min": 297                           // u32 | null — Endure's break-even; derived when discharging
   },
-  "wifi": {                                        // null if no wireless iface
-    "iface": "wlan0",
-    "signal_dbm": -51,                             // i32 | null (/proc/net/wireless level)
-    "link_quality": 61.0                           // f32 | null
-  },
+  "wifis": [                                       // [] if no wireless radio — ARRAY (coldspot's multi-radio steer/bond)
+    { "iface": "wlan0",
+      "ssid": "MyNet",                             // string | null — coldspot's per-network policy KEYS on this
+      "signal_dbm": -51,                           // i32 | null (/proc/net/wireless level)
+      "link_quality": 61.0,                        // f32 | null
+      "band_mhz": 5180,                            // u32 | null (iw link freq)
+      "channel": 36,                               // u32 | null (derived from freq)
+      "active": true }                             // bool — associated (has a data line)
+  ],
   "gpus": [
     { "bdf": "0000:01:00.0", "sm_clock_mhz": 210, "max_sm_clock_mhz": 1710,
-      "temp_c": 52, "util_pct": 100, "throttled": true }
+      "temp_c": 52, "util_pct": 100, "throttled": true,
+      "power_w": 8.0,                              // f32 | null — nvidia-smi power.draw
+      "runtime_status": "active" }                 // string | null — active|suspended (asleep ≠ throttled)
   ]
 }
 ```
 
 Per-consumer:
-- **phanspeed** — `platform_profile*`, `package_temp_c`, `fans`, `battery`
-  (its 8.5 W / on-battery contract), `gpus[].throttled`.
-- **coldspot** — `wifi` (the −51 dBm / quality relay; the guest has no radio).
+- **phanspeed** — `cpu_power_w` (headline), `cpu_power_limit_w`,
+  `platform_profile*`, `turbo_enabled`, `epp`, `package_temp_c`, `fans`,
+  `battery` (8.5 W / on-battery + `remaining_min` for Endure's break-even
+  gauge), `gpus[]` (`power_w`, `throttled`, `runtime_status` distinguishing
+  asleep from throttled).
+- **coldspot** — `wifis[]` (the −51 dBm / quality relay AND `ssid` its policy
+  keys on AND per-radio steer/bond; the guest has no radio at all).
 - **RAMstein** — balloon totals are **guest-local sysfs**
   (`/sys/devices/system/xen_memory/xen_memory0`), read directly, **not** via
   this seam. No contract dependency; listed only so no one re-adds it here.
-- **ByeByte** — `disk_backing` is **deferred** (see §6): thin-provisioning
+- **ByeByte** — `disk_backing` is **deferred** (see §7): thin-provisioning
   truth is a dom0 storage-backing fact that needs the storage-guest context.
 
-Source of record: `rotten_apple_detect::telemetry::HostTelemetry` (readers are
-`probe_at(root)`-testable), shaped for the wire in
-`orchestratord::dispatch::host_telemetry_json`.
+Source of record: `rotten_apple_detect::telemetry::HostTelemetry` (sysfs
+readers are `probe_at(root)`-testable; command parses — RAPL dual-sample,
+`iw link`, nvidia-smi — are pure functions over captured output), shaped for
+the wire in `orchestratord::dispatch::host_telemetry_json`.
 
 ---
 
@@ -120,6 +147,14 @@ fail-closed, so anything not in the read set requires auth):
 The policy envelope MAY refuse (e.g. GPU-passthrough create on battery, per
 the phanspeed contract) — refusal is a first-class response, not an error.
 
+**Turbo / EPP are deliberately NOT actuation rows** (ruling `4115d9ad`). They
+are dom0 facts, exposed READ-only in §3 so a pill can *display* accurate host
+state, but their CONTROL is RA-local policy — subsumed into
+`power.platform_profile.set` + the envelope, never a direct guest lever. This
+is the operator's forcing-function line: the pill sees turbo/EPP, it does not
+set them. (Consequence for the family: the direct turbo/EPP *write* code is
+removed from phanspeed; the *display* stays, now sourced from `host.telemetry`.)
+
 ---
 
 ## 5. Node-key provisioning (CONTRACT-ONLY)
@@ -128,9 +163,9 @@ dom0 owns both the TPM and the guest create, so **dom0 provisions the guest's
 node identity**: at guest-create it mints the guest's Ed25519 key and
 TPM-seals it (the path orchestratord already uses for its own node key),
 dropping the sealed handle where `sutra_xen` reads it. **Timing**: minted at
-create, *activated lazily* on the first actuation request. Reads work before
-provisioning (they ride the trusted-local path or an unauthenticated poll);
-only writes wait on the key. Full spec tracked in thread `3e7af071`
+create, *activated lazily* on the first actuation request. **Reads need no
+key at all** (§2 ruling `4115d9ad`) — telemetry works from first boot; only
+**writes** wait on the key. Full spec tracked in thread `3e7af071`
 (guest-mode) — this contract only fixes *that dom0 mints it*.
 
 ---

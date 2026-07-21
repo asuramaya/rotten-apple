@@ -265,6 +265,8 @@ fn host_telemetry_json() -> Value {
                 "temp_c": g.temp_c,
                 "util_pct": g.util_pct,
                 "throttled": g.looks_throttled(),
+                "power_w": g.power_w,
+                "runtime_status": g.runtime_status,
             })
         })
         .collect();
@@ -276,19 +278,31 @@ fn host_telemetry_json() -> Value {
         "status": b.status,
         "power_w": b.power_w,
         "on_ac": b.on_ac,
+        "energy_now_wh": b.energy_now_wh,
+        "energy_full_wh": b.energy_full_wh,
+        "remaining_min": b.remaining_min,
     }));
-    let wifi = t.wifi.as_ref().map(|w| json!({
+    let wifis: Vec<Value> = t.wifis.iter().map(|w| json!({
         "iface": w.iface,
+        "ssid": w.ssid,
         "signal_dbm": w.signal_dbm,
         "link_quality": w.link_quality,
-    }));
+        "band_mhz": w.band_mhz,
+        "channel": w.channel,
+        "active": w.active,
+    })).collect();
     json!({
         "platform_profile": t.platform_profile,
         "platform_profile_choices": t.platform_profile_choices,
         "package_temp_c": t.package_temp_c,
+        "cpu_power_w": t.cpu_power_w,
+        "cpu_energy_uj": t.cpu_energy_uj,
+        "cpu_power_limit_w": t.cpu_power_limit_w,
+        "turbo_enabled": t.turbo_enabled,
+        "epp": t.epp,
         "fans": fans,
         "battery": battery,
-        "wifi": wifi,
+        "wifis": wifis,
         "gpus": gpus,
     })
 }

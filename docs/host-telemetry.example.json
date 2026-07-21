@@ -1,0 +1,46 @@
+{
+  "platform_profile": "performance",
+  "platform_profile_choices": ["cool", "quiet", "balanced", "performance"],
+  "package_temp_c": 68.05,
+  "cpu_power_w": 28.4,
+  "cpu_energy_uj": 123456789,
+  "cpu_power_limit_w": 45.0,
+  "turbo_enabled": true,
+  "epp": "balance_performance",
+  "fans": [
+    { "label": "Processor Fan", "rpm": 2800 },
+    { "label": "Video Fan", "rpm": 2600 }
+  ],
+  "battery": {
+    "capacity_pct": 72,
+    "status": "Discharging",
+    "power_w": 8.5,
+    "on_ac": false,
+    "energy_now_wh": 42.1,
+    "energy_full_wh": 84.0,
+    "remaining_min": 297
+  },
+  "wifis": [
+    {
+      "iface": "wlan0",
+      "ssid": "office-5g",
+      "signal_dbm": -51,
+      "link_quality": 61.0,
+      "band_mhz": 5180,
+      "channel": 36,
+      "active": true
+    }
+  ],
+  "gpus": [
+    {
+      "bdf": "0000:01:00.0",
+      "sm_clock_mhz": 210,
+      "max_sm_clock_mhz": 1710,
+      "temp_c": 52,
+      "util_pct": 100,
+      "throttled": true,
+      "power_w": 8.0,
+      "runtime_status": "active"
+    }
+  ]
+}

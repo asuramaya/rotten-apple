@@ -16,9 +16,13 @@
 //!
 //! Operational notes:
 //! * The panel is flipped to VT2 (`VT_ACTIVATE`) so the cockpit's tty1
-//!   fbcon never scribbles over the desktop; Ctrl+] (same detach chord as
-//!   `xl console`) flips back to VT1 and exits. If fbview is ever killed
-//!   uncleanly, `ssh root@dom0 chvt 1` recovers the cockpit.
+//!   fbcon never scribbles over the desktop; Super+Shift+Esc (the same
+//!   break-glass chord the presenter's kbdif_backend/displif_backend use,
+//!   ruling 58b0d7e3) flips back to VT1 and exits. `xl console`'s own
+//!   Ctrl+] detach is unrelated and unchanged — that chord belongs to
+//!   xenconsole's own binary, not to us, until dom0 grows a global
+//!   escape-watcher. If fbview is ever killed uncleanly, `ssh root@dom0
+//!   chvt 1` recovers the cockpit.
 //! * The keyboard is EVIOCGRAB'd for the duration — the cockpit on tty1
 //!   sees nothing while the desktop has the keys. The grab dies with the
 //!   process (fd close), so a crash cannot wedge the keyboard.
@@ -443,6 +447,16 @@ fn keysym_for(code: u16) -> (u32, u32) {
 
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
+// The break-glass chord (ruling 58b0d7e3): Super+Shift+Esc, shared with the
+// presenter's kbdif_backend/displif_backend. Ctrl+] is deliberately NOT this
+// chord — it's a real escape inside guest terminals (telnet/screen) and a
+// grabbed forwarder stealing it takes it from the operator's own sessions.
+const KEY_ESC: u16 = 1;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_LEFTMETA: u16 = 125;
+const KEY_RIGHTMETA: u16 = 126;
+
 fn kbd_thread(dev: String, tx: mpsc::Sender<Vec<u8>>) {
     let file = match std::fs::File::open(&dev) {
         Ok(f) => f,
@@ -458,7 +472,7 @@ fn kbd_thread(dev: String, tx: mpsc::Sender<Vec<u8>>) {
     let mut f = io::BufReader::new(file);
     let mut ev = [0u8; 24]; // struct input_event on 64-bit
     let mut shift = false;
-    let mut ctrl = false;
+    let mut meta = false;
     while !QUIT.load(Ordering::Relaxed) {
         if f.read_exact(&mut ev).is_err() {
             break;
@@ -471,12 +485,15 @@ fn kbd_thread(dev: String, tx: mpsc::Sender<Vec<u8>>) {
         }
         let down = value == 1;
         match code {
-            42 | 54 => shift = down,
-            29 | 97 => ctrl = down,
+            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => shift = down,
+            KEY_LEFTMETA | KEY_RIGHTMETA => meta = down,
             _ => {}
         }
-        if ctrl && down && code == 27 {
-            // Ctrl+] — the xl console detach chord, honored here too.
+        if meta && shift && down && code == KEY_ESC {
+            // Super+Shift+Esc — the break-glass chord (ruling 58b0d7e3).
+            // Ctrl+] used to be honored here too; retired in favor of this
+            // single escape everywhere WE control. `xl console`'s own
+            // Ctrl+] detach is xenconsole's own binary and untouched.
             QUIT.store(true, Ordering::Relaxed);
             let _ = tx.send(Vec::new()); // wake the writer so it notices
             break;

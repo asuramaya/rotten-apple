@@ -790,6 +790,12 @@ fn run_active(
                 *entries = staging_panel::list_pending();
                 *selected = (*selected).min(entries.len().saturating_sub(1));
             }
+            // The [S] hint's attention count must track reality every pass,
+            // panel open or not — a promote or a fresh outbox arrival
+            // changes it either way (operator ask, 2026-07-21: [S] wasn't
+            // highlighted while a candidate was waiting on the operator).
+            state.staging_pending_count =
+                staging_panel::pending_attention_count(&staging_panel::list_pending());
         }
 
         terminal.draw(|f| render(f, &mut state))?;
@@ -2357,6 +2363,13 @@ struct State {
     /// A candidate promoted THIS boot — the status band shows it until
     /// the reboot that consumes it.
     staging_promoted_banner: Option<String>,
+    /// How many pending candidates still need the operator (unsigned, or
+    /// signed-but-not-yet-auto-promoted) — refreshed after every scan and
+    /// every background pass. The footer's [S] hint and the status band
+    /// use this to make "something is waiting on you" visible at a glance
+    /// instead of only discoverable by opening the panel (operator ask,
+    /// 2026-07-21: [S] wasn't highlighted when a candidate was waiting).
+    staging_pending_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -2787,6 +2800,11 @@ impl State {
         // staging.log (what the sim's STAGING-VERIFY greps) and the [S]
         // panel shows them on demand.
         staging_panel::startup_scan();
+        // The startup scan just committed whatever was pending — count it
+        // now so the very first frame can already light up [S] instead of
+        // waiting for the first background pass.
+        let staging_pending_count =
+            staging_panel::pending_attention_count(&staging_panel::list_pending());
         // First-run welcome: shown once per user account. The marker file
         // is checked here so a fresh launch on a new login lands on the
         // welcome overlay; subsequent launches skip straight to Normal.
@@ -2851,6 +2869,7 @@ impl State {
             staging_backoff_secs: 20,
             staging_attempted: std::collections::HashMap::new(),
             staging_promoted_banner: None,
+            staging_pending_count,
         }
     }
 
@@ -2990,7 +3009,21 @@ impl State {
                 }
             }
             Mode::StagingPanel { entries, notes, selected } => {
-                match k.code {
+                // Case-insensitive action keys (root cause of "the panel
+                // doesn't respond," operator report 2026-07-21): on this
+                // console a/x/etc. can arrive as A/X — Caps Lock, or a
+                // Shift left held from the Super+Shift+Esc chord. Arrows
+                // still navigated (KeyCode::Up/Down aren't letters), which
+                // is why nav looked fine while the letter-only actions
+                // silently did nothing. Fold letters to lowercase before
+                // matching; nothing in this panel is typed text (that's
+                // the PSK entry sub-mode below, which must stay untouched),
+                // so folding case here can't lose information.
+                let k_code = match k.code {
+                    KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                    other => other,
+                };
+                match k_code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         if *selected > 0 { *selected -= 1; }
                         None
@@ -3009,7 +3042,9 @@ impl State {
                         }
                         None
                     }
-                    KeyCode::Char('S') | KeyCode::Char('s') | KeyCode::Char('r') => {
+                    // 'S'/'R' fold to 's'/'r' above — both cases of both
+                    // letters rescan.
+                    KeyCode::Char('s') | KeyCode::Char('r') => {
                         // Rescan the outbox (blocking; mount+scan+umount is
                         // fast, and this is an explicit operator act). `r`
                         // means rescan/refresh EVERYWHERE in the cockpit —
@@ -3017,9 +3052,12 @@ impl State {
                         // memory to drop a candidate (keymap audit,
                         // UX ruling 6c0b168c).
                         let (entries, notes) = staging_panel::scan_and_list();
+                        self.staging_pending_count =
+                            staging_panel::pending_attention_count(&entries);
                         self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
                         None
                     }
+                    // 'A' folds to 'a' above.
                     KeyCode::Char('a') => {
                         // Authorize: verify the candidate's signature against
                         // the baked trust root, promote on success. All the
@@ -3033,6 +3071,8 @@ impl State {
                                 self.staging_promoted_banner = Some(id);
                             }
                             let entries = staging_panel::list_pending();
+                            self.staging_pending_count =
+                                staging_panel::pending_attention_count(&entries);
                             let selected = (*selected).min(entries.len().saturating_sub(1));
                             self.mode = Mode::StagingPanel { entries, notes, selected };
                         }
@@ -3040,12 +3080,14 @@ impl State {
                     }
                     // Destructive lives on `x`, matching the domain list's
                     // shut-down family — never on a key that means
-                    // refresh elsewhere.
+                    // refresh elsewhere. 'X' folds to 'x' above.
                     KeyCode::Char('x') => {
                         if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
                             let mut notes = std::mem::take(notes);
                             notes.push(staging_panel::reject_entry(&id));
                             let entries = staging_panel::list_pending();
+                            self.staging_pending_count =
+                                staging_panel::pending_attention_count(&entries);
                             let selected = (*selected).min(entries.len().saturating_sub(1));
                             self.mode = Mode::StagingPanel { entries, notes, selected };
                         }
@@ -3371,6 +3413,21 @@ impl State {
             self.should_quit = true;
             return None;
         }
+        // Case-insensitive action keys — same root cause as the StagingPanel
+        // fix above: Caps Lock (or a Shift left held from the Super+Shift+Esc
+        // chord) can deliver 'A' when the operator pressed 'a'. Every key
+        // below whose OTHER case is unbound now accepts both.
+        //
+        // Five pairs are deliberately left alone: their two cases are
+        // already different, intentional actions, so folding them would
+        // silently swap features instead of fixing an input glitch —
+        // 's'tart vs 'S'taging, 'x' shut-down vs 'X' force-kill,
+        // page-'d'own vs 'D'esktop-on-panel, i'n'stance-wizard vs
+        // 'N'etwork panel, 'b'alloon vs 'B'oot-mode toggle. A stuck Caps
+        // Lock still reaches the "wrong" one of each pair correctly (just
+        // not the one intended) rather than silently doing nothing, and
+        // the two destructive members of these pairs (X, and B's own
+        // confirm) sit behind a confirm screen regardless.
         match k.code {
             // ENTER — the one key a person should be able to press without
             // reading anything. Always does the useful thing for where you
@@ -3394,26 +3451,32 @@ impl State {
                 }
                 None => None,
             },
-            KeyCode::Char('q') => { self.mode = Mode::ConfirmQuit; None }
-            KeyCode::Char('r') => Some(Cmd::Refresh),
+            KeyCode::Char('q') | KeyCode::Char('Q') => { self.mode = Mode::ConfirmQuit; None }
+            KeyCode::Char('r') | KeyCode::Char('R') => Some(Cmd::Refresh),
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.mode = Mode::HelpOverlay { scroll: 0 }; None
             }
-            KeyCode::Char('H') => {
+            KeyCode::Char('H') | KeyCode::Char('h') => {
                 self.mode = Mode::HostResourcesOverlay { scroll: 0 }; None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
                 self.move_selection(1); None
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
                 self.move_selection(-1); None
             }
             // Compact laptop layouts have no PgUp/PgDn keys and their
             // Fn+arrow combos don't reach the console either (metal
             // 2026-07-18, Dell "pg"-legend arrows emit nothing) — so the
             // page jumps are ALSO plain letters, which every keyboard has.
+            // 'd' has no uppercase alias here — 'D' is Desktop-on-panel,
+            // a different deliberate action (see the comment above).
             KeyCode::PageDown | KeyCode::Char('d') => { self.move_selection(10); None }
-            KeyCode::PageUp   | KeyCode::Char('u') => { self.move_selection(-10); None }
+            KeyCode::PageUp   | KeyCode::Char('u') | KeyCode::Char('U') => {
+                self.move_selection(-10); None
+            }
+            // 's' has no uppercase alias — 'S' is Staging, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('s') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
@@ -3428,6 +3491,8 @@ impl State {
                 Some(d) => Some(Cmd::Start(d.handle.clone())),
                 None => None,
             },
+            // No uppercase alias — 'X' is force-kill, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('x') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
@@ -3438,6 +3503,7 @@ impl State {
                     handle: d.handle.clone(), force: false }),
                 None => None,
             },
+            // No lowercase alias — 'x' is graceful shutdown (see above).
             KeyCode::Char('X') => {
                 match self.selected_domain() {
                     Some(d) if is_dom0(&d.handle) => {
@@ -3453,7 +3519,8 @@ impl State {
             }
             // [D]esktop — put the selected guest on the panel. dom0 has no
             // desktop of its own to show, so it is refused explicitly
-            // rather than failing somewhere deeper.
+            // rather than failing somewhere deeper. No lowercase alias —
+            // 'd' is the PageDown jump above (see the comment above).
             KeyCode::Char('D') => {
                 let sel = self.selected_domain().map(|d| d.handle.clone());
                 match sel {
@@ -3480,6 +3547,8 @@ impl State {
                     }
                 }
             }
+            // No uppercase alias — 'B' is the boot-mode toggle, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('b') => {
                 if let Some(d) = self.selected_domain() {
                     let (current_mb, max_mb) = d.status.as_ref()
@@ -3502,8 +3571,10 @@ impl State {
                 }
                 None
             }
-            KeyCode::Char('c') => Some(Cmd::CreateFromManifest(
+            KeyCode::Char('c') | KeyCode::Char('C') => Some(Cmd::CreateFromManifest(
                 self.config.manifest_path.clone())),
+            // No uppercase alias — 'N' is the Network panel, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('n') => {
                 // Daemon-only path. In direct/libxl mode the worker
                 // would refuse with a toast; the wizard itself is just a
@@ -3531,17 +3602,22 @@ impl State {
                 };
                 None
             }
-            KeyCode::Char('P') => {
+            KeyCode::Char('P') | KeyCode::Char('p') => {
                 self.mode = Mode::ConfirmPromote;
                 None
             }
+            // No lowercase alias — 's' is Start, a different deliberate
+            // action (see the comment above).
             KeyCode::Char('S') => {
                 // Boot-asset staging (#20): scan the guest's outbox, then
                 // open the panel over whatever pending candidates exist.
                 let (entries, notes) = staging_panel::scan_and_list();
+                self.staging_pending_count = staging_panel::pending_attention_count(&entries);
                 self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
                 None
             }
+            // No lowercase alias — 'n' is the instance wizard, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('N') => {
                 // dom0 WiFi panel: kick a scan on open; results fill in
                 // over a few seconds ([r] refreshes).
@@ -3549,7 +3625,7 @@ impl State {
                 self.mode = Mode::NetworkPanel { nets, notes, selected: 0, psk: None };
                 None
             }
-            KeyCode::Char('M') => {
+            KeyCode::Char('M') | KeyCode::Char('m') => {
                 if let Some(d) = self.selected_domain() {
                     let domid = match handle_to_domid(&d.handle) {
                         Some(n) => n,
@@ -3580,6 +3656,8 @@ impl State {
                 }
                 None
             }
+            // No lowercase alias — 'b' is the balloon prompt, a different
+            // deliberate action (see the comment above).
             KeyCode::Char('B') => {
                 // Confirm-then-toggle the next-boot UI. Target is the
                 // OPPOSITE of the cached current mode; the actual
@@ -3591,14 +3669,14 @@ impl State {
                 self.mode = Mode::ConfirmBootMode { target };
                 None
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('L') | KeyCode::Char('l') => {
                 // Clear the event log. Useful after a noisy debug session
                 // or when the panel is blocking the eye from new lines.
                 self.events.clear();
                 self.toast(ToastKind::Info, "event log cleared".into());
                 None
             }
-            KeyCode::Char('V') => {
+            KeyCode::Char('V') | KeyCode::Char('v') => {
                 // Cycle verbosity filter so background info chatter can
                 // be hidden when the user just wants to watch errors.
                 self.event_verbosity = self.event_verbosity.next();
@@ -3606,7 +3684,7 @@ impl State {
                     "events: {}", self.event_verbosity.label()));
                 None
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('t') | KeyCode::Char('T') => {
                 // Connect to the selected guest's console. dom0 is the
                 // host — `xl console 0` would dump the host's own boot
                 // log, useful for debugging but rarely what the user
@@ -4162,6 +4240,26 @@ fn guidance(state: &State) -> Guidance {
                           the recovery entry and bare-metal Ubuntu remain \
                           untouched ([S] shows the candidate)".into()),
             tone: GuidanceTone::Ready,
+        };
+    }
+    // The BEFORE-promote twin of the banner above: a candidate is staged
+    // and waiting on the operator (unsigned — blocked on a seal in the
+    // guest — or signed and about to auto-promote within the backoff
+    // window). Named here, not just in the footer's [S] hint, because the
+    // band is the one place a person is guaranteed to look; the hint alone
+    // wasn't enough (operator ask, 2026-07-21: [S] wasn't highlighted when
+    // a candidate was waiting).
+    if state.staging_pending_count > 0 {
+        let n = state.staging_pending_count;
+        let plural = if n == 1 { "" } else { "s" };
+        return Guidance {
+            headline: format!("{n} boot-asset candidate{plural} awaiting you — press [S]."),
+            action: Some("press [S] to review".into()),
+            detail: Some("unsigned candidates wait on a seal in the guest; \
+                          signed ones promote on their own within a minute — \
+                          [S] then [a] promotes immediately if you don't \
+                          want to wait".into()),
+            tone: GuidanceTone::Working,
         };
     }
 
@@ -4797,7 +4895,20 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             dim_push(&mut secondary, "n", "ew guest");
             dim_push(&mut secondary, "N", "etwork/WiFi");
             dim_push(&mut secondary, "H", "ost info");
-            dim_push(&mut secondary, "S", "taging");
+            // [S] must stand out when a candidate is waiting on the
+            // operator — otherwise it's indistinguishable from the rest of
+            // this dim row and there is no at-a-glance sign anything needs
+            // pressing (operator ask, 2026-07-21). Normal (dim) once the
+            // count is back to zero.
+            if state.staging_pending_count > 0 {
+                if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
+                secondary.push(Span::styled(
+                    format!("[S]taging ({})", state.staging_pending_count),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                dim_push(&mut secondary, "S", "taging");
+            }
             dim_push(&mut secondary, "r", "efresh");
             dim_push(&mut secondary, "q", "uit");
             if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
@@ -5994,6 +6105,62 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         assert_eq!(handle_to_domid(&GuestHandle("0".into())), Some(0));
         assert_eq!(handle_to_domid(&GuestHandle("123".into())), Some(123));
         assert_eq!(handle_to_domid(&GuestHandle("ubuntu".into())), None);
+    }
+
+    // -----------------------------------------------------------------
+    // StagingPanel — case-insensitive action keys (operator report
+    // 2026-07-21: [a]/[x] looked dead because Caps Lock/stuck-Shift was
+    // delivering 'A'/'X'). Nav ('j'/'k') is the pure in-memory arm of the
+    // fix — unlike authorize/reject/rescan it never touches the outbox or
+    // the pending-candidate filesystem, so it's the exercise-through-
+    // handle_key path that doesn't need a staging fixture to stay a unit
+    // test. It runs through the exact same `k_code` fold every other
+    // action arm in that match uses, so it stands in for all of them.
+    fn fake_entry(id: &str) -> staging_panel::Entry {
+        staging_panel::Entry {
+            cand: rotten_apple_staging::Candidate {
+                id: id.into(),
+                kind: "dom0-core".into(),
+                assets: Vec::new(),
+            },
+            has_sig: false,
+            promoted: false,
+        }
+    }
+
+    fn staging_state(selected: usize) -> State {
+        let mut s = State::new(CockpitConfig::default());
+        s.autostart_deadline = None; // else handle_key's autostart guard eats the keypress
+        s.mode = Mode::StagingPanel {
+            entries: vec![fake_entry("aaaa1111"), fake_entry("bbbb2222")],
+            notes: Vec::new(),
+            selected,
+        };
+        s
+    }
+
+    #[test]
+    fn staging_panel_nav_responds_to_uppercase_jk() {
+        // Lowercase already worked; this is the bug — Caps Lock delivers
+        // 'J'/'K' and the old match (Char('j') / Char('k') only) dropped
+        // them silently, which read as "the panel doesn't respond".
+        let mut s = staging_state(0);
+        s.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE));
+        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
+        assert_eq!(*selected, 1, "'J' must navigate exactly like 'j'");
+
+        s.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::NONE));
+        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
+        assert_eq!(*selected, 0, "'K' must navigate exactly like 'k'");
+    }
+
+    #[test]
+    fn staging_panel_lowercase_nav_still_works() {
+        // Pin the pre-fix behavior so the fold can't regress it.
+        let mut s = staging_state(0);
+        s.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
+        assert_eq!(*selected, 1);
     }
 }
 

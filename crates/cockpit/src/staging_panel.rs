@@ -139,6 +139,18 @@ pub fn scan_and_list() -> (Vec<Entry>, Vec<String>) {
     (list_pending(), notes)
 }
 
+/// How many pending entries still need the OPERATOR's attention, not just
+/// time: everything that hasn't gone live yet. Once `auto_pass` promotes a
+/// signed candidate it drops out of this count; what's left is either
+/// unsigned (blocked on the guest signing it) or signed-but-not-yet-
+/// promoted (the next background pass finishes it without help). Either
+/// way the cockpit's [S] hint should stand out until this hits zero — a
+/// pure function over the same `Entry` list the panel already renders, so
+/// it's unit-testable without a fixture outbox.
+pub fn pending_attention_count(entries: &[Entry]) -> usize {
+    entries.iter().filter(|e| !e.promoted).count()
+}
+
 /// Pending candidates, stably ordered, with their signature presence.
 pub fn list_pending() -> Vec<Entry> {
     let mut v: Vec<Entry> = staging()
@@ -454,4 +466,42 @@ pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], se
             .border_style(Style::default().fg(Color::Cyan)),
     );
     f.render_widget(p, overlay);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, has_sig: bool, promoted: bool) -> Entry {
+        Entry {
+            cand: Candidate { id: id.into(), kind: "dom0-core".into(), assets: Vec::new() },
+            has_sig,
+            promoted,
+        }
+    }
+
+    #[test]
+    fn pending_attention_counts_everything_not_yet_live() {
+        // Unsigned: blocked on the guest. Signed-not-promoted: will clear on
+        // its own next pass. Both still count — only `promoted` clears one.
+        let unsigned = entry("a", false, false);
+        let signed_pending = entry("b", true, false);
+        let promoted = entry("c", true, true);
+        assert_eq!(
+            pending_attention_count(&[unsigned, signed_pending, promoted]),
+            2,
+            "everything short of promoted still needs a look"
+        );
+    }
+
+    #[test]
+    fn pending_attention_is_zero_when_all_promoted() {
+        let all_live = [entry("a", true, true), entry("b", true, true)];
+        assert_eq!(pending_attention_count(&all_live), 0);
+    }
+
+    #[test]
+    fn pending_attention_is_zero_on_an_empty_list() {
+        assert_eq!(pending_attention_count(&[]), 0);
+    }
 }

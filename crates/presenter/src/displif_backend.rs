@@ -1065,8 +1065,33 @@ pub fn serve(
     // doorbell, plus the raw ring header. rsp_event/in_cons move only when
     // the GUEST's irq handlers run — the trace shows whether our notifies
     // ever land (metal 2026-07-19: fb_create -110 while every FB_ATTACH
-    // was processed and answered on time; which side went deaf?).
+    // was processed and answered on time; which side went deaf?). Still
+    // valuable — this is turned DOWN, not deleted.
+    //
+    // DEFAULT OFF (metal 2026-07-21: measured ~24 MB/hour with an active
+    // desktop, unconditional and forever — ~3h to ENOSPC on a 78 MB-free
+    // state volume, and ENOSPC there is not just lost logs: a failed
+    // `.promoted` marker write is corrupted STATE). Gate by an env var,
+    // not a CLI flag or a cmdline token: cockpit spawns the presenter via
+    // a plain `sh -c "... presenter <domid> ... &"` that inherits its own
+    // environment untouched, so a var flows through with ZERO changes to
+    // that spawn command — no new plumbing for cockpit to decide when to
+    // pass a flag down. A cmdline token (the rotten_apple.* family /init
+    // parses from /proc/cmdline) is fixed at boot; this trace is for the
+    // moment the ring already looks wedged, which is exactly when a
+    // reboot-to-enable would lose the state you wanted to see. Toggle it
+    // live from the [!] break-glass shell: kill the running presenter,
+    // then `ROTTEN_APPLE_PRESENTER_TRACE=1 setsid rotten-apple presenter
+    // <domid> >>/var/lib/rotten-apple/log/presenter.log 2>&1 &` — no
+    // rebuild, no reboot, no cockpit restart.
+    //
+    // The check happens ONCE here, not inside the closure: `trace(&format!(...))`
+    // at each call site would format the string BEFORE trace() ever runs
+    // (Rust evaluates call arguments eagerly), so an `if` inside trace's
+    // own body cannot make a disabled trace cheap — every call site below
+    // guards the format! itself with `if trace_enabled`.
     let t0 = std::time::Instant::now();
+    let trace_enabled = std::env::var_os("ROTTEN_APPLE_PRESENTER_TRACE").is_some();
     let trace = |m: &str| log(&format!("[{:>9.3}] {m}", t0.elapsed().as_secs_f64()));
     let mut idle_beats: u32 = 0;
 
@@ -1093,11 +1118,11 @@ pub fn serve(
                 if port >= 0 {
                     unsafe { xenevtchn_unmask(ev, port as c_uint) };
                 }
-                trace(&format!("wake port={port}"));
+                if trace_enabled { trace(&format!("wake port={port}")); }
                 idle_beats = 0;
             } else {
                 idle_beats += 1;
-                if idle_beats.is_multiple_of(25) {
+                if trace_enabled && idle_beats.is_multiple_of(25) {
                     let (rp, re, sp, se) = ring.snap();
                     trace(&format!(
                         "idle hdr req_prod={rp} req_event={re} rsp_prod={sp} \
@@ -1131,7 +1156,7 @@ pub fn serve(
             loop {
             while let Some(pkt) = ring.next_request() {
                 let (id, req) = parse_req(&pkt);
-                trace(&format!("req id={id} op={:#04x}", pkt[2]));
+                if trace_enabled { trace(&format!("req id={id} op={:#04x}", pkt[2])); }
                 match req {
                     Req::DbufCreate {
                         dbuf_cookie, width: _, height, bpp: _, buffer_sz, flags: _,
@@ -1243,12 +1268,14 @@ pub fn serve(
             // include our painting time.
             if produced {
                 let notify = ring.flush_responses();
-                let (rp, re, sp, se) = ring.snap();
-                trace(&format!(
-                    "flush notify={notify} hdr req_prod={rp} req_event={re} \
-                     rsp_prod={sp} rsp_event={se} req_cons={}",
-                    ring.req_cons
-                ));
+                if trace_enabled {
+                    let (rp, re, sp, se) = ring.snap();
+                    trace(&format!(
+                        "flush notify={notify} hdr req_prod={rp} req_event={re} \
+                         rsp_prod={sp} rsp_event={se} req_cons={}",
+                        ring.req_cons
+                    ));
+                }
                 if notify {
                     unsafe { xenevtchn_notify(ev, req_port as c_uint) };
                 }
@@ -1258,20 +1285,24 @@ pub fn serve(
                 let pt = std::time::Instant::now();
                 present_fb(&mut sink, &fbs, &dbufs, fbc);
                 flips += 1;
-                trace(&format!(
-                    "present #{flips} fb={fbc:#x} blit={}ms",
-                    pt.elapsed().as_millis()
-                ));
+                if trace_enabled {
+                    trace(&format!(
+                        "present #{flips} fb={fbc:#x} blit={}ms",
+                        pt.elapsed().as_millis()
+                    ));
+                }
             }
             // Post flip-completion events and kick the evt channel.
             if !flip_ids.is_empty() {
                 for fbc in &flip_ids {
                     let eid = event_ring.in_prod as u16;
                     event_ring.post_pg_flip(*fbc);
-                    trace(&format!(
-                        "evt pg_flip id={eid} fb={fbc:#x} in_prod={} in_cons={}",
-                        event_ring.in_prod, event_ring.in_cons()
-                    ));
+                    if trace_enabled {
+                        trace(&format!(
+                            "evt pg_flip id={eid} fb={fbc:#x} in_prod={} in_cons={}",
+                            event_ring.in_prod, event_ring.in_cons()
+                        ));
+                    }
                 }
                 unsafe { xenevtchn_notify(ev, evt_port as c_uint) };
             }

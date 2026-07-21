@@ -540,8 +540,6 @@ pub struct FbdevSink {
     prev_vt: i32,
     /// Whether we currently hold the panel (VT switched + KD_GRAPHICS).
     holding: bool,
-    /// Scratch for one magnified output row (see the scaling path).
-    row_buf: Vec<u8>,
     /// Panel POSSESSION, not process lifetime (ruling 58b0d7e3): cleared by
     /// Super+Shift+Esc, raised by SIGUSR1/cockpit. While false the sink
     /// neither blits nor holds the VT — but the serve loop keeps answering
@@ -615,7 +613,7 @@ impl FbdevSink {
         let len = fb_stride * fb_h as usize;
         Ok(FbdevSink {
             fb, len, fb_stride, fb_w, fb_h, vt,
-            target_vt, prev_vt, holding: false, row_buf: Vec::new(),
+            target_vt, prev_vt, holding: false,
             want, last: None,
             // Refuses the panel until arm_escape() proves a hatch exists.
             escape_armed: false,
@@ -695,61 +693,131 @@ fn integer_scale(w: u32, h: u32, fb_w: u32, fb_h: u32) -> u32 {
     (fb_w / w).min(fb_h / h).max(1)
 }
 
+/// How many parallel bands a full-frame blit splits into, at most. The
+/// blit is CPU-bound pixel expansion + a pwrite; the guest has 20 vcpus
+/// and this used to run on ONE (operator: "draggy", 2026-07-21). 8-way is
+/// a strong win on a 37 MB/frame magnify without oversplitting into
+/// per-frame thread-spawn or memory-bandwidth contention.
+const MAX_BLIT_BANDS: usize = 8;
+
+/// Expand ONE source row (BGRA/XRGB, 4 bytes/px) into `out`, replicating
+/// each pixel `scale` times horizontally. Pure — the scaling core, unit-
+/// tested without touching /dev/fb0.
+fn expand_row(src_row: &[u8], out: &mut [u8], w: usize, scale: usize) {
+    if scale == 1 {
+        out[..w * 4].copy_from_slice(&src_row[..w * 4]);
+        return;
+    }
+    for x in 0..w {
+        let px = &src_row[x * 4..x * 4 + 4];
+        let base = x * scale * 4;
+        for k in 0..scale {
+            out[base + k * 4..base + k * 4 + 4].copy_from_slice(px);
+        }
+    }
+}
+
+/// Fill `out` with the magnified pixels for source rows [y0, y1): each
+/// source row becomes `scale` identical output rows. `out` must be sized
+/// `(y1-y0) * scale * w * scale * 4`. Pure and testable; the parallel
+/// blit calls this once per band into a thread-local buffer.
+fn scale_band(
+    src: &[u8], src_stride: usize, w: usize, scale: usize,
+    y0: usize, y1: usize, out: &mut [u8],
+) {
+    let out_row_bytes = w * scale * 4;
+    for (i, y) in (y0..y1).enumerate() {
+        let s = y * src_stride;
+        if s + w * 4 > src.len() {
+            break;
+        }
+        let first = i * scale * out_row_bytes;
+        expand_row(&src[s..], &mut out[first..first + out_row_bytes], w, scale);
+        // The remaining scale-1 output rows are copies of the first.
+        for k in 1..scale {
+            let dst = first + k * out_row_bytes;
+            out.copy_within(first..first + out_row_bytes, dst);
+        }
+    }
+}
+
 impl FbdevSink {
-    /// The raw scaled blit to /dev/fb0. Possession decisions happen in
+    /// The scaled blit to /dev/fb0. Possession decisions happen in
     /// Sink::present/tick — never call this while not holding the panel.
+    ///
+    /// Parallel by horizontal band: each worker owns a disjoint range of
+    /// source rows, so it writes a disjoint byte range of the framebuffer
+    /// — concurrent pwrite to non-overlapping offsets of one fd is safe,
+    /// the source is read-only shared. In the common full-width case
+    /// (1920x1200 -> 3840x2400, off_x=0) a band's output rows are
+    /// CONTIGUOUS in fb memory, so each worker emits its whole band in ONE
+    /// pwrite instead of one-per-row (2400 syscalls/frame before this).
     fn blit(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
         let scale = integer_scale(width, height, self.fb_w, self.fb_h) as usize;
         let w = (width as usize).min(self.fb_w as usize / scale);
         let h = (height as usize).min(self.fb_h as usize / scale);
-        // Centre whatever we end up drawing.
         let off_x = (self.fb_w as usize - w * scale) / 2;
         let off_y = (self.fb_h as usize - h * scale) / 2;
-
-        use std::os::unix::fs::FileExt;
-
-        if scale == 1 {
-            let row_bytes = w * 4;
-            for y in 0..h {
-                let s = y * src_stride;
-                let d = (off_y + y) * self.fb_stride + off_x * 4;
-                if s + row_bytes > src.len() || d + row_bytes > self.len {
-                    break;
-                }
-                // pwrite, not mmap — see the `fb` field: only the write
-                // path generates fbdev damage on this panel.
-                let _ = self.fb.write_at(&src[s..s + row_bytes], d as u64);
-            }
+        let out_row_bytes = w * scale * 4;
+        if out_row_bytes == 0 || h == 0 {
             return;
         }
 
-        // Magnified: expand one source row into a scaled row, then emit it
-        // `scale` times. One allocation for the whole frame, not per row.
-        let out_row_bytes = w * scale * 4;
-        if self.row_buf.len() < out_row_bytes {
-            self.row_buf.resize(out_row_bytes, 0);
-        }
-        for y in 0..h {
-            let s = y * src_stride;
-            if s + w * 4 > src.len() {
-                break;
-            }
-            for x in 0..w {
-                let px = &src[s + x * 4..s + x * 4 + 4];
-                let base = x * scale * 4;
-                for k in 0..scale {
-                    self.row_buf[base + k * 4..base + k * 4 + 4].copy_from_slice(px);
-                }
-            }
-            for k in 0..scale {
-                let d = (off_y + y * scale + k) * self.fb_stride + off_x * 4;
-                if d + out_row_bytes > self.len {
+        use std::os::unix::fs::FileExt;
+        let fb = &self.fb;
+        let fb_stride = self.fb_stride;
+        let fb_len = self.len;
+
+        let bands = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_BLIT_BANDS)
+            .min(h);
+        let rows_per_band = h.div_ceil(bands);
+
+        // Full-width fill: output rows are contiguous, so one pwrite/band.
+        let contiguous = off_x == 0 && out_row_bytes == fb_stride;
+
+        std::thread::scope(|scope| {
+            for b in 0..bands {
+                let y0 = b * rows_per_band;
+                if y0 >= h {
                     break;
                 }
-                // pwrite, not mmap — see the `fb` field.
-                let _ = self.fb.write_at(&self.row_buf[..out_row_bytes], d as u64);
+                let y1 = (y0 + rows_per_band).min(h);
+                scope.spawn(move || {
+                    if contiguous {
+                        let band_rows = (y1 - y0) * scale;
+                        let mut buf = vec![0u8; band_rows * out_row_bytes];
+                        scale_band(src, src_stride, w, scale, y0, y1, &mut buf);
+                        let d = (off_y + y0 * scale) * fb_stride;
+                        if d + buf.len() <= fb_len {
+                            // pwrite, not mmap — see the `fb` field: only the
+                            // write path generates fbdev damage on this panel.
+                            let _ = fb.write_at(&buf, d as u64);
+                        }
+                    } else {
+                        // Letterboxed: rows not contiguous in fb memory, so
+                        // one pwrite per output row (still band-parallel).
+                        let mut row = vec![0u8; out_row_bytes];
+                        for y in y0..y1 {
+                            let s = y * src_stride;
+                            if s + w * 4 > src.len() {
+                                break;
+                            }
+                            expand_row(&src[s..], &mut row, w, scale);
+                            for k in 0..scale {
+                                let d = (off_y + y * scale + k) * fb_stride + off_x * 4;
+                                if d + out_row_bytes > fb_len {
+                                    break;
+                                }
+                                let _ = fb.write_at(&row, d as u64);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 }
 
@@ -1375,6 +1443,48 @@ mod tests {
         assert_eq!(integer_scale(5120, 2880, 3840, 2400), 1);
         // Degenerate input must not divide by zero.
         assert_eq!(integer_scale(0, 0, 3840, 2400), 1);
+    }
+
+    #[test]
+    fn expand_row_doubles_every_pixel_for_a_2x_scale() {
+        // 2 source pixels (red, green in BGRA) -> 4 output pixels RRGG.
+        let src = [0, 0, 255, 255,  0, 255, 0, 255];
+        let mut out = [0u8; 16];
+        expand_row(&src, &mut out, 2, 2);
+        assert_eq!(&out[0..4], &[0, 0, 255, 255], "px0 copy 1");
+        assert_eq!(&out[4..8], &[0, 0, 255, 255], "px0 copy 2");
+        assert_eq!(&out[8..12], &[0, 255, 0, 255], "px1 copy 1");
+        assert_eq!(&out[12..16], &[0, 255, 0, 255], "px1 copy 2");
+        // scale 1 is a straight copy.
+        let mut one = [0u8; 8];
+        expand_row(&src, &mut one, 2, 1);
+        assert_eq!(one, src);
+    }
+
+    #[test]
+    fn scale_band_magnifies_rows_and_columns_together() {
+        // A 2x2 source, 2x scale -> 4x4 output where each source pixel is
+        // a 2x2 block. This is the exact transform a band worker applies.
+        // Source rows: [A B] / [C D], stride 8 bytes.
+        let a = [1, 1, 1, 1]; let b = [2, 2, 2, 2];
+        let c = [3, 3, 3, 3]; let d = [4, 4, 4, 4];
+        let mut src = Vec::new();
+        src.extend_from_slice(&a); src.extend_from_slice(&b);
+        src.extend_from_slice(&c); src.extend_from_slice(&d);
+        // Whole 2-row band, scale 2: out is 4 rows x (2*2*4)=16 bytes = 64.
+        let mut out = vec![0u8; 64];
+        scale_band(&src, 8, 2, 2, 0, 2, &mut out);
+        let row = |r: usize| &out[r * 16..r * 16 + 16];
+        // Rows 0 and 1 are both [A A B B]; rows 2 and 3 both [C C D D].
+        assert_eq!(row(0), &[1,1,1,1, 1,1,1,1, 2,2,2,2, 2,2,2,2]);
+        assert_eq!(row(1), row(0), "each source row emits `scale` copies");
+        assert_eq!(row(2), &[3,3,3,3, 3,3,3,3, 4,4,4,4, 4,4,4,4]);
+        assert_eq!(row(3), row(2));
+        // A sub-band (row 1 only) lands at the buffer start, not offset —
+        // the worker's buffer is band-local, the fb offset is applied at write.
+        let mut sub = vec![0u8; 32];
+        scale_band(&src, 8, 2, 2, 1, 2, &mut sub);
+        assert_eq!(&sub[0..16], &[3,3,3,3, 3,3,3,3, 4,4,4,4, 4,4,4,4]);
     }
 
     #[test]

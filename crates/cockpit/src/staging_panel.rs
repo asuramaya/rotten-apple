@@ -1,37 +1,32 @@
-//! The [S]taging panel — the cockpit face of build-from-inside (#20).
+//! Boot-asset staging — the background verify-and-promote mechanism (#20).
 //!
 //! The guest pushes candidate boot-asset sets directly into dom0's pending
-//! area over ssh (ruling 943edd00); this panel is where dom0's operator
-//! sees them and decides. Three verbs:
+//! area over ssh (ruling 943edd00); a background pass in the cockpit's run
+//! loop (`auto_pass`) is now the ONLY consumer — there is no interactive
+//! panel (the `[S]` TUI menu retired, ruling 4f6f4ab1: the operator "had
+//! to go look," and a refusal was only visible if they asked). The
+//! mechanism:
 //!
-//! - **scan** — refresh the pending list from the state volume. Used to
-//!   mount the guest's outbox loop device and scan it for newly-committed
-//!   candidates too; that outbox transport retired (ruling 4f6f4ab1 — the
-//!   ssh-push transport replaced it and dom0 is now the single writer of
-//!   its own pending area), so this is now just a re-read, kept for the
-//!   rare case something else wrote into pending between passes.
-//! - **authorize** — verify the candidate's `SHA256SUMS.sig` (courier'd by
-//!   the guest alongside the candidate, or dropped in by the operator over
-//!   dropbear) against the trust root baked into the cpio, and promote to
-//!   the live ESP boot dir on success. Fail-closed: everything except a
-//!   verified signature refuses and leaves the live path untouched.
-//! - **reject** — drop a pending candidate.
+//! - **list** — read the pending candidates back off the ESP.
+//! - **authorize** — verify the candidate's `SHA256SUMS.sig` (pushed
+//!   alongside the candidate by an atomic `seal`, or courier-dropped by
+//!   the operator over dropbear) against the trust root baked into the
+//!   cpio, and promote to the live ESP boot dir on success. Fail-closed:
+//!   everything except a verified signature refuses and leaves the live
+//!   path untouched.
 //!
-//! Every outcome is appended to `staging.log` on the state volume — the
-//! same forensic pattern as the init/cockpit logs, and what the sim's
-//! STAGING-VERIFY greps.
+//! Every outcome still lands in `staging.log` (the same forensic pattern
+//! as the init/cockpit logs, and what the sim's STAGING-VERIFY greps) AND,
+//! for the two outcomes that matter to a person at a glance — a fresh
+//! promote or a fresh refusal — a banner in the cockpit's guidance band
+//! (`lib.rs`'s `guidance()`). Manual reject is gone with the panel: a
+//! corrected, signed candidate reaps the bad one on its own (the
+//! single-candidate ESP invariant), and the `[!]` dom0 break-glass shell
+//! covers the rest.
 
 use std::path::Path;
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-
 use rotten_apple_staging::{Candidate, Staging, Verdict, SIG, SUMS};
-
-use crate::widgets::centered_rect_abs;
 
 /// Pending candidates live on the ESP — dom0-private (the guest gets
 /// loop-attached images, never the raw ESP), survives reboot, and above
@@ -57,11 +52,11 @@ pub const STAGING_LOG: &str = "/var/lib/rotten-apple/log/staging.log";
 const DOM0_MARKER: &str = "/esp/EFI/xen/xen.efi";
 
 /// Cockpit bookkeeping beside a pending candidate: touched on a successful
-/// promote (auto or [a]) so neither path re-promotes what already went
-/// live. Dot-named, so it is invisible to the manifest/asset machinery.
+/// promote so a later pass never re-promotes what already went live.
+/// Dot-named, so it is invisible to the manifest/asset machinery.
 const PROMOTED_MARKER: &str = ".promoted";
 
-/// One pending candidate as the panel shows it.
+/// One pending candidate, as tracked across background passes.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub cand: Candidate,
@@ -95,7 +90,7 @@ pub fn log_line(s: &str) {
 }
 
 /// The startup scan: on a real ThinDom0, log what's already pending before
-/// the operator even opens the panel. A no-op anywhere the dom0 marker is
+/// the first background pass runs. A no-op anywhere the dom0 marker is
 /// absent. Used to also mount+scan the guest's outbox first; the ssh-push
 /// transport (ruling 943edd00) writes directly into pending, and the
 /// outbox transport itself retired (ruling 4f6f4ab1), so there is nothing
@@ -111,25 +106,39 @@ pub fn startup_scan() {
     ));
 }
 
-/// Refresh + list pending. Used to also mount the guest's outbox and scan
-/// it for newly-committed candidates first (see module docs) — that
-/// transport is retired, so this is now just a re-read; kept as the [S]
-/// panel's manual "scan" verb for the rare case something else wrote into
-/// pending between background passes.
-pub fn scan_and_list() -> (Vec<Entry>, Vec<String>) {
-    (list_pending(), Vec::new())
+/// Pending entries that still need to be watched, split by WHY — a
+/// combined count can't tell "needs your seal" apart from "already
+/// signed, wait a few seconds" (Ra XXXI catch, 2026-07-21: B2's first cut
+/// used one count for both and the guidance band told the operator their
+/// candidate was UNSIGNED — and to re-seal it, an unwanted YubiKey touch —
+/// for up to `STAGING_PASS_INTERVAL` after every ordinary, successful
+/// seal). `unsigned` is blocked on the guest signing it — post-collapse
+/// (ruling 875f4b8b) this is an ANOMALY, since `seal` normally pushes and
+/// signs atomically. `signed_pending` is the NORMAL wait between a
+/// successful seal and the next background pass finishing the promote —
+/// non-alarming, needs nothing from the operator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingAttention {
+    pub unsigned: usize,
+    pub signed_pending: usize,
 }
 
-/// How many pending entries still need the OPERATOR's attention, not just
-/// time: everything that hasn't gone live yet. Once `auto_pass` promotes a
-/// signed candidate it drops out of this count; what's left is either
-/// unsigned (blocked on the guest signing it) or signed-but-not-yet-
-/// promoted (the next background pass finishes it without help). Either
-/// way the cockpit's [S] hint should stand out until this hits zero — a
-/// pure function over the same `Entry` list the panel already renders, so
-/// it's unit-testable without a fixture outbox.
-pub fn pending_attention_count(entries: &[Entry]) -> usize {
-    entries.iter().filter(|e| !e.promoted).count()
+/// Split `entries` into [`PendingAttention`]'s two counts. A pure function
+/// over the same `Entry` list `auto_pass` builds, so it's unit-testable
+/// without a fixture pending dir.
+pub fn pending_attention(entries: &[Entry]) -> PendingAttention {
+    let mut out = PendingAttention::default();
+    for e in entries {
+        if e.promoted {
+            continue;
+        }
+        if e.has_sig {
+            out.signed_pending += 1;
+        } else {
+            out.unsigned += 1;
+        }
+    }
+    out
 }
 
 /// Pending candidates, stably ordered, with their signature presence.
@@ -169,9 +178,9 @@ fn candidate_staged_at(id: &str) -> Option<u64> {
 
 /// Format a Unix timestamp as `YYYY-MM-DD HH:MM:SS` (UTC), down to the
 /// second — the bar the operator set: two candidates staged seconds apart
-/// must be visually distinguishable in the [S] list. No `chrono`/`time`
-/// dependency for one string: a small proleptic-Gregorian civil-date
-/// algorithm (Howard Hinnant's `civil_from_days`) instead.
+/// must be visually distinguishable. No `chrono`/`time` dependency for one
+/// string: a small proleptic-Gregorian civil-date algorithm (Howard
+/// Hinnant's `civil_from_days`) instead.
 pub fn format_epoch_secs(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -198,18 +207,22 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// Verify + promote one candidate. Returns the note for the panel (also
-/// logged) and whether the promote actually happened. Fail-closed at
-/// every branch except a verified signature.
-pub fn authorize_entry(id: &str) -> (String, bool) {
+/// Verify + promote one candidate. Returns the log note, whether the
+/// promote actually happened, and — ONLY on a genuine cryptographic
+/// refusal (a bad or forged signature; distinct from "not signed yet" or
+/// "trust root empty", neither of which is an alarm) — the reason, so
+/// `auto_pass` can raise the guidance-band refused banner without parsing
+/// English back out of the log line. Fail-closed at every branch except a
+/// verified signature.
+pub fn authorize_entry(id: &str) -> (String, bool, Option<String>) {
     // Already promoted: verifying again would only fail on the trimmed
     // assets and read as a scary REFUSED for a candidate that already
     // went live.
     if Path::new(PENDING_ROOT).join(id).join(PROMOTED_MARKER).is_file() {
-        return (format!("{id}: already promoted — the next boot runs it"), false);
+        return (format!("{id}: already promoted — the next boot runs it"), false, None);
     }
     let sig = Path::new(PENDING_ROOT).join(id).join(SIG);
-    let (note, promoted) = if !sig.is_file() {
+    let (note, promoted, refused) = if !sig.is_file() {
         (
             format!(
                 "{id}: no signature — sign the staged SHA256SUMS under the \
@@ -217,12 +230,14 @@ pub fn authorize_entry(id: &str) -> (String, bool) {
                 sig.display()
             ),
             false,
+            None,
         )
     } else {
         match staging().authorize(id, &sig, Path::new(ALLOWED_SIGNERS)) {
             Ok(Verdict::Verified { signer }) => (
                 format!("{id}: AUTHORIZED — promoted to {LIVE_ROOT} ({signer})"),
                 true,
+                None,
             ),
             Ok(Verdict::NoSignersPinned) => (
                 format!(
@@ -230,15 +245,19 @@ pub fn authorize_entry(id: &str) -> (String, bool) {
                      nothing promoted"
                 ),
                 false,
+                None,
             ),
-            Err(e) => (format!("{id}: REFUSED — {e}"), false),
+            Err(e) => {
+                let reason = e.to_string();
+                (format!("{id}: REFUSED — {reason}"), false, Some(reason))
+            }
         }
     };
     if promoted {
         mark_promoted(id);
     }
     log_line(&note);
-    (note, promoted)
+    (note, promoted, refused)
 }
 
 fn mark_promoted(id: &str) {
@@ -254,13 +273,21 @@ fn mark_promoted(id: &str) {
 /// What one background staging pass did.
 #[derive(Debug, Default)]
 pub struct AutoPass {
-    /// Panel-worthy notes (new stagings, refusals, promotes). Empty on the
+    /// Log-worthy notes (new stagings, refusals, promotes). Empty on the
     /// overwhelmingly common nothing-happened pass — and only events are
     /// logged, because a 20s-cadence "nothing happened" line would turn
     /// staging.log into the next unrotated console log.
     pub notes: Vec<String>,
-    /// A candidate that went live THIS pass — the banner + toast trigger.
+    /// A candidate that went live THIS pass — the promoted-banner + toast
+    /// trigger.
     pub promoted: Option<String>,
+    /// A candidate whose signature was cryptographically REFUSED this
+    /// pass — `(id, reason)`, the refused-banner + toast trigger. Only a
+    /// genuine `Err` from `authorize_entry` sets this; "not signed yet"
+    /// and "trust root empty" are not refusals. If more than one refusal
+    /// happens in a single pass this holds the last — the same
+    /// last-one-wins simplification `promoted` already makes.
+    pub refused: Option<(String, String)>,
 }
 
 /// The background pass that makes the operator's signature the LAST human
@@ -269,10 +296,11 @@ pub struct AutoPass {
 /// arrived — dropbear courier (the ssh-push transport writes straight into
 /// pending, ruling 943edd00) or a hand-dropped sidecar alike. The
 /// signature IS the authorization (trust posture 5e83f0b6: the hardware
-/// key gates what boots, a keypress gates nothing) — [a] remains as the
-/// manual path, this just stops demanding it. Used to also mount + rescan
-/// the guest's outbox first; that transport retired (ruling 4f6f4ab1), so
-/// there is nothing left to ingest here beyond what's already pending.
+/// key gates what boots, a keypress gates nothing) — there is no manual
+/// path anymore (the `[S]` panel's `[a]` key retired with it, ruling
+/// 4f6f4ab1); this pass is the only promoter left. Used to also mount +
+/// rescan the guest's outbox first; that transport retired too, so there
+/// is nothing left to ingest here beyond what's already pending.
 ///
 /// `attempted` remembers signatures that already failed verification
 /// (keyed by candidate id, valued by a hash of the sig bytes) so a bad
@@ -309,12 +337,15 @@ pub fn auto_pass(attempted: &mut std::collections::HashMap<String, u64>) -> Auto
             continue;
         }
 
-        let (note, promoted) = authorize_entry(&id);
+        let (note, promoted, refused) = authorize_entry(&id);
         out.notes.push(note);
         if promoted {
             out.promoted = Some(id);
         } else {
-            attempted.insert(id, sig_fp);
+            attempted.insert(id.clone(), sig_fp);
+            if let Some(reason) = refused {
+                out.refused = Some((id, reason));
+            }
         }
     }
     out
@@ -327,128 +358,6 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
-}
-
-/// Drop one pending candidate.
-pub fn reject_entry(id: &str) -> String {
-    let note = match staging().reject(id) {
-        Ok(()) => format!("{id}: rejected — removed from pending"),
-        Err(e) => format!("{id}: reject failed — {e}"),
-    };
-    log_line(&note);
-    note
-}
-
-/// The panel overlay. Follows the host-resources overlay shape: centered,
-/// cleared, bordered paragraph over the Normal body.
-pub fn render(f: &mut Frame, area: Rect, entries: &[Entry], notes: &[String], selected: usize) {
-    let w = area.width.min(96);
-    let h = area.height.min(30);
-    let overlay = centered_rect_abs(w, h, area);
-    f.render_widget(Clear, overlay);
-
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            " guest-built boot assets awaiting your authorization",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        )),
-        Line::raw(""),
-    ];
-
-    if entries.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  none pending — push a candidate with `rotten-apple submit`",
-            dim,
-        )));
-    }
-    // Window the list around the selection. Rendering every entry made the
-    // selected row scroll below the fold once a few candidates existed —
-    // unreachable, the same class of bug as the un-scrollable overlays
-    // (operator report 2026-07-20). Mirrors net_panel's windowing.
-    const LIST_ROWS: usize = 8;
-    let visible = LIST_ROWS.min(entries.len().max(1));
-    let top = selected.saturating_sub(visible.saturating_sub(1));
-    if top > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("  ↑ {top} more above"), dim)));
-    }
-    for (i, e) in entries.iter().enumerate().skip(top).take(visible) {
-        let marker = if i == selected { "▸ " } else { "  " };
-        let sig_span = if e.promoted {
-            Span::styled(
-                "promoted ✓",
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-            )
-        } else if e.has_sig {
-            Span::styled("signed", Style::default().fg(Color::Green))
-        } else {
-            Span::styled("no signature", dim)
-        };
-        // Down to the second — same-looking candidates staged seconds
-        // apart must be tellable apart (operator ask, 2026-07-21).
-        let staged = e.staged_at.map(format_epoch_secs)
-            .unwrap_or_else(|| "unknown stage time".to_string());
-        let row = format!(
-            "{marker}{}  {:<14} {} asset(s)  {staged}  ",
-            e.cand.id,
-            e.cand.kind,
-            e.cand.assets.len()
-        );
-        let style = if i == selected {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(vec![Span::styled(row, style), sig_span]));
-    }
-    let shown_end = top + visible;
-    if entries.len() > shown_end {
-        lines.push(Line::from(Span::styled(
-            format!("  ↓ {} more below", entries.len() - shown_end), dim)));
-    }
-
-    if let Some(e) = entries.get(selected) {
-        lines.push(Line::raw(""));
-        for (name, hash) in &e.cand.assets {
-            lines.push(Line::from(Span::styled(
-                format!("      {name}  {}…", &hash[..16.min(hash.len())]),
-                dim,
-            )));
-        }
-        if e.promoted {
-            lines.push(Line::from(Span::styled(
-                "      live on the ESP — the next boot runs it".to_string(),
-                Style::default().fg(Color::Green),
-            )));
-        } else if !e.has_sig {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "      awaiting signature — in the guest: sudo rotten-apple seal \
-                     (pending/{}/{SIG})",
-                    e.cand.id
-                ),
-                Style::default().fg(Color::Yellow),
-            )));
-        }
-    }
-
-    if !notes.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(" recent:", dim)));
-        let start = notes.len().saturating_sub(6);
-        for n in &notes[start..] {
-            lines.push(Line::from(Span::styled(format!("  {n}"), dim)));
-        }
-    }
-
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" boot-asset staging (#20) ")
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
-    f.render_widget(p, overlay);
 }
 
 #[cfg(test)]
@@ -465,28 +374,32 @@ mod tests {
     }
 
     #[test]
-    fn pending_attention_counts_everything_not_yet_live() {
-        // Unsigned: blocked on the guest. Signed-not-promoted: will clear on
-        // its own next pass. Both still count — only `promoted` clears one.
+    fn pending_attention_splits_unsigned_from_signed_pending() {
+        // The split IS the fix: unsigned needs the operator (their seal),
+        // signed-pending needs nothing (the next pass finishes it) — a
+        // combined count can't tell those apart, which is exactly the bug
+        // Ra XXXI caught in the guidance band.
         let unsigned = entry("a", false, false);
         let signed_pending = entry("b", true, false);
         let promoted = entry("c", true, true);
-        assert_eq!(
-            pending_attention_count(&[unsigned, signed_pending, promoted]),
-            2,
-            "everything short of promoted still needs a look"
-        );
+        let att = pending_attention(&[unsigned, signed_pending, promoted]);
+        assert_eq!(att.unsigned, 1, "only the unsigned entry counts as unsigned");
+        assert_eq!(att.signed_pending, 1, "only the signed-not-yet-promoted entry counts here");
     }
 
     #[test]
     fn pending_attention_is_zero_when_all_promoted() {
         let all_live = [entry("a", true, true), entry("b", true, true)];
-        assert_eq!(pending_attention_count(&all_live), 0);
+        let att = pending_attention(&all_live);
+        assert_eq!(att.unsigned, 0);
+        assert_eq!(att.signed_pending, 0);
     }
 
     #[test]
     fn pending_attention_is_zero_on_an_empty_list() {
-        assert_eq!(pending_attention_count(&[]), 0);
+        let att = pending_attention(&[]);
+        assert_eq!(att.unsigned, 0);
+        assert_eq!(att.signed_pending, 0);
     }
 
     #[test]

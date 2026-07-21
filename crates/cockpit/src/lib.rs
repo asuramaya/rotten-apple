@@ -889,20 +889,18 @@ fn run_active(
                     format!("boot assets {id} verified + promoted — reboot when ready"),
                     ToastKind::Info));
             }
-            // A pass that did something refreshes an open staging panel.
-            if !pass.notes.is_empty()
-                && let Mode::StagingPanel { entries, notes, selected } = &mut state.mode
-            {
-                notes.extend(pass.notes);
-                *entries = staging_panel::list_pending();
-                *selected = (*selected).min(entries.len().saturating_sub(1));
+            if let Some((id, reason)) = &pass.refused {
+                state.staging_refused_banner = Some((id.clone(), reason.clone()));
+                state.toast = Some((Instant::now(),
+                    format!("boot assets {id} REFUSED — {reason}"),
+                    ToastKind::Error));
             }
-            // The [S] hint's attention count must track reality every pass,
-            // panel open or not — a promote or a fresh outbox arrival
-            // changes it either way (operator ask, 2026-07-21: [S] wasn't
+            // The guidance band's two pending cases must track reality
+            // every pass — a promote or a fresh pushed candidate changes
+            // either count (operator ask, 2026-07-21: nothing was
             // highlighted while a candidate was waiting on the operator).
-            state.staging_pending_count =
-                staging_panel::pending_attention_count(&staging_panel::list_pending());
+            state.staging_pending =
+                staging_panel::pending_attention(&staging_panel::list_pending());
         }
 
         terminal.draw(|f| render(f, &mut state))?;
@@ -2572,13 +2570,24 @@ struct State {
     /// A candidate promoted THIS boot — the status band shows it until
     /// the reboot that consumes it.
     staging_promoted_banner: Option<String>,
-    /// How many pending candidates still need the operator (unsigned, or
-    /// signed-but-not-yet-auto-promoted) — refreshed after every scan and
-    /// every background pass. The footer's [S] hint and the status band
-    /// use this to make "something is waiting on you" visible at a glance
-    /// instead of only discoverable by opening the panel (operator ask,
-    /// 2026-07-21: [S] wasn't highlighted when a candidate was waiting).
-    staging_pending_count: usize,
+    /// `(id, reason)` of a signature cryptographically REFUSED this boot —
+    /// outranks `staging_promoted_banner` (a fresh refusal is more urgent
+    /// than an old success): the status band checks this first and shows
+    /// it until the reboot that consumes it. The `attempted` map inside
+    /// `auto_pass` already stops a permanently-bad signature from
+    /// re-triggering this every pass.
+    staging_refused_banner: Option<(String, String)>,
+    /// Pending candidates split by why they still need watching —
+    /// unsigned (an ANOMALY post-collapse, ruling 875f4b8b, since `seal`
+    /// normally pushes and signs atomically) vs signed-but-not-yet-
+    /// promoted (the NORMAL wait between a successful seal and the next
+    /// background pass). Refreshed after every background pass. The
+    /// guidance band renders these as two different truths — an alarm
+    /// for the first, nothing for the second (Ra XXXI catch, 2026-07-21:
+    /// a single combined count told the operator "UNSIGNED" — and to
+    /// re-seal, an unwanted touch — for up to `STAGING_PASS_INTERVAL`
+    /// after every ordinary successful seal).
+    staging_pending: staging_panel::PendingAttention,
 }
 
 // ---------------------------------------------------------------------------
@@ -2738,14 +2747,6 @@ enum Mode {
     /// the user confirms — i.e. the opposite of `state.boot_mode`.
     #[allow(clippy::enum_variant_names)]
     ConfirmBootMode { target: BootMode },
-    /// `[S]taging — pending guest-built boot-asset candidates (#20).
-    /// Opened with a fresh outbox scan; [a] authorizes the selected
-    /// candidate (signature-gated promote), [r] rejects, [S] rescans.
-    StagingPanel {
-        entries: Vec<staging_panel::Entry>,
-        notes: Vec<String>,
-        selected: usize,
-    },
     /// `[N]`etwork — dom0 WiFi: scan, join (on-screen PSK entry), renew
     /// lease, wpa.log tail. Joins persist via wpa_cli save_config to the
     /// STATE-VOLUME conf /init started wpa_supplicant with — no re-lift.
@@ -3006,14 +3007,13 @@ impl State {
         // Build-from-inside (#20): ingest whatever the guest left in the
         // outbox before the first frame. Gated on the dom0 marker inside —
         // a no-op on a dev box; ~ms on a real ThinDom0. Results land in
-        // staging.log (what the sim's STAGING-VERIFY greps) and the [S]
-        // panel shows them on demand.
+        // staging.log (what the sim's STAGING-VERIFY greps).
         staging_panel::startup_scan();
-        // The startup scan just committed whatever was pending — count it
-        // now so the very first frame can already light up [S] instead of
-        // waiting for the first background pass.
-        let staging_pending_count =
-            staging_panel::pending_attention_count(&staging_panel::list_pending());
+        // The startup scan just committed whatever was pending — split it
+        // now so the very first frame can already show the guidance band's
+        // pending cases instead of waiting for the first background pass.
+        let staging_pending =
+            staging_panel::pending_attention(&staging_panel::list_pending());
         // First-run welcome: shown once per user account. The marker file
         // is checked here so a fresh launch on a new login lands on the
         // welcome overlay; subsequent launches skip straight to Normal.
@@ -3078,7 +3078,8 @@ impl State {
             staging_next_pass: Instant::now() + std::time::Duration::from_secs(15),
             staging_attempted: std::collections::HashMap::new(),
             staging_promoted_banner: None,
-            staging_pending_count,
+            staging_refused_banner: None,
+            staging_pending,
         }
     }
 
@@ -3215,94 +3216,6 @@ impl State {
                         Some(Cmd::Stop { handle: h, force: true })
                     }
                     _ => { self.mode = Mode::Normal; None }
-                }
-            }
-            Mode::StagingPanel { entries, notes, selected } => {
-                // Case-insensitive action keys (root cause of "the panel
-                // doesn't respond," operator report 2026-07-21): on this
-                // console a/x/etc. can arrive as A/X — Caps Lock, or a
-                // Shift left held from the Super+Shift+Esc chord. Arrows
-                // still navigated (KeyCode::Up/Down aren't letters), which
-                // is why nav looked fine while the letter-only actions
-                // silently did nothing. Fold letters to lowercase before
-                // matching; nothing in this panel is typed text (that's
-                // the PSK entry sub-mode below, which must stay untouched),
-                // so folding case here can't lose information.
-                let k_code = match k.code {
-                    KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
-                    other => other,
-                };
-                match k_code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if *selected > 0 { *selected -= 1; }
-                        None
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if *selected + 1 < entries.len() { *selected += 1; }
-                        None
-                    }
-                    KeyCode::PageUp | KeyCode::Char('u') => {
-                        *selected = selected.saturating_sub(10);
-                        None
-                    }
-                    KeyCode::PageDown | KeyCode::Char('d') => {
-                        if !entries.is_empty() {
-                            *selected = (*selected + 10).min(entries.len() - 1);
-                        }
-                        None
-                    }
-                    // 'S'/'R' fold to 's'/'r' above — both cases of both
-                    // letters rescan.
-                    KeyCode::Char('s') | KeyCode::Char('r') => {
-                        // Rescan the outbox (blocking; mount+scan+umount is
-                        // fast, and this is an explicit operator act). `r`
-                        // means rescan/refresh EVERYWHERE in the cockpit —
-                        // it used to mean reject here, which primed muscle
-                        // memory to drop a candidate (keymap audit,
-                        // UX ruling 6c0b168c).
-                        let (entries, notes) = staging_panel::scan_and_list();
-                        self.staging_pending_count =
-                            staging_panel::pending_attention_count(&entries);
-                        self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
-                        None
-                    }
-                    // 'A' folds to 'a' above.
-                    KeyCode::Char('a') => {
-                        // Authorize: verify the candidate's signature against
-                        // the baked trust root, promote on success. All the
-                        // trust logic lives in staging_panel/rotten-apple-
-                        // staging; this arm only refreshes the view.
-                        if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
-                            let mut notes = std::mem::take(notes);
-                            let (note, promoted) = staging_panel::authorize_entry(&id);
-                            notes.push(note);
-                            if promoted {
-                                self.staging_promoted_banner = Some(id);
-                            }
-                            let entries = staging_panel::list_pending();
-                            self.staging_pending_count =
-                                staging_panel::pending_attention_count(&entries);
-                            let selected = (*selected).min(entries.len().saturating_sub(1));
-                            self.mode = Mode::StagingPanel { entries, notes, selected };
-                        }
-                        None
-                    }
-                    // Destructive lives on `x`, matching the domain list's
-                    // shut-down family — never on a key that means
-                    // refresh elsewhere. 'X' folds to 'x' above.
-                    KeyCode::Char('x') => {
-                        if let Some(id) = entries.get(*selected).map(|e| e.cand.id.clone()) {
-                            let mut notes = std::mem::take(notes);
-                            notes.push(staging_panel::reject_entry(&id));
-                            let entries = staging_panel::list_pending();
-                            self.staging_pending_count =
-                                staging_panel::pending_attention_count(&entries);
-                            let selected = (*selected).min(entries.len().saturating_sub(1));
-                            self.mode = Mode::StagingPanel { entries, notes, selected };
-                        }
-                        None
-                    }
-                    _ => None,
                 }
             }
             Mode::NetworkPanel { nets, notes, selected, psk } => {
@@ -3622,21 +3535,26 @@ impl State {
             self.should_quit = true;
             return None;
         }
-        // Case-insensitive action keys — same root cause as the StagingPanel
-        // fix above: Caps Lock (or a Shift left held from the Super+Shift+Esc
-        // chord) can deliver 'A' when the operator pressed 'a'. Every key
-        // below whose OTHER case is unbound now accepts both.
+        // Case-insensitive action keys (operator report 2026-07-21: a key
+        // "doesn't respond" because Caps Lock, or a Shift left held from
+        // the Super+Shift+Esc chord, delivers 'A' when the operator
+        // pressed 'a'). Every key below whose OTHER case is unbound now
+        // accepts both.
         //
-        // Five pairs are deliberately left alone: their two cases are
+        // Four pairs are deliberately left alone: their two cases are
         // already different, intentional actions, so folding them would
         // silently swap features instead of fixing an input glitch —
-        // 's'tart vs 'S'taging, 'x' shut-down vs 'X' force-kill,
-        // page-'d'own vs 'D'esktop-on-panel, i'n'stance-wizard vs
-        // 'N'etwork panel, 'b'alloon vs 'B'oot-mode toggle. A stuck Caps
-        // Lock still reaches the "wrong" one of each pair correctly (just
-        // not the one intended) rather than silently doing nothing, and
-        // the two destructive members of these pairs (X, and B's own
-        // confirm) sit behind a confirm screen regardless.
+        // 'x' shut-down vs 'X' force-kill, page-'d'own vs
+        // 'D'esktop-on-panel, i'n'stance-wizard vs 'N'etwork panel,
+        // 'b'alloon vs 'B'oot-mode toggle. A stuck Caps Lock still reaches
+        // the "wrong" one of each pair correctly (just not the one
+        // intended) rather than silently doing nothing, and the two
+        // destructive members of these pairs (X, and B's own confirm) sit
+        // behind a confirm screen regardless. ('s'tart vs 'S'taging used
+        // to be a fifth such pair; 'S' is unbound now that B2 retired the
+        // staging panel, ruling 4f6f4ab1 — folding 's' in is a fine future
+        // nit, left alone here to keep this patch a retirement, not a new
+        // feature.)
         match k.code {
             // ENTER — the one key a person should be able to press without
             // reading anything. Always does the useful thing for where you
@@ -3684,8 +3602,8 @@ impl State {
             KeyCode::PageUp   | KeyCode::Char('u') | KeyCode::Char('U') => {
                 self.move_selection(-10); None
             }
-            // 's' has no uppercase alias — 'S' is Staging, a different
-            // deliberate action (see the comment above).
+            // 's' has no uppercase alias; see the comment above — 'S' is
+            // simply unbound now, not a different deliberate action.
             KeyCode::Char('s') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
@@ -3839,16 +3757,6 @@ impl State {
             }
             KeyCode::Char('P') | KeyCode::Char('p') => {
                 self.mode = Mode::ConfirmPromote;
-                None
-            }
-            // No lowercase alias — 's' is Start, a different deliberate
-            // action (see the comment above).
-            KeyCode::Char('S') => {
-                // Boot-asset staging (#20): scan the guest's outbox, then
-                // open the panel over whatever pending candidates exist.
-                let (entries, notes) = staging_panel::scan_and_list();
-                self.staging_pending_count = staging_panel::pending_attention_count(&entries);
-                self.mode = Mode::StagingPanel { entries, notes, selected: 0 };
                 None
             }
             // No lowercase alias — 'n' is the instance wizard, a different
@@ -4120,8 +4028,6 @@ fn render(f: &mut Frame, state: &mut State) {
             f, area, id_input, known_bases, *base_idx,
             memory_options, *memory_idx, vcpu_options, *vcpu_idx, *focus,
         ),
-        Mode::StagingPanel { entries, notes, selected } =>
-            staging_panel::render(f, area, entries, notes, *selected),
         Mode::NetworkPanel { nets, notes, selected, psk } =>
             net_panel::render(f, area, nets, notes, *selected, psk.as_ref(),
                               net_line(state)),
@@ -4479,6 +4385,24 @@ fn guidance(state: &State) -> Guidance {
             tone: GuidanceTone::Working,
         };
     }
+    // A signed candidate's signature was cryptographically REFUSED this
+    // boot — checked BEFORE the promoted banner below: a fresh refusal
+    // outranks an old success, because the operator must know a build
+    // they think is queued will NOT boot even if a different (or earlier)
+    // one already went live cleanly. Cleared only by reboot, same as the
+    // promoted banner — the `attempted` map inside `auto_pass` already
+    // stops a permanently-bad signature from re-raising this every pass.
+    if let Some((id, reason)) = &state.staging_refused_banner {
+        return Guidance {
+            headline: format!("{id} was REFUSED — it will NOT boot."),
+            action: Some("push a corrected, signed candidate to replace it".into()),
+            detail: Some(format!(
+                "{reason} — the live boot assets are untouched; the [!] \
+                 break-glass shell can inspect pending if you need to look"
+            )),
+            tone: GuidanceTone::Problem,
+        };
+    }
     // New boot assets went live this session: the one fact that outranks
     // guest narration, because the machine the operator is looking at is
     // no longer the machine the next boot runs. Cleared only by that boot.
@@ -4488,27 +4412,43 @@ fn guidance(state: &State) -> Guidance {
             action: Some("reboot when ready — the next boot runs them".into()),
             detail: Some("signature verified against the pinned master keys; \
                           the recovery entry and bare-metal Ubuntu remain \
-                          untouched ([S] shows the candidate)".into()),
+                          untouched".into()),
             tone: GuidanceTone::Ready,
         };
     }
     // The BEFORE-promote twin of the banner above: a candidate is staged
-    // and waiting on the operator (unsigned — blocked on a seal in the
-    // guest — or signed and about to auto-promote within the backoff
-    // window). Named here, not just in the footer's [S] hint, because the
-    // band is the one place a person is guaranteed to look; the hint alone
-    // wasn't enough (operator ask, 2026-07-21: [S] wasn't highlighted when
-    // a candidate was waiting).
-    if state.staging_pending_count > 0 {
-        let n = state.staging_pending_count;
+    // and waiting, unsigned. Post-collapse (ruling 875f4b8b, `seal` pushes
+    // and signs atomically) this is an ANOMALY, not a normal waypoint — it
+    // means a seal was interrupted or deliberately courier-split. Named
+    // here rather than behind a key, because the band is the one place a
+    // person is guaranteed to look (operator ask, 2026-07-21: nothing was
+    // highlighted when a candidate was waiting).
+    if state.staging_pending.unsigned > 0 {
+        let n = state.staging_pending.unsigned;
         let plural = if n == 1 { "" } else { "s" };
         return Guidance {
-            headline: format!("{n} boot-asset candidate{plural} awaiting you — press [S]."),
-            action: Some("press [S] to review".into()),
-            detail: Some("unsigned candidates wait on a seal in the guest; \
-                          signed ones promote on their own within a minute — \
-                          [S] then [a] promotes immediately if you don't \
-                          want to wait".into()),
+            headline: format!("{n} boot-asset candidate{plural} pushed but UNSIGNED."),
+            action: Some("re-run seal — it signs and pushes in one step".into()),
+            detail: Some("a `seal` normally signs the instant it pushes; this \
+                          usually means one was interrupted mid-ceremony or \
+                          deliberately courier-split — it promotes itself the \
+                          moment a valid signature lands, no other action \
+                          needed".into()),
+            tone: GuidanceTone::Working,
+        };
+    }
+    // The NORMAL wait, distinct from the anomaly above: signed and
+    // queued, promoting on its own within the next background pass. This
+    // must NEVER ask for a touch (Ra XXXI catch, 2026-07-21: a combined
+    // count used to say "UNSIGNED" here too, for up to
+    // `STAGING_PASS_INTERVAL` after every ordinary successful seal, and
+    // told the operator to redo a YubiKey ceremony they did not need).
+    if state.staging_pending.signed_pending > 0 {
+        return Guidance {
+            headline: "Signed boot assets queued — promoting shortly.".into(),
+            action: None,
+            detail: Some("signature already verified; the next background \
+                          pass makes it live — nothing to do".into()),
             tone: GuidanceTone::Working,
         };
     }
@@ -5070,13 +5010,6 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Enter", " create + start");
             push(&mut primary, "Esc", " cancel");
         }
-        Mode::StagingPanel { .. } => {
-            push(&mut primary, "↑/↓", " select");
-            push(&mut primary, "a", "uthorize (verify + promote)");
-            push(&mut primary, "x", " reject");
-            push(&mut primary, "r", " rescan outbox");
-            push(&mut primary, "Esc", " close");
-        }
         Mode::NetworkPanel { psk, .. } => {
             if psk.is_some() {
                 push(&mut primary, "Enter", " join");
@@ -5145,20 +5078,10 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             dim_push(&mut secondary, "n", "ew guest");
             dim_push(&mut secondary, "N", "etwork/WiFi");
             dim_push(&mut secondary, "H", "ost info");
-            // [S] must stand out when a candidate is waiting on the
-            // operator — otherwise it's indistinguishable from the rest of
-            // this dim row and there is no at-a-glance sign anything needs
-            // pressing (operator ask, 2026-07-21). Normal (dim) once the
-            // count is back to zero.
-            if state.staging_pending_count > 0 {
-                if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
-                secondary.push(Span::styled(
-                    format!("[S]taging ({})", state.staging_pending_count),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                dim_push(&mut secondary, "S", "taging");
-            }
+            // No footer hint for boot-asset staging (B2, ruling 4f6f4ab1):
+            // the guidance band above already raises every state that
+            // matters (promoted / refused / pushed-but-unsigned) without a
+            // key to press or a panel to open.
             dim_push(&mut secondary, "r", "efresh");
             dim_push(&mut secondary, "q", "uit");
             if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
@@ -5372,7 +5295,6 @@ fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
         key("n", "create a new guest"),
         key("H", "what hardware this host has, and who's using it"),
         key("N", "WiFi — scan, join a network, renew the lease (dom0 radio)"),
-        key("S", "guest-built boot assets awaiting your authorization"),
         key("r", "refresh — r always means refresh/rescan, everywhere"),
         key("u d", "page long lists (no PgUp/PgDn needed)"),
         key("Esc", "back out of any panel or prompt"),
@@ -6112,6 +6034,88 @@ mod tests {
         assert!(g.headline.contains("Xen isn't answering"));
     }
 
+    // -----------------------------------------------------------------
+    // B2 (2026-07-21, ruling 4f6f4ab1): the [S] staging panel retired, its
+    // three cases moved into the guidance band. These pin the band's
+    // behavior directly since there is no panel left to exercise through
+    // a fixture — the band IS the UI now.
+
+    #[test]
+    fn refused_banner_outranks_an_old_promoted_banner() {
+        // A fresh refusal must win even if a DIFFERENT (or earlier)
+        // candidate already promoted cleanly this boot — the operator
+        // must not be reassured by stale good news while a build they
+        // think is queued will not boot.
+        let mut s = state_with(vec![]);
+        s.staging_promoted_banner = Some("aaaa1111".into());
+        s.staging_refused_banner = Some(("bbbb2222".into(), "signature verify failed".into()));
+        let g = guidance(&s);
+        assert_eq!(g.tone, GuidanceTone::Problem);
+        assert!(g.headline.contains("bbbb2222"), "headline: {}", g.headline);
+        assert!(g.headline.contains("REFUSED"), "headline: {}", g.headline);
+        assert!(!g.headline.contains("aaaa1111"),
+                "the stale promoted id must not leak into the refused headline");
+    }
+
+    #[test]
+    fn refused_banner_names_the_id_and_carries_the_reason() {
+        let mut s = state_with(vec![]);
+        s.staging_refused_banner =
+            Some(("cccc3333".into(), "no signer in allowed_signers".into()));
+        let g = guidance(&s);
+        assert!(g.headline.contains("cccc3333"));
+        assert!(g.headline.contains("will NOT boot"));
+        let detail = g.detail.expect("a refusal must explain itself");
+        assert!(detail.contains("no signer in allowed_signers"), "detail: {detail}");
+    }
+
+    #[test]
+    fn promoted_banner_no_longer_points_at_a_deleted_panel() {
+        // Regression guard: this banner's detail used to say "([S] shows
+        // the candidate)" — B2 deleted [S] entirely, so that text must be
+        // gone too, not just the key it referred to.
+        let mut s = state_with(vec![]);
+        s.staging_promoted_banner = Some("dddd4444".into());
+        let g = guidance(&s);
+        assert_eq!(g.tone, GuidanceTone::Ready);
+        assert!(g.headline.contains("dddd4444"));
+        let detail = g.detail.unwrap_or_default();
+        assert!(!detail.contains("[S]"), "detail must not reference the deleted panel: {detail}");
+    }
+
+    #[test]
+    fn unsigned_pending_reads_as_an_anomaly_not_a_waypoint() {
+        // Post-collapse (Part A, ruling 875f4b8b) `seal` pushes and signs
+        // atomically, so a pushed-but-unsigned candidate is no longer a
+        // normal thing to wait on — the band must say so, and must not
+        // send the operator to a key ([S]) that no longer exists.
+        let mut s = state_with(vec![]);
+        s.staging_pending = staging_panel::PendingAttention { unsigned: 1, signed_pending: 0 };
+        let g = guidance(&s);
+        assert_eq!(g.tone, GuidanceTone::Working);
+        assert!(g.headline.contains("UNSIGNED"), "headline: {}", g.headline);
+        assert!(!g.headline.contains("[S]"), "headline: {}", g.headline);
+        let action = g.action.unwrap_or_default();
+        assert!(action.contains("seal"), "action: {action}");
+    }
+
+    #[test]
+    fn signed_pending_candidate_never_asks_for_another_touch() {
+        // Ra XXXI catch, 2026-07-21: B2's first cut drove this off a
+        // single combined count, so the band said "UNSIGNED" — and told
+        // the operator to re-run seal, an unwanted YubiKey touch — for up
+        // to STAGING_PASS_INTERVAL after EVERY ordinary successful seal
+        // (seal signs atomically; a signed-but-not-yet-promoted candidate
+        // is the normal post-seal wait, not an anomaly). This is the
+        // regression guard: it must never come back.
+        let mut s = state_with(vec![]);
+        s.staging_pending = staging_panel::PendingAttention { unsigned: 0, signed_pending: 1 };
+        let g = guidance(&s);
+        assert!(!g.headline.contains("UNSIGNED"), "headline: {}", g.headline);
+        let action = g.action.unwrap_or_default();
+        assert!(!action.contains("seal"), "must never ask for another touch: {action}");
+    }
+
     #[test]
     fn humanize_error_explains_inval_and_keeps_the_raw_text() {
         let raw = "create_guest user-desktop: BackendInternal: \
@@ -6562,63 +6566,6 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         assert_eq!(handle_to_domid(&GuestHandle("0".into())), Some(0));
         assert_eq!(handle_to_domid(&GuestHandle("123".into())), Some(123));
         assert_eq!(handle_to_domid(&GuestHandle("ubuntu".into())), None);
-    }
-
-    // -----------------------------------------------------------------
-    // StagingPanel — case-insensitive action keys (operator report
-    // 2026-07-21: [a]/[x] looked dead because Caps Lock/stuck-Shift was
-    // delivering 'A'/'X'). Nav ('j'/'k') is the pure in-memory arm of the
-    // fix — unlike authorize/reject/rescan it never touches the outbox or
-    // the pending-candidate filesystem, so it's the exercise-through-
-    // handle_key path that doesn't need a staging fixture to stay a unit
-    // test. It runs through the exact same `k_code` fold every other
-    // action arm in that match uses, so it stands in for all of them.
-    fn fake_entry(id: &str) -> staging_panel::Entry {
-        staging_panel::Entry {
-            cand: rotten_apple_staging::Candidate {
-                id: id.into(),
-                kind: "dom0-core".into(),
-                assets: Vec::new(),
-            },
-            has_sig: false,
-            promoted: false,
-            staged_at: None,
-        }
-    }
-
-    fn staging_state(selected: usize) -> State {
-        let mut s = State::new(CockpitConfig::default());
-        s.autostart_deadline = None; // else handle_key's autostart guard eats the keypress
-        s.mode = Mode::StagingPanel {
-            entries: vec![fake_entry("aaaa1111"), fake_entry("bbbb2222")],
-            notes: Vec::new(),
-            selected,
-        };
-        s
-    }
-
-    #[test]
-    fn staging_panel_nav_responds_to_uppercase_jk() {
-        // Lowercase already worked; this is the bug — Caps Lock delivers
-        // 'J'/'K' and the old match (Char('j') / Char('k') only) dropped
-        // them silently, which read as "the panel doesn't respond".
-        let mut s = staging_state(0);
-        s.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE));
-        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
-        assert_eq!(*selected, 1, "'J' must navigate exactly like 'j'");
-
-        s.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::NONE));
-        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
-        assert_eq!(*selected, 0, "'K' must navigate exactly like 'k'");
-    }
-
-    #[test]
-    fn staging_panel_lowercase_nav_still_works() {
-        // Pin the pre-fix behavior so the fold can't regress it.
-        let mut s = staging_state(0);
-        s.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        let Mode::StagingPanel { selected, .. } = &s.mode else { panic!("mode changed") };
-        assert_eq!(*selected, 1);
     }
 
     // -----------------------------------------------------------------

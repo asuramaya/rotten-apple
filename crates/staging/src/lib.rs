@@ -479,7 +479,7 @@ fn short_id(sums: &str) -> String {
 }
 
 /// Stream a file through SHA-256 (boot images are ~100 MB — never buffer whole).
-fn sha256_file(p: &Path) -> Result<String, StageError> {
+pub fn sha256_file(p: &Path) -> Result<String, StageError> {
     let mut f = std::fs::File::open(p).map_err(StageError::Io)?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];

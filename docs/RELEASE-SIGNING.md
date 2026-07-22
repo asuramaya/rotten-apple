@@ -82,12 +82,29 @@ the baked trust root (`/etc/rotten-apple/allowed_signers`), and the signature
 travels as a courier sidecar. The key never enters a guest:
 
 ```sh
-# EVERYDAY FLOW — the guest can reach the master key too (usbip-exported
-# from dom0): one command assembles the candidate, pushes it straight
-# into dom0's pending area over ssh (ruling 943edd00 — no shared outbox
-# block device, dom0 is the single writer of its own pending), signs the
-# SHA256SUMS it just computed, and pushes the signature (ruling 875f4b8b
-# collapsed the prior submit+seal two-step into this one rune):
+# EVERYDAY FLOW, dom0-core (2026-07-22): build-dom0 writes a receipt
+# naming exactly what it built — its path, hash, and kind — so zero-arg
+# seal reads that instead of asking you to retype the path it just
+# printed. One command, one touch, for the ordinary dev loop:
+rotten-apple build-dom0                  # writes the receipt when it's done
+rotten-apple seal -n 4                   # PIN + touch; reads the receipt
+#   prints "sealing initrd.cpio.gz  built HH:MM:SS  <hash>…" as
+#   confirmation, then pushes + signs exactly what was just built.
+#   Refuses (loudly, and says why) if the file changed since the build,
+#   or if that exact candidate is already promoted on dom0 — re-sealing
+#   an old build can't happen by accident.
+#   Recovery: if a push landed on dom0 but signing didn't (the touch
+#   failed, or was interrupted), `rotten-apple seal --pending` signs
+#   whatever's already pending-and-unsigned there instead.
+
+# EVERYDAY FLOW, other kinds (no build-dom0 receipt exists for these —
+# an installer build, an update artifact, anything not dom0-core): name
+# the assets explicitly. One command assembles the candidate, pushes it
+# straight into dom0's pending area over ssh (ruling 943edd00 — no
+# shared outbox block device, dom0 is the single writer of its own
+# pending), signs the SHA256SUMS it just computed, and pushes the
+# signature (ruling 875f4b8b collapsed the prior submit+seal two-step
+# into this one rune):
 rotten-apple seal dist/* --kind boot-assets --label mybuild
 #   PIN + touch; prints the candidate id + the SHA256SUMS content.
 #   dom0's background staging pass verifies the sig against the baked

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod build_dom0;
+mod build_receipt;
 mod enroll;
 mod key_bridge;
 mod submit;
@@ -251,17 +252,25 @@ enum Commands {
     /// rotten-apple-stage namespace; never holds key material, and the one
     /// act it will not do is the touch (that is the operator's hand).
     ///
-    /// THREE modes:
-    /// - ASSETS given (the everyday rune): assembles a candidate, pushes
-    ///   it to dom0's pending area over ssh (ruling 943edd00 — no shared
-    ///   outbox block device), then signs the SHA256SUMS it just computed
-    ///   locally and pushes the signature — one command, one touch. Pass
-    ///   --sig to attach a signature made elsewhere instead (skips local
-    ///   signing — the courier case).
+    /// FOUR modes:
+    /// - ASSETS given (the courier / non-dom0-core rune): assembles a
+    ///   candidate, pushes it to dom0's pending area over ssh (ruling
+    ///   943edd00 — no shared outbox block device), then signs the
+    ///   SHA256SUMS it just computed locally and pushes the signature —
+    ///   one command, one touch. Pass --sig to attach a signature made
+    ///   elsewhere instead (skips local signing — the courier case).
     /// - --sums PATH: signs that file in place; delivery to dom0 is yours
     ///   (the mudra-desk / any-machine-with-a-key courier flow).
-    /// - neither: signs whatever's already pending-and-unsigned on dom0 —
-    ///   the recovery path if a push landed but signing didn't.
+    /// - neither, no --pending (the everyday rune, operator-directed
+    ///   2026-07-22): reads the receipt `build-dom0` just wrote — path,
+    ///   hash, kind — and seals THAT, so the operator never retypes a
+    ///   60-character path. Refuses if the file changed since the build,
+    ///   or if that candidate is already promoted on dom0.
+    /// - --pending: the recovery path — signs whatever's already
+    ///   pending-and-unsigned on dom0, for when a push landed but signing
+    ///   didn't. This was the zero-arg default before 2026-07-22; the
+    ///   build→seal loop is the common case now, so it owns the short
+    ///   form and recovery takes the explicit flag.
     ///
     /// Run WITHOUT sudo except for --sums: the push goes over YOUR ssh
     /// key (via your agent), which sudo's $HOME=/root can't reach.
@@ -294,9 +303,10 @@ enum Commands {
         /// Shorthand for --key <key-home>/id_asuramaya_master_<n>.
         #[arg(long, short = 'n', conflicts_with = "key")]
         key_number: Option<u32>,
-        /// With ASSETS: local candidate directory name. Zero-arg: the
+        /// With ASSETS, or the zero-arg receipt flow: local candidate
+        /// directory name (default: the kind). With --pending: the
         /// candidate id to disambiguate, only needed when more than one
-        /// pending candidate qualifies. Default (with assets): the kind.
+        /// pending candidate qualifies.
         #[arg(long)]
         label: Option<String>,
         /// A pre-made SHA256SUMS.sig to push alongside ASSETS instead of
@@ -311,6 +321,13 @@ enum Commands {
         /// supersedes anything already pending on dom0's side.
         #[arg(long)]
         clean: bool,
+        /// Recovery path: sign whatever's already pending-and-unsigned on
+        /// dom0, instead of reading build-dom0's receipt. This was the
+        /// zero-arg default before 2026-07-22 — reach for it when a push
+        /// landed but the sign step didn't (the touch failed, or was
+        /// interrupted), not for the everyday build→seal loop.
+        #[arg(long, conflicts_with_all = ["assets", "sums"])]
+        pending: bool,
     },
 
     /// Operate on profile manifests.
@@ -616,8 +633,8 @@ fn main() -> ExitCode {
             build_dom0::cmd_build_dom0(from, binary, out, full),
         Commands::EmitBaked { name, list, into } => cmd_emit_baked(name, list, into),
         Commands::EmitUserDesktopManifest { root } => cmd_emit_user_desktop_manifest(&root),
-        Commands::Seal { assets, kind, sums, namespace, key, key_number, label, sig, clean } =>
-            submit::cmd_seal(assets, kind, sums, namespace, key, key_number, label, sig, clean),
+        Commands::Seal { assets, kind, sums, namespace, key, key_number, label, sig, clean, pending } =>
+            submit::cmd_seal(assets, kind, sums, namespace, key, key_number, label, sig, clean, pending),
         Commands::Manifest { action } => match action {
             ManifestAction::Validate { path } => cmd_manifest_validate(&path),
         },

@@ -124,15 +124,50 @@ pub fn cmd_build_dom0(
         Err(e) => eprintln!("    WARNING: guest CLI not updated — {e}"),
     }
 
+    // The build↔seal handoff receipt (operator-directed, 2026-07-22): a
+    // 60-character path is not a rune, and the operator was the tool's
+    // clipboard. Zero-arg `seal` reads this instead of a retyped path —
+    // see build_receipt.rs for why this is a handoff, not the ambient-
+    // state guessing ruling A1 forbids. Best-effort, like the CLI
+    // install above: a failed receipt write never fails the build, but
+    // it says so, because it silently reverts the operator to the long
+    // form with no explanation.
+    let built_at = rotten_apple_cockpit::staging_panel::format_epoch_secs(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    match rotten_apple_staging::sha256_file(&out) {
+        Ok(sha256) => {
+            let receipt = crate::build_receipt::Receipt {
+                path: out.clone(),
+                sha256,
+                kind: "dom0-core".to_string(),
+                built_at,
+            };
+            if let Err(e) = crate::build_receipt::write_receipt(&receipt) {
+                eprintln!("    WARNING: build receipt not written — {e}");
+                eprintln!("    (zero-arg `seal` will not find this build; use the long form below)");
+            }
+        }
+        Err(e) => {
+            eprintln!("    WARNING: could not hash {} for the build receipt — {e}", out.display());
+            eprintln!("    (zero-arg `seal` will not find this build; use the long form below)");
+        }
+    }
+
     println!();
     println!("built: {}", out.display());
     println!("  (repack of {} with {})", from.display(), binary.display());
     println!();
     println!("Next — push + sign it as a dom0-core candidate:");
-    println!("  rotten-apple seal {} --kind dom0-core --clean", out.display());
+    println!("  rotten-apple seal -n 4");
     println!("  # (no sudo — the push goes over YOUR ssh key). PIN + touch");
-    println!("  # signs it in the same command; --sums/--sig instead if the");
-    println!("  # master key lives on a different machine than this guest.");
+    println!("  # signs it in the same command; the long form still works —");
+    println!("  # rotten-apple seal {} --kind dom0-core --clean", out.display());
+    println!("  # — and --sums/--sig instead if the master key lives on a");
+    println!("  # different machine than this guest.");
     ExitCode::SUCCESS
 }
 

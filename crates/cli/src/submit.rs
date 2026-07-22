@@ -3,20 +3,30 @@
 //! `submit` + `seal` into this single command; `submit` is no longer a
 //! CLI verb — see `cmd_seal`). Runs INSIDE the user-desktop guest.
 //!
-//! Three modes:
-//! - **assets given** (the everyday dev-loop rune): assemble a candidate
-//!   from ASSETS, push it into dom0's pending area over ssh (ruling
-//!   943edd00 — no shared outbox block device, dom0 is the single writer
-//!   of its own pending), then sign the SHA256SUMS it just computed
-//!   LOCALLY (no re-fetch) and push the signature. One command, one
-//!   touch. Pass `--sig` to attach a signature made elsewhere instead —
-//!   the guest is a courier, never a signer, in that case.
+//! Four modes:
+//! - **assets given** (the courier / non-dom0-core rune): assemble a
+//!   candidate from ASSETS, push it into dom0's pending area over ssh
+//!   (ruling 943edd00 — no shared outbox block device, dom0 is the
+//!   single writer of its own pending), then sign the SHA256SUMS it just
+//!   computed LOCALLY (no re-fetch) and push the signature. One
+//!   command, one touch. Pass `--sig` to attach a signature made
+//!   elsewhere instead — the guest is a courier, never a signer, in that
+//!   case.
 //! - **--sums PATH**: sign that file in place, print the `.sig` path;
 //!   delivery to dom0's pending is yours (the mudra-desk / any-machine-
 //!   holding-a-key courier flow).
-//! - **zero-arg**: sign whatever's already pending-and-unsigned on dom0 —
-//!   the recovery path when a push landed but the sign step didn't (the
-//!   touch failed, or was interrupted).
+//! - **zero-arg, no --pending** (the everyday build→seal rune, operator-
+//!   directed 2026-07-22 — see `build_receipt.rs`): read the receipt
+//!   `build-dom0` just wrote — path, hash, kind — and seal THAT, instead
+//!   of asking the operator to retype the path it just printed. Refuses
+//!   if the file changed since the build, or if that exact candidate is
+//!   already promoted on dom0.
+//! - **--pending**: sign whatever's already pending-and-unsigned on
+//!   dom0 — the recovery path when a push landed but the sign step
+//!   didn't (the touch failed, or was interrupted). This was the
+//!   zero-arg default before 2026-07-22; the build→seal loop is the
+//!   common case now, so it owns the short form and recovery takes the
+//!   explicit flag.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,10 +34,11 @@ use std::process::{Command, ExitCode, Stdio};
 
 use rotten_apple_staging::{candidate_id, write_sums, KIND, SIG, SUMS};
 
-/// dom0's own pending area — the single source of truth for a candidate
-/// awaiting authorization. Referenced from the cockpit crate rather than
-/// duplicated, so the two sides of this seam can never skew.
-use rotten_apple_cockpit::staging_panel::PENDING_ROOT;
+/// dom0's own pending area, and the marker its promote path leaves behind
+/// — both the single source of truth for a candidate's state. Referenced
+/// from the cockpit crate rather than duplicated, so the two sides of
+/// this seam can never skew.
+use rotten_apple_cockpit::staging_panel::{PENDING_ROOT, PROMOTED_MARKER};
 
 // ---------------------------------------------------------------------------
 // The push transport (operator ruling 943edd00) — the DEFAULT since this
@@ -175,6 +186,18 @@ done",
     )
 }
 
+/// Remote one-liner: echoes `yes`/`no` for whether `id` was already
+/// promoted — never a bare exit code, so [`ssh_capture`] (which only
+/// distinguishes "the ssh call failed" from "it printed something") can
+/// never confuse "not promoted" with "dom0 unreachable". Reads the SAME
+/// marker `staging_panel`'s own promote path writes (`PROMOTED_MARKER`,
+/// made `pub` this cycle for exactly this cross-check) — one source of
+/// truth, not a second copy of the string living in this crate too.
+fn promoted_check_cmd(pending_root: &str, id: &str) -> String {
+    let marker = format!("{pending_root}/{id}/{PROMOTED_MARKER}");
+    format!("if [ -f {} ]; then echo yes; else echo no; fi", shq(&marker))
+}
+
 /// One remote shell loop listing (one candidate id per line) every pending
 /// candidate that is fully staged but not yet signed — exactly what
 /// `seal`'s zero-arg discovery needs, and the same condition the
@@ -290,6 +313,14 @@ struct PushedCandidate {
 /// pair, then the `.staged` completeness marker LAST — dom0 must never be
 /// able to observe a half-pushed candidate.
 ///
+/// `refuse_if_promoted`: when set, refuse (before pushing a single byte)
+/// if this exact candidate id is already promoted on dom0 — re-sealing a
+/// build already live must not happen by accident. Only the receipt-based
+/// zero-arg flow asks for this (msg 1139, requirement 4c): the explicit
+/// `seal <assets>` rune is an operator naming exactly what they want
+/// pushed, which is a different act than a stale receipt silently
+/// resurrecting an old build.
+///
 /// Runs as the plain invoking user — see [`cmd_seal`]'s geteuid guard —
 /// because the operator's `~/.ssh` key (via their agent) is what's
 /// authorized for `root@dom0`; under sudo, `$HOME` becomes `/root` and
@@ -299,6 +330,7 @@ fn push_candidate(
     names: &[String],
     kind: &str,
     label: Option<String>,
+    refuse_if_promoted: bool,
 ) -> Result<PushedCandidate, ExitCode> {
     let label = label.unwrap_or_else(|| kind.to_string());
     let dir = push_scratch_root().join(&label);
@@ -308,6 +340,28 @@ fn push_candidate(
     })?;
     let id = candidate_id(&sums);
     let remote_dir = format!("{PENDING_ROOT}/{id}");
+
+    if refuse_if_promoted {
+        match ssh_capture(&promoted_check_cmd(PENDING_ROOT, &id)) {
+            Ok(s) if s.trim() == "yes" => {
+                eprintln!(
+                    "seal: candidate {id} ({kind}) is already promoted on dom0 — \
+                     sealing it again would re-push a build that's already live."
+                );
+                eprintln!(
+                    "If you meant to ship a NEW build, rebuild with \
+                     `rotten-apple build-dom0` first — its receipt will point \
+                     seal at the fresh output, not this one."
+                );
+                return Err(ExitCode::from(2));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("seal: could not check dom0 for an existing promotion of {id}: {e}");
+                return Err(ExitCode::from(2));
+            }
+        }
+    }
 
     println!("==> pushing candidate {id} ({kind}, {} asset(s)) to root@{DOM0_HOST}", names.len());
     ssh_run(&mkdir_p_cmd(&remote_dir)).map_err(|e| {
@@ -379,11 +433,13 @@ fn validate_asset_names(assets: &[PathBuf], kind: &str) -> Result<Vec<String>, E
     Ok(names)
 }
 
-/// The collapsed "everyday rune" (ruling 875f4b8b): assemble + push a
-/// candidate from ASSETS, then either attach a pre-made `--sig` (courier
-/// case, no local signing) or sign the SHA256SUMS just computed LOCALLY
-/// and push that signature — no re-fetch from dom0, unlike the zero-arg
-/// path below, because we already hold the exact bytes we just sent.
+/// The everyday push+sign machinery shared by the explicit `seal <assets>`
+/// rune AND the receipt-based zero-arg flow (`seal_from_receipt`) below:
+/// assemble + push a candidate from ASSETS, then either attach a pre-made
+/// `--sig` (courier case, no local signing) or sign the SHA256SUMS just
+/// computed LOCALLY and push that signature — no re-fetch from dom0,
+/// unlike the `--pending` recovery path, because we already hold the
+/// exact bytes we just sent.
 fn seal_push_and_sign(
     assets: &[PathBuf],
     kind: &str,
@@ -391,13 +447,14 @@ fn seal_push_and_sign(
     sig: Option<PathBuf>,
     namespace: &str,
     key_handle: &Path,
+    refuse_if_promoted: bool,
 ) -> ExitCode {
     let names = match validate_asset_names(assets, kind) {
         Ok(n) => n,
         Err(code) => return code,
     };
 
-    let pushed = match push_candidate(assets, &names, kind, label) {
+    let pushed = match push_candidate(assets, &names, kind, label, refuse_if_promoted) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -451,10 +508,13 @@ fn seal_push_and_sign(
 /// (ruling 875f4b8b) the ONE operator-facing verb: `submit` no longer
 /// exists as a separate command.
 ///
-/// THREE modes — see the module doc for the full picture:
+/// FOUR modes — see the module doc for the full picture:
 /// - `assets` given → [`seal_push_and_sign`].
 /// - `sums` given → sign that file in place, courier the `.sig` yourself.
-/// - neither → [`seal_dom0_pending`] (sign whatever's already pending).
+/// - neither, `pending` false → [`seal_from_receipt`] (the everyday
+///   build→seal rune: read what `build-dom0` just wrote).
+/// - `pending` true → [`seal_dom0_pending`] (recovery: sign whatever's
+///   already pending on dom0).
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_seal(
     assets: Vec<PathBuf>,
@@ -466,6 +526,7 @@ pub fn cmd_seal(
     label: Option<String>,
     sig: Option<PathBuf>,
     clean: bool,
+    pending: bool,
 ) -> ExitCode {
     if sums.is_some() && !assets.is_empty() {
         eprintln!("seal: pass either --sums <PATH> or asset files, not both.");
@@ -540,13 +601,99 @@ pub fn cmd_seal(
     }
 
     if !assets.is_empty() {
-        return seal_push_and_sign(&assets, &kind, label, sig, &namespace, &key_handle);
+        return seal_push_and_sign(&assets, &kind, label, sig, &namespace, &key_handle, false);
     }
 
-    seal_dom0_pending(&namespace, &key_handle, label)
+    if pending {
+        return seal_dom0_pending(&namespace, &key_handle, label);
+    }
+
+    seal_from_receipt(&namespace, &key_handle, label, sig)
 }
 
-/// The default zero-arg flow since ruling 943edd00: no outbox mount —
+/// The everyday zero-arg flow since 2026-07-22 (msg 1139, operator-
+/// directed and urgent: "the path and name and hash etc feel like they
+/// make more sense as confirmation feedback than input for the user to
+/// type as a rune"). `build-dom0` already told us exactly what it built —
+/// see `build_receipt.rs` — so read that instead of asking the operator
+/// to retype the path it just printed.
+///
+/// This does NOT reopen ruling A1 (no ambient-state fallback): the
+/// receipt is ONE fixed path, written by the ONE tool that just built the
+/// thing, naming it explicitly, with its hash re-verified below before
+/// it's trusted — a handoff, not a scan-and-guess. See `build_receipt.rs`
+/// module doc for the full argument.
+///
+/// Three refusals, each its own message (requirement 4a/4b/4c): no
+/// receipt at all (`read_receipt` itself names `--pending`), the file
+/// changed since the build (hash mismatch), or the candidate is already
+/// promoted on dom0 (checked inside `push_candidate` via
+/// `refuse_if_promoted` — we already talk to dom0 to push, so it costs
+/// nothing extra).
+fn seal_from_receipt(
+    namespace: &str,
+    key_handle: &Path,
+    label: Option<String>,
+    sig: Option<PathBuf>,
+) -> ExitCode {
+    let receipt = match crate::build_receipt::read_receipt() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("seal: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let current_hash = match rotten_apple_staging::sha256_file(&receipt.path) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!(
+                "seal: the build receipt (built {}) points at {}, which is \
+                 unreadable now — {e}.",
+                receipt.built_at,
+                receipt.path.display(),
+            );
+            eprintln!(
+                "Rebuild with `rotten-apple build-dom0`, or if you meant to \
+                 sign a candidate already pushed to dom0, use \
+                 `rotten-apple seal --pending`."
+            );
+            return ExitCode::from(2);
+        }
+    };
+    if current_hash != receipt.sha256 {
+        eprintln!(
+            "seal: {} has changed since build-dom0 wrote this receipt (built {}).",
+            receipt.path.display(),
+            receipt.built_at,
+        );
+        eprintln!("  receipt: sha256={}", receipt.sha256);
+        eprintln!("  now:     sha256={current_hash}");
+        eprintln!("Rebuild with `rotten-apple build-dom0` and seal the fresh output.");
+        return ExitCode::from(2);
+    }
+
+    let built_time = receipt.built_at.split_once(' ').map_or(receipt.built_at.as_str(), |(_, t)| t);
+    println!(
+        "sealing {}  built {built_time}  {}…",
+        receipt.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+        &receipt.sha256[..receipt.sha256.len().min(12)],
+    );
+
+    seal_push_and_sign(
+        std::slice::from_ref(&receipt.path),
+        &receipt.kind,
+        label,
+        sig,
+        namespace,
+        key_handle,
+        true,
+    )
+}
+
+/// The `--pending` recovery flow (the zero-arg default from ruling
+/// 943edd00 until 2026-07-22, when the everyday build→seal loop earned
+/// the short form instead — see `seal_from_receipt`): no outbox mount —
 /// find the pending candidate directly ON DOM0 over ssh, fetch its
 /// `SHA256SUMS` (a few hundred bytes; the transport bug this replaces
 /// only ever hit the big asset), sign it locally, push just the
@@ -987,6 +1134,33 @@ mod tests {
         let cmd = reap_other_kind_cmd(&root.to_string_lossy(), "keep", "dom0-core");
         let status = Command::new("sh").arg("-c").arg(&cmd).status().unwrap();
         assert!(status.success());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn promoted_check_cmd_distinguishes_promoted_from_not() {
+        // Exercised for real via /bin/sh against a local fake pending
+        // tree, same precedent as reap_other_kind_cmd's own test — the
+        // generated string IS the logic that runs on dom0.
+        let root = fake_pending_root("promoted");
+        let promoted_dir = root.join("promoted-id");
+        std::fs::create_dir_all(&promoted_dir).unwrap();
+        std::fs::write(promoted_dir.join(PROMOTED_MARKER), "").unwrap();
+        std::fs::create_dir_all(root.join("pending-id")).unwrap();
+
+        let run = |id: &str| {
+            let cmd = promoted_check_cmd(&root.to_string_lossy(), id);
+            let out = Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+            assert!(out.status.success(), "the check script itself must run clean");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(run("promoted-id"), "yes");
+        assert_eq!(run("pending-id"), "no");
+        // A candidate id with no directory at all (never pushed, or the
+        // scratch was already reaped) must read as "not promoted", not
+        // error — the caller only cares whether promotion happened.
+        assert_eq!(run("no-such-id"), "no");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

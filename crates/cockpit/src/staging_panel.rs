@@ -54,7 +54,7 @@ const DOM0_MARKER: &str = "/esp/EFI/xen/xen.efi";
 /// Cockpit bookkeeping beside a pending candidate: touched on a successful
 /// promote so a later pass never re-promotes what already went live.
 /// Dot-named, so it is invisible to the manifest/asset machinery.
-const PROMOTED_MARKER: &str = ".promoted";
+pub const PROMOTED_MARKER: &str = ".promoted";
 
 /// One pending candidate, as tracked across background passes.
 #[derive(Debug, Clone)]

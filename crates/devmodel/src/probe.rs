@@ -18,6 +18,7 @@
 //! domain is a mess I do not want to debug later" — msg 1165).
 
 use crate::ioreq::{self, DecodedIoreq, RawIoreqFields};
+use crate::pciconfig;
 use crate::sys;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,6 +199,54 @@ impl<'a> IoreqServer<'a> {
         if rc != 0 {
             return Err(format!(
                 "xendevicemodel_map_io_range_to_ioreq_server(0x{start:X}..=0x{end:X}): {}",
+                last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register a memory (MMIO) range with the ioreq server — same
+    /// underlying hypercall as `map_port_range`, `is_mmio=1` instead of
+    /// 0. `end` is INCLUSIVE, matching the header's own convention.
+    fn map_mmio_range(&self, base: u64, size: u64) -> Result<(), String> {
+        let end = base + size - 1;
+        let rc = unsafe {
+            sys::xendevicemodel_map_io_range_to_ioreq_server(
+                self.handles.dmod,
+                self.domid as sys::domid_t,
+                self.id,
+                sys::XEN_DMOP_IO_RANGE_MEMORY as std::os::raw::c_int,
+                base,
+                end,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "xendevicemodel_map_io_range_to_ioreq_server(MEMORY, 0x{base:X}..=0x{end:X}): {}",
+                last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register a PCI function with the ioreq server — the ONLY path by
+    /// which config-data cycles (CF8-enabled 0xCFC accesses) reach us at
+    /// all (Ra XXXII, msg 1169/1171, read against Xen source): they
+    /// arrive as `IOREQ_TYPE_PCI_CONFIG` with `addr = (sbdf << 32) |
+    /// reg`, pre-decoded by Xen, matched against exactly the functions
+    /// registered here.
+    fn map_pcidev(&self, segment: u16, bus: u8, device: u8, function: u8) -> Result<(), String> {
+        let rc = unsafe {
+            sys::xendevicemodel_map_pcidev_to_ioreq_server(
+                self.handles.dmod,
+                self.domid as sys::domid_t,
+                self.id,
+                segment, bus, device, function,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "xendevicemodel_map_pcidev_to_ioreq_server({segment:04x}:{bus:02x}:{device:02x}.{function}): {}",
                 last_os_error()
             ));
         }
@@ -518,6 +567,33 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         ioreq::CONF1_CONFIG_DATA_PORT_END,
     ));
 
+    // Phase B (Ra XXXII, msg 1178): register the two functions we
+    // present. Per ruling 30a46fe1 this is the ONLY path a config-data
+    // cycle can reach us through once CF8's enable bit is set — see the
+    // registration doc above. Everything else (any other device/
+    // function number) never reaches us at all: Xen answers all-ones on
+    // our behalf, exactly the "no device" shape a guest already expects,
+    // so there is nothing to register or serve for those.
+    server.map_pcidev(0, 0, 0, 0)?; // 00:00.0 — host bridge
+    server.map_pcidev(0, 0, 1, 0)?; // 00:01.0 — virtio-input
+    (cfg.log)("registered PCI functions 00:00.0 (host bridge) and 00:01.0 (virtio-input)");
+
+    // BAR0's base is DERIVED from Xen's own public ABI constant, never a
+    // literal in our source (ruling 2103335a) — HVM_BELOW_4G_MMIO_START
+    // (0xF0000000 on this Xen) is the start of the below-4G MMIO hole
+    // every HVM/PVH guest already reserves, well clear of 0xFEC00000-
+    // 0xFEF00000 (IOAPIC/LAPIC/MSI territory) — 0xF0000000 + 32 KiB is
+    // nowhere near that range, but the margin is Xen's ABI choice, not
+    // ours, which is the point: we place BAR0 at what the platform says
+    // is free, not at a number that merely happens to work today.
+    let bar0_base = sys::HVM_BELOW_4G_MMIO_START;
+    let mut devices = Devices::new(bar0_base);
+    server.map_mmio_range(u64::from(bar0_base), u64::from(pciconfig::BAR0_SIZE))?;
+    (cfg.log)(&format!(
+        "registered BAR0 MMIO range 0x{bar0_base:X}..=0x{:X}",
+        u64::from(bar0_base) + u64::from(pciconfig::BAR0_SIZE) - 1,
+    ));
+
     server.enable()?;
     (cfg.log)("ioreq server enabled — watching for conf1 traffic");
 
@@ -526,12 +602,143 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         return Err(format!("xenevtchn_fd: {}", last_os_error()));
     }
 
-    event_loop(&handles, &page, evtchn_fd, &bound, &mut cfg.log);
+    event_loop(&handles, &page, evtchn_fd, &bound, &mut cfg.log, &mut devices);
 
     (cfg.log)("shutting down — tearing down ioreq server and unmapping");
     Ok(())
     // `page`, `server`, `handles` drop here, in reverse declaration
     // order: page unmapped, server disabled+destroyed, handles closed.
+}
+
+/// The two PCI functions Phase B presents, and BAR0's derived base —
+/// everything [`dispatch_one_ioreq`]'s production closure needs to
+/// answer a `PciConfig` or `Copy` (MMIO) ioreq. Deliberately just a
+/// bundle of already-tested `pciconfig` pieces (`PciFunction`,
+/// `ConfigSpace`, `MsixState`) — the routing logic here (which SBDF,
+/// which BAR0 sub-range) is the only NEW logic, and it's exercised by
+/// the same `dispatch_one_ioreq_with` machinery the T1 test drives (see
+/// `phase_b_tests`), not a separate untested path.
+pub struct Devices {
+    host_bridge: pciconfig::PciFunction,
+    virtio_input: pciconfig::PciFunction,
+    bar0_base: u32,
+}
+
+impl Devices {
+    pub fn new(bar0_base: u32) -> Self {
+        Self {
+            host_bridge: pciconfig::host_bridge_function(),
+            virtio_input: pciconfig::virtio_input_function(bar0_base),
+            bar0_base,
+        }
+    }
+
+    /// Route a `PciConfig`-typed ioreq (SBDF pre-decoded by Xen, per
+    /// ruling 30a46fe1) to the matching function's config space.
+    /// Anything else "shouldn't happen" — msg 1178: unregistered SBDFs
+    /// never reach us at all, Xen answers all-ones on our behalf — so
+    /// this arm is a defensive belt for a stray dispatch, not a path
+    /// production traffic is expected to take.
+    fn pci_config_response(&mut self, decoded: &DecodedIoreq) -> u64 {
+        let a = ioreq::decode_pci_config_addr(decoded.addr);
+        let function = match (a.segment, a.bus, a.device, a.function) {
+            (0, 0, 0, 0) => Some(&mut self.host_bridge.config),
+            (0, 0, 1, 0) => Some(&mut self.virtio_input.config),
+            _ => None,
+        };
+        match function {
+            Some(config) if decoded.dir => u64::from(config.read(a.offset as u8, decoded.size)),
+            Some(config) => {
+                config.write(a.offset as u8, decoded.size, decoded.data as u32);
+                decoded.data
+            }
+            None if decoded.dir => ioreq::all_ones_response(decoded.size),
+            None => decoded.data,
+        }
+    }
+
+    /// Route a `Copy`-typed (MMIO) ioreq to BAR0 if it falls inside it,
+    /// with R10's decode-enable check FIRST — Memory Space Enable must
+    /// be checked live, not cached, so a guest that clears it mid-flight
+    /// is honored immediately (Ra XXXII, msg 1172/1178).
+    fn mmio_response(&mut self, decoded: &DecodedIoreq) -> u64 {
+        if !self.virtio_input.config.decode_enabled().memory {
+            return if decoded.dir { ioreq::all_ones_response(decoded.size) } else { decoded.data };
+        }
+        let base = u64::from(self.bar0_base);
+        let end = base + u64::from(pciconfig::BAR0_SIZE);
+        if (base..end).contains(&decoded.addr) {
+            let offset = decoded.addr - base;
+            if decoded.dir {
+                self.virtio_input.mmio_read(offset, decoded.size)
+            } else {
+                // Outcomes (a vector that sent as a result of this
+                // write) aren't routed to a real inject_msi yet — no
+                // vring means nothing raises a real interrupt in Phase B
+                // (out of scope, per the fence), so there is nothing for
+                // them to drive today. The state machine they come from
+                // is real and tested (see MsixState's own tests);
+                // wiring the hypercall is for whichever phase adds a
+                // real event source.
+                let _outcomes = self.virtio_input.mmio_write(offset, decoded.size, decoded.data);
+                decoded.data
+            }
+        } else if decoded.dir {
+            ioreq::all_ones_response(decoded.size)
+        } else {
+            decoded.data
+        }
+    }
+
+    /// The full production response function — conf1 PIO (unchanged
+    /// from before Phase B) for `Pio`-typed ioreqs, PCI config space for
+    /// `PciConfig`, BAR0 MMIO for `Copy`, all-ones/echo for anything
+    /// else (matches the pre-Phase-B fallback for `TimeOffset`/
+    /// `Invalidate`, which nothing here registers for and shouldn't
+    /// arrive).
+    pub fn respond(&mut self, decoded: &DecodedIoreq, is_config_address: bool, lane: u32, latch: u32) -> u64 {
+        match decoded.ty {
+            ioreq::IoreqType::PciConfig => self.pci_config_response(decoded),
+            ioreq::IoreqType::Copy => self.mmio_response(decoded),
+            _ => {
+                if decoded.dir {
+                    if is_config_address {
+                        ioreq::read_lane(latch, lane, decoded.size)
+                    } else {
+                        ioreq::all_ones_response(decoded.size)
+                    }
+                } else {
+                    decoded.data
+                }
+            }
+        }
+    }
+
+    /// A device-internal event on the virtio-input function's vector
+    /// `vector` — e.g. "a key was pressed" in a later phase. NOT a guest
+    /// access; the guest never calls this, it's what the (not-yet-built)
+    /// event source will call once one exists. Exposed here rather than
+    /// making `virtio_input`/`msix` public fields, so the T1 test can
+    /// simulate "the device raised an interrupt" without reaching into
+    /// `Devices`'/`PciFunction`'s own structure to do it. `#[allow(dead_
+    /// code)]`: no vring means nothing calls this from production code
+    /// yet, same "foundation ahead of its call site" shape as
+    /// `pciconfig`'s own unwired pieces — see that module's doc.
+    #[allow(dead_code)]
+    pub fn raise_input_vector(&mut self, vector: usize) -> pciconfig::MsixOutcome {
+        self.virtio_input.msix.raise(vector)
+    }
+
+    /// A PCI-level reset of the virtio-input function's MSI-X state
+    /// (FLR, or a bus reset) — NOT a guest MMIO write; the PCI
+    /// infrastructure triggers this, a driver's own MMIO accesses don't.
+    /// Exposed for the same reason as [`Devices::raise_input_vector`]:
+    /// so tests can drive it without reaching into private fields. Same
+    /// "unwired until something real triggers a reset" shape.
+    #[allow(dead_code)]
+    pub fn reset_input_msix(&mut self) {
+        self.virtio_input.msix.reset();
+    }
 }
 
 /// Poll the evtchn fd with a timeout so `SHUTDOWN` gets noticed promptly
@@ -544,6 +751,7 @@ fn event_loop(
     evtchn_fd: std::os::raw::c_int,
     bound: &[(sys::evtchn_port_t, u32)],
     log: &mut dyn FnMut(&str),
+    devices: &mut Devices,
 ) {
     let mut pfd = libc::pollfd { fd: evtchn_fd, events: libc::POLLIN, revents: 0 };
     // CONFIG_ADDRESS's real value, latched byte-lane-by-byte-lane on
@@ -591,14 +799,15 @@ fn event_loop(
         };
 
         let slot = page.slot(vcpu);
-        if dispatch_one_ioreq(slot, vcpu, &mut cf8_latch, log) {
+        if dispatch_one_ioreq(slot, vcpu, &mut cf8_latch, log, devices) {
             let _ = unsafe { sys::xenevtchn_notify(handles.xce, pending) };
         }
     }
 }
 
 /// Read, decode, and completely dispatch ONE ioreq from `slot` using the
-/// real conf1 response logic — the production entry point `event_loop`
+/// real response logic (conf1 PIO, PCI config space, BAR0 MMIO — see
+/// [`Devices::respond`]) — the production entry point `event_loop`
 /// calls. Thin wrapper around [`dispatch_one_ioreq_with`]; see that
 /// function's doc for why the split exists.
 fn dispatch_one_ioreq(
@@ -606,17 +815,10 @@ fn dispatch_one_ioreq(
     vcpu: u32,
     cf8_latch: &mut u32,
     log: &mut dyn FnMut(&str),
+    devices: &mut Devices,
 ) -> bool {
     dispatch_one_ioreq_with(slot, vcpu, cf8_latch, log, |decoded, is_config_address, lane, latch| {
-        if decoded.dir {
-            if is_config_address {
-                ioreq::read_lane(latch, lane, decoded.size)
-            } else {
-                ioreq::all_ones_response(decoded.size)
-            }
-        } else {
-            decoded.data // write: nothing to answer, echo is harmless
-        }
+        devices.respond(decoded, is_config_address, lane, latch)
     })
 }
 
@@ -653,7 +855,16 @@ fn dispatch_one_ioreq_with<H>(
     respond: H,
 ) -> bool
 where
-    H: FnOnce(&DecodedIoreq, bool, u32, u32) -> u64 + std::panic::UnwindSafe,
+    // No `+ UnwindSafe` bound on H itself — deliberately. The
+    // `AssertUnwindSafe` wrapping below is applied to the ZERO-ARG
+    // closure `|| respond(...)`, not to `respond`/`H` directly, so
+    // whatever `H` captures (Phase B's `&mut Devices` included) never
+    // needs to independently satisfy UnwindSafe. This crate's own two-
+    // layer completion guarantee (this call is already inside a
+    // catch_unwind, and `UncompletedIoreq`'s Drop is a second backstop)
+    // is exactly why that assertion is warranted here, not a shortcut
+    // around a real safety property.
+    H: FnOnce(&DecodedIoreq, bool, u32, u32) -> u64,
 {
     let raw = read_slot(slot);
     // Only a slot the hypervisor is actually waiting on us for is ours
@@ -934,7 +1145,7 @@ mod dispatch_one_ioreq_tests {
 
         // Write 0x8000_1810 to CONFIG_ADDRESS (bus=0 device=3 register=0x10).
         fake.post_request(&sample_decoded(false, 4, 0x8000_1810));
-        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert!(processed, "a READY request must be processed");
         assert_eq!(latch, 0x8000_1810, "the latch must reflect the write");
         assert_eq!(fake.read().state(), sys::STATE_IORESP_READY as u8);
@@ -942,7 +1153,7 @@ mod dispatch_one_ioreq_tests {
         // Read it back — must come from the latch, not all-ones (this is
         // the exact bug msg 1166 exists to prevent).
         fake.post_request(&sample_decoded(true, 4, 0));
-        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert_eq!(fake.read().data, 0x8000_1810);
     }
 
@@ -954,7 +1165,7 @@ mod dispatch_one_ioreq_tests {
         let fake = FakeSlot::new();
         let mut latch = 0u32;
         let mut log = |_: &str| {};
-        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert!(!processed, "caller must not notify when nothing was actually dispatched");
         assert_eq!(fake.read().state(), sys::STATE_IOREQ_NONE as u8, "an untouched slot must stay untouched");
     }
@@ -969,7 +1180,7 @@ mod dispatch_one_ioreq_tests {
         let mut latch = 0u32;
         let mut log = |_: &str| {};
         fake.post_request(&sample_decoded(true, 4, 0));
-        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert_eq!(fake.read().state(), sys::STATE_IORESP_READY as u8);
         assert_ne!(fake.read().state(), sys::STATE_IOREQ_NONE as u8);
     }
@@ -1030,7 +1241,7 @@ mod dispatch_one_ioreq_tests {
         oversized.count = 2000; // 2000 * 4 = 8000 bytes, over the 4096 cap
         fake.post_request(&oversized);
 
-        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        let processed = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert!(processed);
         let after = fake.read();
         assert_eq!(after.data, 0xFFFF_FFFF, "still answered, with a safe sentinel");
@@ -1051,11 +1262,11 @@ mod dispatch_one_ioreq_tests {
         let mut log = |_: &str| {};
 
         fake.post_request(&sample_decoded(true, 4, 0));
-        let first = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        let first = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert!(first);
         let after_first = fake.read();
 
-        let second = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        let second = dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert!(!second, "a slot not in READY state must not be re-dispatched");
         let after_second = fake.read();
         assert_eq!(after_first.data, after_second.data, "no second write occurred");
@@ -1067,7 +1278,268 @@ mod dispatch_one_ioreq_tests {
         let mut latch = 0u32;
         let mut log = |_: &str| {};
         fake.post_request(&sample_decoded(false, 4, 0xABCD_1234));
-        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log);
+        dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert_eq!(fake.read().data, 0xABCD_1234, "a write's own data is echoed back, untouched");
+    }
+}
+
+/// Phase B's "test that defines done" (Ra XXXII, msg 1178) — a T1
+/// synthetic driver that walks the device EXACTLY as Linux does and
+/// asserts on what it OBSERVES, never on `Devices`'/`ConfigSpace`'s own
+/// fields. Every access below goes through [`dispatch_one_ioreq`] (the
+/// SAME production entry point `event_loop` calls) and a [`FakeSlot`]
+/// standing in for the mapped ioreq page — this is the real dispatch
+/// code under test, not a reimplementation of it.
+#[cfg(test)]
+mod phase_b_tests {
+    use super::uncompleted_ioreq_tests::FakeSlot;
+    use super::*;
+    use crate::pciconfig;
+
+    const BAR0_BASE: u64 = 0xF000_0000;
+
+    /// The guest-visible surface a real driver touches: conf1 PIO
+    /// (CF8/CFC), and BAR0 MMIO — nothing here knows what's on the other
+    /// side, matching how a real driver has no idea it's talking to our
+    /// code specifically.
+    struct TestBus {
+        fake: FakeSlot,
+        latch: u32,
+        devices: Devices,
+    }
+
+    impl TestBus {
+        fn new() -> Self {
+            Self { fake: FakeSlot::new(), latch: 0, devices: Devices::new(BAR0_BASE as u32) }
+        }
+
+        fn dispatch(&mut self, decoded: DecodedIoreq) {
+            self.fake.post_request(&decoded);
+            let mut log = |_: &str| {};
+            let processed = dispatch_one_ioreq(self.fake.0, 0, &mut self.latch, &mut log, &mut self.devices);
+            assert!(processed, "a freshly-posted READY request must always be processed");
+        }
+
+        fn pio_write(&mut self, port: u16, size: u32, value: u64) {
+            self.dispatch(DecodedIoreq {
+                addr: u64::from(port), data: value, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: false, df: false,
+                ty: ioreq::IoreqType::Pio,
+            });
+        }
+
+        fn pio_read(&mut self, port: u16, size: u32) -> u64 {
+            self.dispatch(DecodedIoreq {
+                addr: u64::from(port), data: 0, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: true, df: false,
+                ty: ioreq::IoreqType::Pio,
+            });
+            self.fake.read().data
+        }
+
+        fn conf1_address(bus: u8, device: u8, function: u8, register: u8) -> u32 {
+            (1u32 << 31) | (u32::from(bus) << 16) | (u32::from(device) << 11)
+                | (u32::from(function) << 8) | u32::from(register & 0xFC)
+        }
+
+        /// `pci_conf1_read/write_config_dword` as Linux implements them:
+        /// write the SBDF+register to CF8 with the enable bit set, then
+        /// touch CFC. With CF8 enabled, Xen retypes that CFC access to
+        /// `IOREQ_TYPE_PCI_CONFIG` with the SBDF pre-decoded (ruling
+        /// 30a46fe1) — so this constructs THAT ioreq shape, matching what
+        /// Xen would actually hand us, not a plain PIO one.
+        fn config_read(&mut self, bus: u8, device: u8, function: u8, register: u8, size: u32) -> u64 {
+            self.pio_write(0xCF8, 4, u64::from(Self::conf1_address(bus, device, function, register)));
+            let sbdf = (u64::from(bus) << 8) | (u64::from(device) << 3) | u64::from(function);
+            self.dispatch(DecodedIoreq {
+                addr: (sbdf << 32) | u64::from(register), data: 0, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: true, df: false,
+                ty: ioreq::IoreqType::PciConfig,
+            });
+            self.fake.read().data
+        }
+
+        fn config_write(&mut self, bus: u8, device: u8, function: u8, register: u8, size: u32, value: u64) {
+            self.pio_write(0xCF8, 4, u64::from(Self::conf1_address(bus, device, function, register)));
+            let sbdf = (u64::from(bus) << 8) | (u64::from(device) << 3) | u64::from(function);
+            self.dispatch(DecodedIoreq {
+                addr: (sbdf << 32) | u64::from(register), data: value, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: false, df: false,
+                ty: ioreq::IoreqType::PciConfig,
+            });
+        }
+
+        fn mmio_read(&mut self, addr: u64, size: u32) -> u64 {
+            self.dispatch(DecodedIoreq {
+                addr, data: 0, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: true, df: false,
+                ty: ioreq::IoreqType::Copy,
+            });
+            self.fake.read().data
+        }
+
+        fn mmio_write(&mut self, addr: u64, size: u32, value: u64) {
+            self.dispatch(DecodedIoreq {
+                addr, data: value, count: 1, size, vp_eport: 0,
+                state: ioreq::IoreqState::Ready, data_is_ptr: false, dir: false, df: false,
+                ty: ioreq::IoreqType::Copy,
+            });
+        }
+
+        /// Set 00:01.0's Command register Memory Space Enable bit — the
+        /// real precondition Linux's own MMIO accesses always run under
+        /// (drivers/pci/probe.c enables decode before touching a BAR's
+        /// contents at all; R10 exists specifically so we honor it).
+        fn enable_memory_space(&mut self) {
+            let command = self.config_read(0, 1, 0, 0x04, 2);
+            self.config_write(0, 1, 0, 0x04, 2, command | 0b10);
+        }
+
+        /// Walk 00:01.0's capability chain the way Linux's own
+        /// `pci_scan_device`/`msix_setup_entries` do: Status bit 4, then
+        /// the Capabilities Pointer, then `cap_next` until 0. Returns
+        /// `(cap_id, cap_offset)` pairs in chain order.
+        fn walk_capabilities(&mut self) -> Vec<(u8, u8)> {
+            let status = self.config_read(0, 1, 0, 0x06, 2);
+            assert_ne!(status & 0x10, 0, "Status.Capabilities List bit must be set");
+            let mut ptr = self.config_read(0, 1, 0, 0x34, 1) as u8;
+            let mut seen = std::collections::HashSet::new();
+            let mut chain = Vec::new();
+            while ptr != 0 {
+                assert!(seen.insert(ptr), "capability chain must not cycle back to offset {ptr:#x}");
+                let cap_id = self.config_read(0, 1, 0, ptr, 1) as u8;
+                chain.push((cap_id, ptr));
+                ptr = self.config_read(0, 1, 0, ptr + 1, 1) as u8;
+            }
+            chain
+        }
+    }
+
+    #[test]
+    fn t1_pci_check_type1_self_test_passes() {
+        // Linux's own gate for "does conf1 PCI exist at all" — write
+        // 0x80000000, read it back, require an exact match.
+        let mut bus = TestBus::new();
+        bus.pio_write(0xCF8, 4, 0x8000_0000);
+        assert_eq!(bus.pio_read(0xCF8, 4), 0x8000_0000);
+    }
+
+    #[test]
+    fn t1_bus_scan_finds_exactly_our_two_functions() {
+        let mut bus = TestBus::new();
+        let host_bridge_id = bus.config_read(0, 0, 0, 0x00, 4);
+        assert_eq!(host_bridge_id & 0xFFFF, 0x1AF4, "00:00.0 vendor id");
+        assert_eq!(host_bridge_id >> 16, 0x0000, "00:00.0 device id");
+
+        let virtio_input_id = bus.config_read(0, 1, 0, 0x00, 4);
+        assert_eq!(virtio_input_id & 0xFFFF, 0x1AF4, "00:01.0 vendor id");
+        assert_eq!(virtio_input_id >> 16, 0x1052, "00:01.0 device id");
+
+        let nothing = bus.config_read(0, 2, 0, 0x00, 4);
+        assert_eq!(nothing, 0xFFFF_FFFF, "an unregistered device must read as all-ones (absent)");
+    }
+
+    #[test]
+    fn t1_class_codes_are_correct() {
+        let mut bus = TestBus::new();
+        // Revision at 0x08 (1 byte), class code at 0x09-0x0B (3 bytes) —
+        // read as one dword from 0x08 and shift the revision byte off.
+        let host_bridge_class = bus.config_read(0, 0, 0, 0x08, 4) >> 8;
+        assert_eq!(host_bridge_class, 0x06_00_00, "00:00.0 class (bridge/host)");
+        let virtio_input_class = bus.config_read(0, 1, 0, 0x08, 4) >> 8;
+        assert_eq!(virtio_input_class, 0x09_80_00, "00:01.0 class (input/other)");
+    }
+
+    #[test]
+    fn t1_bar0_sizing_walks_exactly_as_linux_does() {
+        let mut bus = TestBus::new();
+        // drivers/pci/probe.c's own dance: save COMMAND, clear decode
+        // enable, probe the BAR with all-ones, read the size mask back,
+        // restore both.
+        let command = bus.config_read(0, 1, 0, 0x04, 2);
+        bus.config_write(0, 1, 0, 0x04, 2, command & !0b11);
+        let saved_bar0 = bus.config_read(0, 1, 0, 0x10, 4);
+        bus.config_write(0, 1, 0, 0x10, 4, 0xFFFF_FFFF);
+        let size_mask = bus.config_read(0, 1, 0, 0x10, 4);
+        assert_eq!(size_mask, u64::from(!(0x8000u32 - 1)), "size mask must be exactly ~(32768-1)");
+        assert_eq!(size_mask & 0xF, 0, "low type bits (memory/32-bit/non-prefetchable) preserved as 0");
+        bus.config_write(0, 1, 0, 0x10, 4, saved_bar0);
+        bus.config_write(0, 1, 0, 0x04, 2, command);
+    }
+
+    #[test]
+    fn t1_capability_chain_walks_to_its_terminator_with_all_five_caps_well_formed() {
+        let mut bus = TestBus::new();
+        let chain = bus.walk_capabilities();
+        assert_eq!(chain.len(), 5, "all five caps must be found: {chain:?}");
+        let virtio_caps: Vec<u8> = chain.iter()
+            .filter(|(id, _)| *id == 0x09)
+            .map(|(_, ptr)| bus.config_read(0, 1, 0, *ptr + 3, 1) as u8)
+            .collect();
+        assert_eq!(virtio_caps.len(), 4, "exactly four virtio-shaped caps");
+        for want in [1u8, 2, 3, 4] { // COMMON_CFG, NOTIFY_CFG, ISR_CFG, DEVICE_CFG
+            assert!(virtio_caps.contains(&want), "missing virtio cfg_type {want}: {virtio_caps:?}");
+        }
+        assert_eq!(chain.iter().filter(|(id, _)| *id == 0x11).count(), 1, "exactly one MSI-X cap");
+    }
+
+    #[test]
+    fn t1_msix_mask_raise_unmask_matches_r11_exactly() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        // Find the MSI-X cap and its table/PBA offsets FROM THE CHAIN,
+        // like a real driver would (drivers/pci/msi/msi.c reads table_
+        // offset_bir/pba_offset_bir out of the capability itself) —
+        // never from this crate's own BAR0_MSIX_TABLE_OFFSET constant.
+        let chain = bus.walk_capabilities();
+        let (_, msix_ptr) = *chain.iter().find(|(id, _)| *id == 0x11).expect("no MSI-X cap found");
+        let table_offset_bir = bus.config_read(0, 1, 0, msix_ptr + 4, 4) as u32;
+        let pba_offset_bir = bus.config_read(0, 1, 0, msix_ptr + 8, 4) as u32;
+        let table_bar_offset = u64::from(table_offset_bir & !0x7);
+        let pba_bar_offset = u64::from(pba_offset_bir & !0x7);
+
+        // Mask vector 0 (vector_control is the 4th dword of its 16-byte
+        // table entry).
+        bus.mmio_write(BAR0_BASE + table_bar_offset + 12, 4, 1);
+        let outcome = bus.devices.raise_input_vector(0);
+        assert!(matches!(outcome, pciconfig::MsixOutcome::Pending), "masked: must not send");
+        let pba = bus.mmio_read(BAR0_BASE + pba_bar_offset, 4);
+        assert_eq!(pba & 1, 1, "PBA bit 0 must be set while masked and pending");
+
+        // Unmask — must send now (per this crate's own record; a real
+        // inject_msi isn't wired yet, see Devices::mmio_response's doc)
+        // and clear PBA.
+        bus.mmio_write(BAR0_BASE + table_bar_offset + 12, 4, 0);
+        let pba_after = bus.mmio_read(BAR0_BASE + pba_bar_offset, 4);
+        assert_eq!(pba_after & 1, 0, "PBA bit 0 must be cleared after unmask");
+    }
+
+    #[test]
+    fn t1_msix_reset_zeroes_table_and_pba_then_remasks_every_vector() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        let chain = bus.walk_capabilities();
+        let (_, msix_ptr) = *chain.iter().find(|(id, _)| *id == 0x11).unwrap();
+        let table_offset_bir = bus.config_read(0, 1, 0, msix_ptr + 4, 4) as u32;
+        let table_bar_offset = u64::from(table_offset_bir & !0x7);
+
+        bus.mmio_write(BAR0_BASE + table_bar_offset, 4, 0xAAAA_AAAA); // message_address_lo
+        bus.mmio_write(BAR0_BASE + table_bar_offset + 12, 4, 0); // unmask vector 0
+
+        bus.devices.reset_input_msix();
+
+        assert_eq!(bus.mmio_read(BAR0_BASE + table_bar_offset, 4), 0, "table must be zeroed");
+        let vector_control = bus.mmio_read(BAR0_BASE + table_bar_offset + 12, 4);
+        assert_eq!(vector_control & 1, 1, "every vector must be RE-MASKED after reset");
+    }
+
+    #[test]
+    fn t1_decode_enable_gates_mmio_immediately_r10() {
+        let mut bus = TestBus::new();
+        let command = bus.config_read(0, 1, 0, 0x04, 2);
+        bus.config_write(0, 1, 0, 0x04, 2, command & !0b10); // clear Memory Space Enable
+        let read_while_disabled = bus.mmio_read(BAR0_BASE, 4);
+        assert_eq!(read_while_disabled, 0xFFFF_FFFF, "must read as unclaimed the instant Memory Space Enable clears");
+        bus.config_write(0, 1, 0, 0x04, 2, command); // restore
     }
 }

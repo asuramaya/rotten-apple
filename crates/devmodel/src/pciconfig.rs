@@ -157,6 +157,51 @@ impl ConfigSpace {
         Self { bytes, wmask }
     }
 
+    /// Bake FIXED (never guest-writable) bytes into config space —
+    /// vendor/device IDs, class code, capability list bytes, and so on.
+    /// Private on purpose: everything written this way is a value the
+    /// DEVICE'S OWN SHAPE determines, never something a guest write
+    /// should be able to reach — `wmask` for these bytes stays 0, so a
+    /// caller can only get at this through the specific builder methods
+    /// below, never a generic "poke any byte" setter.
+    fn set_fixed(&mut self, offset: usize, bytes: &[u8]) {
+        self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Bake a function's identity (vendor/device ID, class code,
+    /// revision, subsystem IDs, header type) into the standard type-0
+    /// header fields — Phase B (Ra XXXII, msg 1178): `lspci` reads these
+    /// to decide the device even exists and what it is.
+    pub fn with_identity(mut self, id: &FunctionIdentity) -> Self {
+        self.set_fixed(0x00, &id.vendor_id.to_le_bytes());
+        self.set_fixed(0x02, &id.device_id.to_le_bytes());
+        self.set_fixed(0x08, &[id.revision_id]);
+        // Class code is 3 bytes at 0x09-0x0B (prog_if, subclass, base
+        // class); id.class_code packs them as base<<16 | subclass<<8 |
+        // prog_if, so the low 3 bytes of its little-endian form are
+        // exactly (prog_if, subclass, base) in the right order.
+        let class_bytes = id.class_code.to_le_bytes();
+        self.set_fixed(0x09, &class_bytes[0..3]);
+        self.set_fixed(0x0E, &[id.header_type]);
+        self.set_fixed(0x2C, &id.subsystem_vendor_id.to_le_bytes());
+        self.set_fixed(0x2E, &id.subsystem_id.to_le_bytes());
+        self
+    }
+
+    /// Bake the capability list's bytes in at `start_offset`, point the
+    /// Capabilities Pointer (0x34) at it, and set the Status register's
+    /// Capabilities List bit (bit 4 of 0x06-0x07) — the three things
+    /// that together make a capability list actually discoverable by a
+    /// guest walking it the way Linux does (check Status bit 4, read
+    /// Capabilities Pointer, follow `cap_next` until 0).
+    pub fn with_capabilities(mut self, start_offset: u8, bytes: &[u8]) -> Self {
+        self.set_fixed(start_offset as usize, bytes);
+        self.set_fixed(0x34, &[start_offset]);
+        let status = u16::from_le_bytes([self.bytes[0x06], self.bytes[0x07]]);
+        self.set_fixed(0x06, &(status | 0x0010).to_le_bytes());
+        self
+    }
+
     /// Read `size` (1/2/4) bytes at `offset` — always whatever's
     /// currently stored; wmask only ever gates writes, never reads.
     pub fn read(&self, offset: u8, size: u32) -> u32 {
@@ -204,6 +249,429 @@ impl ConfigSpace {
         let cmd = self.bytes[COMMAND_OFFSET];
         DecodeEnable { io: cmd & 0b01 != 0, memory: cmd & 0b10 != 0 }
     }
+}
+
+/// A function's fixed identity — everything `lspci` reads to decide the
+/// device exists and what it is (Phase B, Ra XXXII msg 1178).
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionIdentity {
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub revision_id: u8,
+    /// Packed as `(base_class << 16) | (subclass << 8) | prog_if` — the
+    /// same order `lspci -n`'s class field prints in.
+    pub class_code: u32,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_id: u16,
+    /// 0x00 for a normal (non-bridge, single-function) header — both
+    /// Phase B functions use this.
+    pub header_type: u8,
+}
+
+// ---------------------------------------------------------------------
+// Capability list construction (Phase B, Ra XXXII msg 1178): four
+// virtio-over-PCI capabilities (VIRTIO 1.x spec `struct virtio_pci_cap`
+// / `struct virtio_pci_notify_cap`) plus one standard PCI MSI-X
+// capability, chained by `cap_next` and discovered via the Capabilities
+// Pointer (config offset 0x34) + Status register bit 4 — see
+// `ConfigSpace::with_capabilities`.
+
+const PCI_CAP_ID_VNDR: u8 = 0x09; // "vendor-specific" — every virtio cap uses this id
+const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+/// `struct virtio_pci_cap` — 16 bytes: cap_vndr(1)=0x09, cap_next(1),
+/// cap_len(1)=16, cfg_type(1), bar(1), id(1, unused here), padding(2),
+/// offset(4), length(4).
+fn virtio_cap_bytes(cfg_type: u8, bar: u8, offset: u32, length: u32, cap_next: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0] = PCI_CAP_ID_VNDR;
+    b[1] = cap_next;
+    b[2] = 16;
+    b[3] = cfg_type;
+    b[4] = bar;
+    b[8..12].copy_from_slice(&offset.to_le_bytes());
+    b[12..16].copy_from_slice(&length.to_le_bytes());
+    b
+}
+
+/// `struct virtio_pci_notify_cap` — a `virtio_pci_cap` (with cap_len
+/// overridden to 20, its own real length) plus a trailing 4-byte
+/// `notify_off_multiplier`.
+fn virtio_notify_cap_bytes(bar: u8, offset: u32, length: u32, notify_off_multiplier: u32, cap_next: u8) -> [u8; 20] {
+    let mut b = [0u8; 20];
+    b[0..16].copy_from_slice(&virtio_cap_bytes(VIRTIO_PCI_CAP_NOTIFY_CFG, bar, offset, length, cap_next));
+    b[2] = 20;
+    b[16..20].copy_from_slice(&notify_off_multiplier.to_le_bytes());
+    b
+}
+
+/// Standard PCI MSI-X capability — 12 bytes: cap_id(1)=0x11, cap_next(1),
+/// message_control(2, bits[10:0]=table size-1, bit14=Function Mask,
+/// bit15=Enable — both start clear), table_offset_bir(4, low 3 bits =
+/// BAR index, rest = dword-aligned offset), pba_offset_bir(4, same
+/// shape).
+fn msix_cap_bytes(
+    table_bar: u8, table_offset: u32,
+    pba_bar: u8, pba_offset: u32,
+    table_size_minus_1: u16, cap_next: u8,
+) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0] = PCI_CAP_ID_MSIX;
+    b[1] = cap_next;
+    b[2..4].copy_from_slice(&(table_size_minus_1 & 0x07FF).to_le_bytes());
+    b[4..8].copy_from_slice(&((table_offset & !0x7) | u32::from(table_bar & 0x7)).to_le_bytes());
+    b[8..12].copy_from_slice(&((pba_offset & !0x7) | u32::from(pba_bar & 0x7)).to_le_bytes());
+    b
+}
+
+/// BAR0's internal layout (Phase B, Ra XXXII msg 1178) — 32 KiB MMIO,
+/// windows dword-aligned and non-overlapping by construction (each is
+/// exactly 0x1000 apart except the trailing PBA window).
+pub const BAR0_SIZE: u32 = 0x8000;
+pub const BAR0_COMMON_CFG_OFFSET: u64 = 0x0000;
+pub const BAR0_ISR_CFG_OFFSET: u64 = 0x1000;
+pub const BAR0_NOTIFY_CFG_OFFSET: u64 = 0x2000;
+pub const BAR0_NOTIFY_OFF_MULTIPLIER: u32 = 4;
+pub const BAR0_DEVICE_CFG_OFFSET: u64 = 0x3000;
+pub const BAR0_MSIX_TABLE_OFFSET: u64 = 0x4000;
+pub const BAR0_MSIX_PBA_OFFSET: u64 = 0x5000;
+
+/// Config-change vector + event-queue vector — the standard minimum
+/// shape for a virtio device with one queue (virtio-input has exactly
+/// one, per the spec). Phase B declares the table at this size for
+/// capability-layout correctness; nothing generates real interrupts on
+/// either vector yet (no vring — that's a later phase, per the scope
+/// fence), so which vector ends up meaning what is not yet load-bearing.
+pub const MSIX_VECTOR_COUNT: usize = 2;
+
+const CAP_LIST_START: u8 = 0x40;
+
+/// Assemble the five-capability chain in one pass, so the byte offsets
+/// baked into `cap_next` fields and the LENGTHS used to compute them can
+/// never drift apart (they're the same `u8` arithmetic, not two
+/// separately-maintained numbers).
+fn build_capability_list() -> Vec<u8> {
+    let common_off = CAP_LIST_START;
+    let common_len = 16u8;
+    let isr_off = common_off + common_len;
+    let isr_len = 16u8;
+    let notify_off = isr_off + isr_len;
+    let notify_len = 20u8;
+    let device_off = notify_off + notify_len;
+    let device_len = 16u8;
+    let msix_off = device_off + device_len;
+    let terminator = 0u8; // cap_next of the last entry — end of chain
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&virtio_cap_bytes(
+        VIRTIO_PCI_CAP_COMMON_CFG, 0, BAR0_COMMON_CFG_OFFSET as u32, 0x1000, isr_off,
+    ));
+    bytes.extend_from_slice(&virtio_cap_bytes(
+        VIRTIO_PCI_CAP_ISR_CFG, 0, BAR0_ISR_CFG_OFFSET as u32, 0x1000, notify_off,
+    ));
+    bytes.extend_from_slice(&virtio_notify_cap_bytes(
+        0, BAR0_NOTIFY_CFG_OFFSET as u32, 0x1000, BAR0_NOTIFY_OFF_MULTIPLIER, device_off,
+    ));
+    bytes.extend_from_slice(&virtio_cap_bytes(
+        VIRTIO_PCI_CAP_DEVICE_CFG, 0, BAR0_DEVICE_CFG_OFFSET as u32, 0x1000, msix_off,
+    ));
+    bytes.extend_from_slice(&msix_cap_bytes(
+        0, BAR0_MSIX_TABLE_OFFSET as u32, 0, BAR0_MSIX_PBA_OFFSET as u32,
+        (MSIX_VECTOR_COUNT - 1) as u16, terminator,
+    ));
+    bytes
+}
+
+// ---------------------------------------------------------------------
+// MSI-X state (R11, Ra XXXII msg 1178 — "in full"). A vector's message
+// address/data only matter once it's actually sent; what R11 is really
+// about is the MASK/PENDING state machine, which this models precisely:
+//
+//   raise() while masked         -> set PBA, do NOT send
+//   set_masked(false) while PBA  -> clear PBA, DO send
+//   reset()                      -> zero Table AND PBA, then RE-MASK all
+//   Function Mask                -> ORs with the per-vector mask bit
+//
+// "ORs with" means effectively_masked = function_mask || vector.masked —
+// unmasking a vector while Function Mask is still set must NOT send,
+// exactly like unmasking while the vector's own bit is still set
+// wouldn't.
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MsixVector {
+    pub message_address: u64,
+    pub message_data: u32,
+    /// The vector's OWN mask bit (vector_control bit 0) — NOT the same
+    /// as "effectively masked", which also accounts for Function Mask.
+    pub masked: bool,
+}
+
+impl Default for MsixState {
+    fn default() -> Self {
+        Self::new(MSIX_VECTOR_COUNT)
+    }
+}
+
+/// What happened as a result of raising an interrupt or changing a mask
+/// bit — pure data, no hypercall inside this module (see the module
+/// doc): whichever future code owns the real `inject_msi` call decides
+/// what to do with a `Sent` outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsixOutcome {
+    /// Not masked (by itself or Function Mask) — send this message now.
+    Sent { address: u64, data: u32 },
+    /// Masked — PBA is now set for this vector, nothing sent.
+    Pending,
+}
+
+pub struct MsixState {
+    vectors: Vec<MsixVector>,
+    pending: Vec<bool>, // PBA, one bool per vector — simpler than real bitpacking at this scope
+    function_mask: bool,
+    pub enabled: bool,
+}
+
+impl MsixState {
+    pub fn new(n_vectors: usize) -> Self {
+        Self {
+            vectors: vec![MsixVector { masked: true, ..Default::default() }; n_vectors],
+            pending: vec![false; n_vectors],
+            function_mask: false,
+            enabled: false,
+        }
+    }
+
+    /// Zero Table and PBA, then RE-MASK every vector — the exact order
+    /// R11 specifies, not "clear everything" in some other order that
+    /// happens to look equivalent (a reset that left a vector unmasked
+    /// even briefly would be a real, if narrow, correctness gap).
+    pub fn reset(&mut self) {
+        for v in &mut self.vectors {
+            *v = MsixVector { masked: true, ..Default::default() };
+        }
+        for p in &mut self.pending {
+            *p = false;
+        }
+        self.function_mask = false;
+        self.enabled = false;
+    }
+
+    fn effectively_masked(&self, vector: usize) -> bool {
+        self.function_mask || self.vectors[vector].masked
+    }
+
+    /// A device-internal event wants to signal `vector` — called by
+    /// whatever future code owns real event sources (not wired to
+    /// anything yet in Phase B; no vring means nothing calls this today,
+    /// but the state machine it drives is fully real and tested).
+    pub fn raise(&mut self, vector: usize) -> MsixOutcome {
+        if self.effectively_masked(vector) {
+            self.pending[vector] = true;
+            MsixOutcome::Pending
+        } else {
+            let v = self.vectors[vector];
+            MsixOutcome::Sent { address: v.message_address, data: v.message_data }
+        }
+    }
+
+    /// Guest wrote `vector`'s own mask bit. Unmasking with PBA already
+    /// set sends immediately and clears it — UNLESS Function Mask is
+    /// still set, in which case the OR still applies and nothing sends.
+    pub fn set_masked(&mut self, vector: usize, masked: bool) -> Option<MsixOutcome> {
+        self.vectors[vector].masked = masked;
+        self.reconcile(vector)
+    }
+
+    /// Guest wrote Message Control's Function Mask bit — this can
+    /// un-gate every vector at once, so it returns one outcome per
+    /// vector that actually sent as a result.
+    pub fn set_function_mask(&mut self, masked: bool) -> Vec<(usize, MsixOutcome)> {
+        self.function_mask = masked;
+        (0..self.vectors.len()).filter_map(|v| self.reconcile(v).map(|o| (v, o))).collect()
+    }
+
+    fn reconcile(&mut self, vector: usize) -> Option<MsixOutcome> {
+        if !self.effectively_masked(vector) && self.pending[vector] {
+            self.pending[vector] = false;
+            let v = self.vectors[vector];
+            Some(MsixOutcome::Sent { address: v.message_address, data: v.message_data })
+        } else {
+            None
+        }
+    }
+
+    pub fn pending(&self, vector: usize) -> bool {
+        self.pending[vector]
+    }
+
+    pub fn vector(&self, vector: usize) -> MsixVector {
+        self.vectors[vector]
+    }
+}
+
+/// One PCI function: its config space plus its MSI-X state. Bundled
+/// together because BAR0's MMIO dispatch needs both — config space to
+/// know whether Memory Space is even enabled, MSI-X state to answer the
+/// table/PBA windows within BAR0.
+pub struct PciFunction {
+    pub config: ConfigSpace,
+    pub msix: MsixState,
+}
+
+impl PciFunction {
+    /// Read `size` bytes at `bar_offset` (an offset WITHIN BAR0, already
+    /// translated from the guest-physical address by the caller).
+    /// COMMON_CFG/ISR_CFG/NOTIFY_CFG/DEVICE_CFG are deliberate stubs for
+    /// Phase B — "no virtio-input device logic" is explicitly out of
+    /// scope (Ra XXXII msg 1178) — so those ranges read as all-ones,
+    /// same as an unclaimed region, until a later phase gives them real
+    /// content. Only the MSI-X table and PBA have real logic here.
+    pub fn mmio_read(&self, bar_offset: u64, size: u32) -> u64 {
+        if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
+            self.msix_table_read(bar_offset - BAR0_MSIX_TABLE_OFFSET, size)
+        } else if bar_offset >= BAR0_MSIX_PBA_OFFSET {
+            self.msix_pba_read(bar_offset - BAR0_MSIX_PBA_OFFSET, size)
+        } else {
+            crate::ioreq::all_ones_response(size)
+        }
+    }
+
+    /// Write `size` bytes of `value` at `bar_offset`. Returns the
+    /// outcomes of any vector this write actually unmasked with a
+    /// pending interrupt (see [`MsixState::set_masked`]) — empty for
+    /// every other kind of write, including the stubbed ranges.
+    pub fn mmio_write(&mut self, bar_offset: u64, size: u32, value: u64) -> Vec<MsixOutcome> {
+        if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
+            self.msix_table_write(bar_offset - BAR0_MSIX_TABLE_OFFSET, size, value)
+        } else {
+            // PBA is read-only from the guest's side (it reflects OUR
+            // state, the guest never sets pending bits itself), and the
+            // stubbed virtio ranges simply ignore writes for now.
+            Vec::new()
+        }
+    }
+
+    fn msix_table_read(&self, offset_in_table: u64, size: u32) -> u64 {
+        let vector = (offset_in_table / 16) as usize;
+        let field_offset = offset_in_table % 16;
+        if vector >= self.msix.vectors.len() {
+            return crate::ioreq::all_ones_response(size);
+        }
+        let v = self.msix.vector(vector);
+        let vector_control: u32 = u32::from(v.masked);
+        let word = match field_offset {
+            0 => (v.message_address & 0xFFFF_FFFF) as u32,
+            4 => (v.message_address >> 32) as u32,
+            8 => v.message_data,
+            12 => vector_control,
+            _ => return crate::ioreq::all_ones_response(size), // mid-field access; not modeled
+        };
+        crate::ioreq::read_lane(word, 0, size)
+    }
+
+    // `size` isn't part of the field logic below — every field here is
+    // read/written as a plain 4-byte register regardless of the guest's
+    // access width, same as the rest of this table's fields.
+    fn msix_table_write(&mut self, offset_in_table: u64, _size: u32, value: u64) -> Vec<MsixOutcome> {
+        let vector = (offset_in_table / 16) as usize;
+        let field_offset = offset_in_table % 16;
+        if vector >= self.msix.vectors.len() {
+            return Vec::new();
+        }
+        match field_offset {
+            0 => {
+                let mut v = self.msix.vector(vector);
+                v.message_address = (v.message_address & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF);
+                self.msix.vectors[vector] = v;
+                Vec::new()
+            }
+            4 => {
+                let mut v = self.msix.vector(vector);
+                v.message_address = (v.message_address & 0xFFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32);
+                self.msix.vectors[vector] = v;
+                Vec::new()
+            }
+            8 => {
+                self.msix.vectors[vector].message_data = value as u32;
+                Vec::new()
+            }
+            12 => {
+                let masked = value & 0x1 != 0;
+                self.msix.set_masked(vector, masked).into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn msix_pba_read(&self, offset_in_pba: u64, size: u32) -> u64 {
+        // One bit per vector, packed into 32-bit words — word `w` covers
+        // vectors [32w, 32w+31].
+        let word_index = (offset_in_pba / 4) as usize;
+        let mut word: u32 = 0;
+        for bit in 0..32 {
+            let vector = word_index * 32 + bit;
+            if vector < self.msix.pending.len() && self.msix.pending[vector] {
+                word |= 1 << bit;
+            }
+        }
+        crate::ioreq::read_lane(word, 0, size)
+    }
+}
+
+/// `00:00.0` — a minimal PCI host bridge: class 0x0600, no BARs, no
+/// capabilities (Ra XXXII msg 1178: "class 0x0600, minimal"). This is
+/// CONVENTION, not a verified kernel requirement — Ra's own correction,
+/// msg 1180: `pci_scan_slot` handles each slot independently as far as
+/// either of us has checked, so 00:01.0 would likely be found with or
+/// without a device at slot 0. Kept anyway because it's what every real
+/// machine looks like and costs nothing; if someone needs to know
+/// whether it can be deleted, the answer is "probably, but neither of us
+/// has verified it," not "no."
+pub fn host_bridge_function() -> PciFunction {
+    let identity = FunctionIdentity {
+        vendor_id: 0x1AF4, // virtio's own PCI vendor ID — this bridge is ours, not a real chipset's
+        device_id: 0x0000,
+        revision_id: 0x01,
+        class_code: 0x06_00_00, // base=0x06 (bridge), subclass=0x00 (host bridge), prog_if=0x00
+        subsystem_vendor_id: 0x1AF4,
+        subsystem_id: 0x0000,
+        header_type: 0x00,
+    };
+    let config = ConfigSpace::new([BarKind::None; BAR_COUNT]).with_identity(&identity);
+    PciFunction { config, msix: MsixState::new(0) }
+}
+
+/// `00:01.0` — virtio-input (Ra XXXII msg 1178): vendor 0x1AF4, device
+/// 0x1040+18=0x1052 (the virtio 1.0 device-id convention: 0x1040 + the
+/// virtio device-type number; 18 is virtio-input's), class 0x0980
+/// (input, other). `bar0_base` is the guest-physical address BAR0
+/// answers at — derived from `HVM_BELOW_4G_MMIO_START`, never a literal
+/// (see `probe.rs`'s registration site for why).
+pub fn virtio_input_function(bar0_base: u32) -> PciFunction {
+    let identity = FunctionIdentity {
+        vendor_id: 0x1AF4,
+        device_id: 0x1052,
+        revision_id: 0x01,
+        class_code: 0x09_80_00, // base=0x09 (input device), subclass=0x80 (other), prog_if=0x00
+        subsystem_vendor_id: 0x1AF4,
+        subsystem_id: 18, // the virtio device-type number itself, per convention
+        header_type: 0x00,
+    };
+    let mut bars = [BarKind::None; BAR_COUNT];
+    bars[0] = BarKind::Memory32 { size: BAR0_SIZE, prefetchable: false };
+    let mut config = ConfigSpace::new(bars).with_identity(&identity);
+    // Program BAR0 to its derived base immediately — a real BIOS/UEFI or
+    // the guest's own PCI bus enumeration would normally do this, but
+    // Phase B answers `lspci` before any such enumeration necessarily
+    // runs a full assign pass, so the device starts already placed.
+    config.write(BAR0_OFFSET as u8, 4, bar0_base);
+    let config = config.with_capabilities(CAP_LIST_START, &build_capability_list());
+    PciFunction { config, msix: MsixState::new(MSIX_VECTOR_COUNT) }
 }
 
 /// An abstract memory-mapping action — this module has no real address

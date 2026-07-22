@@ -18,3 +18,4 @@
 #include <xenctrl.h>
 #include <xen/hvm/dm_op.h>
 #include <xen/hvm/ioreq.h>
+#include <xen/hvm/e820.h>

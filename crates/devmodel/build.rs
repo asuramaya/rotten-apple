@@ -65,6 +65,9 @@ fn main() {
         .allowlist_var("IOREQ_TYPE_.*")
         .allowlist_var("IOREQ_READ")
         .allowlist_var("IOREQ_WRITE")
+        // BAR0's base — a derived Xen ABI constant (ruling 2103335a: not
+        // a literal in our source), not our own invention.
+        .allowlist_var("HVM_BELOW_4G_.*")
         .allowlist_var("XEN_DOMCTL_.*") // pulled in only as needed by getdomaininfo
         .default_enum_style(bindgen::EnumVariation::Rust { non_exhaustive: false })
         .derive_debug(true)

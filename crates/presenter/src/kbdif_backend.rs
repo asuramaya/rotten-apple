@@ -204,6 +204,35 @@ pub struct InputDev {
     pub touch: bool,
 }
 
+/// Plain-language reason a device matched none of keyboard/pointer/touch,
+/// for someone who does not know the bitmask conventions (Ra XXXI,
+/// 2026-07-22: the classifier fix above added a new SILENT fall-through —
+/// a touchscreen whose driver never sets INPUT_PROP_DIRECT is now dropped
+/// entirely rather than caught by the old MT-axis-only test — and a device
+/// that silently fails to forward is exactly the shape this codebase keeps
+/// paying for: four swallowed-error bugs in the seal path, three unbounded
+/// log writers, an EPERM reported as "check dmesg", all the same disease).
+///
+/// Only called from the `else` of `if keyboard || has_rel || touch` in
+/// `parse_input_devices` below, so `has_rel` is ALREADY known false at
+/// every real call site (Ra XXXI, 2026-07-22: a `has_key && has_rel` arm
+/// here was dead code for exactly that reason — unreachable in a function
+/// whose entire point is that nothing should fail silently, which is its
+/// own kind of contradiction. No `has_rel` parameter; nothing to prove
+/// false twice).
+fn skip_reason(has_key: bool, has_abs: bool, has_mt_axes: bool, is_direct: bool) -> &'static str {
+    if has_abs && has_mt_axes && !is_direct {
+        "reports absolute multi-touch axes but not the kernel's \
+         \"this is a touchscreen\" marker — looks like a touchpad/trackpad, \
+         not a touchscreen"
+    } else if has_key {
+        "reports a small set of keys without the keyboard's repeat \
+         capability (e.g. a lid or power button)"
+    } else {
+        "no keyboard, pointer, or touchscreen capability recognized"
+    }
+}
+
 /// Classify `/proc/bus/input/devices` blocks into forwardable devices.
 ///
 /// Pure over the file's text so the parsing is testable: the EV bitmask
@@ -219,7 +248,15 @@ pub struct InputDev {
 /// INPUT_PROP_DIRECT (`B: PROP=`, always present, same convention as
 /// `B: EV=`) — set for a genuine touchscreen, absent (or POINTER) for a
 /// touchpad/trackpad. Both axes AND the DIRECT prop are required.
-pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
+///
+/// `log` is called once per SKIPPED device (a real /dev/input/eventN node
+/// that matched none of keyboard/pointer/touch) — this runs once per
+/// device at classification time, not per event, so there is no
+/// rate-limiting question here (do not reach for e2e9316's trace-gating
+/// pattern). A device that silently fails to forward should never again
+/// need a fresh debugging session to explain — it should already be one
+/// line in a log dom0 writes anyway.
+pub fn parse_input_devices(text: &str, log: impl Fn(&str)) -> Vec<InputDev> {
     let mut out = Vec::new();
     for block in text.split("\n\n") {
         let mut name = String::new();
@@ -251,9 +288,9 @@ pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
         let has_key = ev & (1 << EV_KEY) != 0;
         let has_rel = ev & (1 << EV_REL) != 0;
         let has_abs = ev & (1 << EV_ABS) != 0;
-        let touch = has_abs
-            && abs & (1 << ABS_MT_POSITION_X) != 0
-            && prop & (1 << INPUT_PROP_DIRECT) != 0;
+        let has_mt_axes = has_abs && abs & (1 << ABS_MT_POSITION_X) != 0;
+        let is_direct = prop & (1 << INPUT_PROP_DIRECT) != 0;
+        let touch = has_mt_axes && is_direct;
         // Buttons+relative motion = pointer. Lid/power buttons have EV_KEY
         // but a tiny mask, so require the full keyboard signature for
         // `keyboard` (REP bit 0x14 set) to avoid grabbing a power button.
@@ -262,6 +299,12 @@ pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
             out.push(InputDev {
                 path, name, keyboard, pointer: has_rel, touch,
             });
+        } else {
+            let reason = skip_reason(has_key, has_abs, has_mt_axes, is_direct);
+            log(&format!(
+                "vkbd: not forwarding \"{name}\" ({path}) — {reason} \
+                 (EV={ev:#x} ABS={abs:#x} PROP={prop:#x})"
+            ));
         }
     }
     out
@@ -357,7 +400,7 @@ pub fn serve_input(
 
     // Open every forwardable device dom0 has.
     let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-    let devs = parse_input_devices(&text);
+    let devs = parse_input_devices(&text, &log);
     let mut files: Vec<(InputDev, std::fs::File)> = Vec::new();
     for d in devs {
         match std::fs::File::open(&d.path) {
@@ -700,7 +743,7 @@ N: Name=\"VEN_06CB:00 06CB:CE7E Mouse\"
 H: Handlers=mouse2 event9
 B: PROP=0
 B: EV=7";
-        let devs = parse_input_devices(text);
+        let devs = parse_input_devices(text, |_| {});
         let by = |n: &str| devs.iter().find(|d| d.name == n).cloned();
         // The keyboard is forwarded; lid/power buttons are NOT (a stray
         // power button grab would be a very bad day).
@@ -747,5 +790,52 @@ B: EV=7";
             assert!(BTN_TOOL_RANGE.contains(&code),
                     "{code:#x} must be filtered off the KEY channel");
         }
+    }
+
+    #[test]
+    fn skipped_devices_are_logged_once_in_plain_language() {
+        // Ra XXXI, 2026-07-22: the classifier fix introduced a new SILENT
+        // fall-through (a touchscreen missing INPUT_PROP_DIRECT now drops
+        // entirely instead of being caught by the old MT-axis-only test).
+        // A device that fails to forward must never again need a fresh
+        // debugging session — it must already be one readable line here.
+        let text = "\
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name=\"Lid Switch\"
+H: Handlers=event0
+B: EV=21
+
+I: Bus=0018 Vendor=06cb Product=ce7e Version=0100
+N: Name=\"VEN_06CB:00 06CB:CE7E Touchpad\"
+H: Handlers=event10
+B: PROP=1
+B: EV=b
+B: ABS=260800000000003
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab54
+N: Name=\"AT Translated Set 2 keyboard\"
+H: Handlers=sysrq kbd event3
+B: EV=120013";
+        let lines = std::cell::RefCell::new(Vec::new());
+        let devs = parse_input_devices(text, |m: &str| lines.borrow_mut().push(m.to_string()));
+        let lines = lines.into_inner();
+        // The keyboard forwarded cleanly — no line for it.
+        assert!(!lines.iter().any(|l| l.contains("AT Translated Set 2 keyboard")),
+                "a forwarded device must not also be logged as skipped: {lines:?}");
+        assert_eq!(devs.len(), 1, "only the keyboard should have forwarded: {devs:?}");
+        // Lid Switch: named, plain-language reason, no hex dump required
+        // to understand it, but the raw bits are still there for a deeper
+        // look.
+        let lid = lines.iter().find(|l| l.contains("Lid Switch"))
+            .unwrap_or_else(|| panic!("Lid Switch must be logged as skipped: {lines:?}"));
+        assert!(lid.contains("no keyboard, pointer, or touchscreen"), "{lid}");
+        assert!(lid.contains("EV=0x21"), "raw bits still present for deep debugging: {lid}");
+        // The touchpad: named, and the reason must be understandable
+        // WITHOUT knowing what INPUT_PROP_DIRECT or ABS_MT_POSITION_X are.
+        let pad = lines.iter().find(|l| l.contains("VEN_06CB:00 06CB:CE7E Touchpad"))
+            .unwrap_or_else(|| panic!("touchpad must be logged as skipped: {lines:?}"));
+        assert!(pad.contains("looks like a touchpad/trackpad, not a touchscreen"), "{pad}");
+        assert!(!pad.to_lowercase().contains("input_prop"),
+                "the headline reason must not require knowing the property name: {pad}");
     }
 }

@@ -890,6 +890,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rotten-apple-devmodel"
+version = "0.0.1"
+dependencies = [
+ "bindgen",
+ "libc",
+]
+
+[[package]]
 name = "rotten-apple-dom0-memd"
 version = "0.0.1"
 dependencies = [

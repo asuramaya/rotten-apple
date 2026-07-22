@@ -1,0 +1,18 @@
+[package]
+name = "rotten-apple-devmodel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Seed of rotten-apple's own Xen device model (ruling ac261499): the E1 ioreq probe, and the crate the real virtio-pci/virtio-input device model grows into."
+
+[[bin]]
+name = "rotten-apple-devmodel-probe"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.71"

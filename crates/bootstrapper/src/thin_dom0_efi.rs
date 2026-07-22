@@ -181,6 +181,24 @@ impl std::fmt::Display for EspStageError {
 }
 impl std::error::Error for EspStageError {}
 
+/// Names `stage_esp` writes onto the ESP — the bare-metal lift's OWN
+/// complete boot-asset name set, which must agree with
+/// `rotten_apple_staging::DOM0_CORE_ASSET_NAMES` (what the GUEST-pushed
+/// `seal` path allows for `--kind dom0-core`) even though this is a
+/// different function in a different crate writing at a different time
+/// (Ra XXXI, 2026-07-22: a drift here is worse than a drift on the seal
+/// path — this is the bare-metal lift, the one writing an ESP with no
+/// prior working state to fall back to; a mismatch produces hardware
+/// that has never booted once). Named consts, not bare literals scattered
+/// through `stage_esp` below — referencing DOM0_CORE_ASSET_NAMES
+/// POSITIONALLY from here would trade a string-drift bug for an
+/// index-drift bug, the same one wearing a different type. The test
+/// below binds these four against that allowlist directly.
+const ESP_XEN_EFI_NAME: &str = "xen.efi";
+const ESP_KERNEL_NAME: &str = "vmlinuz";
+const ESP_INITRD_NAME: &str = "initrd.cpio.gz";
+const ESP_XEN_CFG_NAME: &str = "xen.cfg";
+
 /// Stage xen.efi + dom0 kernel + dom0 rootfs + the rendered xen.cfg onto
 /// the ESP via `rotten-apple-staging`'s promote path — the SAME
 /// hash-reverified temp+rename write build-from-inside uses, so there is
@@ -197,9 +215,9 @@ pub fn stage_esp(
 ) -> Result<(), EspStageError> {
     let dir = inputs.esp_mount.join(ESP_XEN_DIR);
     let copies: [(&Path, &str); 3] = [
-        (&inputs.xen_efi_source, "xen.efi"),
-        (&inputs.kernel_source,  "vmlinuz"),
-        (&inputs.initrd_source,  "initrd.cpio.gz"),
+        (&inputs.xen_efi_source, ESP_XEN_EFI_NAME),
+        (&inputs.kernel_source,  ESP_KERNEL_NAME),
+        (&inputs.initrd_source,  ESP_INITRD_NAME),
     ];
     if dry_run {
         for (src, name) in copies {
@@ -207,7 +225,7 @@ pub fn stage_esp(
                       src.display(), dir.join(name).display());
         }
         eprintln!("    [esp] would write {} ({} bytes)",
-                  dir.join("xen.cfg").display(), xen_cfg.len());
+                  dir.join(ESP_XEN_CFG_NAME).display(), xen_cfg.len());
         return Ok(());
     }
 
@@ -226,7 +244,7 @@ pub fn stage_esp(
         std::fs::copy(src, src_dir.join(name))
             .map_err(|e| err(&format!("copy {} into candidate", src.display()), &e))?;
     }
-    std::fs::write(src_dir.join("xen.cfg"), xen_cfg)
+    std::fs::write(src_dir.join(ESP_XEN_CFG_NAME), xen_cfg)
         .map_err(|e| err("write xen.cfg", &e))?;
     rotten_apple_staging::write_sums(&src_dir).map_err(|e| err("hash candidate", &e))?;
 
@@ -241,7 +259,7 @@ pub fn stage_esp(
     for (_, name) in copies {
         eprintln!("    [esp] {} -> {} (verified)", name, dir.join(name).display());
     }
-    eprintln!("    [esp] xen.cfg -> {} (verified)", dir.join("xen.cfg").display());
+    eprintln!("    [esp] xen.cfg -> {} (verified)", dir.join(ESP_XEN_CFG_NAME).display());
     eprintln!("    [esp] candidate {} promoted via staging::promote_local", cand.id);
     Ok(())
 }
@@ -607,6 +625,30 @@ Boot0005* Linux Firmware Updater\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubunt
         // must not make this test vacuously pass.
         assert_eq!(checked_kernel, 2, "expected a kernel= line in both sections: {cfg}");
         assert_eq!(checked_ramdisk, 2, "expected a ramdisk= line in both sections: {cfg}");
+    }
+
+    #[test]
+    fn esp_staged_names_are_members_of_the_sealed_allowlist() {
+        // Ra XXXI, 2026-07-22: the SAME literal-drift risk as the xen.cfg
+        // template bind above, but worse — stage_esp is the BARE-METAL
+        // LIFT's own copy list, hardcoded beside the xen_cfg text it
+        // receives as an argument, with nothing tying the two together.
+        // A drift here produces an ESP whose xen.cfg names files that
+        // were never copied, on hardware that has never booted once —
+        // the seal path at least fails against a machine that currently
+        // boots. Covers "xen.cfg" itself too: it's written OUTSIDE the
+        // copies array (stage_esp writes it separately from the raw
+        // `xen_cfg: &str` argument), so nothing previously checked it
+        // against the allowlist at all — it only ever matched by
+        // coincidence.
+        for name in [ESP_XEN_EFI_NAME, ESP_KERNEL_NAME, ESP_INITRD_NAME, ESP_XEN_CFG_NAME] {
+            assert!(
+                rotten_apple_staging::DOM0_CORE_ASSET_NAMES.contains(&name),
+                "{name:?} (staged by the bare-metal lift) must be a member \
+                 of the sealed allowlist (allowed: {:?})",
+                rotten_apple_staging::DOM0_CORE_ASSET_NAMES
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,9 @@ use std::process::ExitCode;
 
 mod build_dom0;
 mod enroll;
+mod key_bridge;
 mod submit;
+mod usbip_yubikey;
 
 use rotten_apple_backend::HypervisorBackend;
 use rotten_apple_backend_xen::XenBackend;
@@ -80,6 +82,26 @@ enum Commands {
         /// letting the presenter own the screen.
         #[arg(long)]
         capture: Option<PathBuf>,
+    },
+
+    /// Guest-side USB key-bridge watcher (ruling 3f874cdb): keeps a
+    /// Yubico master signing key attached from dom0 into THIS guest,
+    /// mirroring dom0's own usb-key-export.sh — rediscover fresh every
+    /// ~3s, remember nothing, because the busid renumbers on every
+    /// replug. Installed as a root systemd unit by `rotten-apple
+    /// install`; `seal` performs no privileged action anymore — it only
+    /// checks whether this watcher has done its job.
+    KeyBridge {
+        /// Run the watch loop forever. A flag rather than a bare
+        /// subcommand so a future one-shot `key-bridge status` has room
+        /// to land beside it without a breaking rename.
+        #[arg(long)]
+        watch: bool,
+        /// The desktop user whose hidraw ACL gets re-applied after every
+        /// attach. Baked into the systemd unit at install time — a root
+        /// daemon started by systemd has no SUDO_USER to fall back on.
+        #[arg(long)]
+        user: String,
     },
 
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
@@ -778,6 +800,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::KeyBridge { watch, user } => key_bridge::cmd_key_bridge(watch, user),
         Commands::BootMode { target, reboot, font } =>
             cmd_boot_mode(target, reboot, font),
         Commands::Rebuild { source } => cmd_rebuild(source),

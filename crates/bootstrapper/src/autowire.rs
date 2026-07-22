@@ -55,6 +55,19 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
                   orchestratord.display());
     }
 
+    // The key-bridge watcher (ruling 3f874cdb) is a SUBCOMMAND of the cli
+    // binary itself, not a separate adjunct binary — no existence gate,
+    // it's always available once cli_binary is. Unconditional
+    // enable+restart on every install matches orchestratord's own
+    // precedent above (not a new escalation of automatic behavior).
+    match write_key_bridge_systemd_unit(cli_binary, dry_run) {
+        Ok(()) => {
+            enable_and_restart_key_bridge(dry_run)?;
+            installed.push("key-bridge (systemd unit enabled, restarted)");
+        }
+        Err(e) => eprintln!("    [autowire key-bridge] skipped: {e}"),
+    }
+
     let mcp = dir.join("rotten-apple-mcp");
     if mcp.exists() {
         install_mcp_binary(&mcp, dry_run)?;
@@ -208,6 +221,86 @@ fn run(label: &'static str, args: &[&str]) -> Result<(), LiftError> {
 }
 
 // ---------------------------------------------------------------------------
+// Guest-side key-bridge watcher (ruling 3f874cdb, decision 560d310b)
+
+/// systemd unit for `rotten-apple key-bridge --watch`. Root (the watcher
+/// modprobes vhci-hcd, runs usbip attach, and ACLs fresh hidraw nodes —
+/// all things a desktop session can't do). `--user` is baked in at
+/// install time: a daemon started by systemd has no SUDO_USER to read,
+/// which is exactly the dead path this replaces (thread 560d310b).
+/// StandardOutput/Error=journal — journald is already size-capped, so
+/// this doesn't need a bespoke capped writer of its own; that machinery
+/// (state-log-cap.sh) exists for dom0's constrained state volume, not the
+/// guest's own disk.
+fn write_key_bridge_systemd_unit(cli_binary: &Path, dry_run: bool) -> Result<(), LiftError> {
+    let user = target_user()
+        .map_err(|e| LiftError::Command { step: "key-bridge target user", detail: e })?;
+    let unit = render_key_bridge_unit(cli_binary, &user);
+    let path = Path::new("/etc/systemd/system/rotten-apple-key-bridge.service");
+    if dry_run {
+        eprintln!("    [autowire key-bridge] would write {} ({} bytes, user={user})",
+                  path.display(), unit.len());
+        return Ok(());
+    }
+    std::fs::write(path, unit).map_err(|e|
+        LiftError::Command {
+            step: "install key-bridge systemd unit",
+            detail: format!("write {}: {e}", path.display()),
+        })?;
+    eprintln!("    [autowire key-bridge] → {} (user={user})", path.display());
+    Ok(())
+}
+
+/// Pure unit-text rendering, split out from the write step so the shape
+/// (ExecStart's args, User=root, journal routing) is testable without
+/// touching the filesystem.
+fn render_key_bridge_unit(cli_binary: &Path, user: &str) -> String {
+    format!(
+        r#"[Unit]
+Description=rotten-apple key-bridge — keeps dom0's exported YubiKey attached in this guest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart={} key-bridge --watch --user {user}
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        cli_binary.display()
+    )
+}
+
+fn enable_and_restart_key_bridge(dry_run: bool) -> Result<(), LiftError> {
+    if dry_run {
+        eprintln!("    [autowire key-bridge] would daemon-reload + enable + restart");
+        return Ok(());
+    }
+    run("systemctl daemon-reload",  &["daemon-reload"])?;
+    run("systemctl enable key-bridge",  &["enable",
+        "rotten-apple-key-bridge.service"])?;
+    run("systemctl restart key-bridge", &["restart",
+        "rotten-apple-key-bridge.service"])?;
+    eprintln!("    [autowire key-bridge] enabled + restarted");
+    Ok(())
+}
+
+/// The desktop user to run guest-side adjuncts as/for. `SUDO_USER` when
+/// install ran under sudo (the common case); `USER` otherwise. Shared
+/// with the MCP registration below rather than re-derived.
+fn target_user() -> Result<String, String> {
+    std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("USER"))
+        .map_err(|_| "no SUDO_USER or USER in env".to_string())
+}
+
+// ---------------------------------------------------------------------------
 // MCP binary + Claude Code registration
 
 fn install_mcp_binary(src: &Path, dry_run: bool) -> Result<(), LiftError> {
@@ -233,9 +326,7 @@ fn install_mcp_binary(src: &Path, dry_run: bool) -> Result<(), LiftError> {
 /// what exists, since dropping a `.claude.json` into a home that doesn't
 /// use Claude Code is noise).
 fn register_mcp_with_claude(dry_run: bool) -> Result<bool, String> {
-    let target_user = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .map_err(|_| "no SUDO_USER or USER in env".to_string())?;
+    let target_user = target_user()?;
     let home = home_for_user(&target_user)
         .ok_or_else(|| format!("no home dir for user {target_user}"))?;
     let path = home.join(".claude.json");
@@ -439,5 +530,21 @@ mod tests {
     fn home_for_unknown_user_returns_none() {
         // Unlikely a user named this exists in /etc/passwd on any host.
         assert!(home_for_user("definitely-not-a-real-user-zzz9999").is_none());
+    }
+
+    #[test]
+    fn key_bridge_unit_runs_as_root_but_names_the_desktop_user() {
+        // The whole point of baking --user into the unit: a root daemon
+        // started by systemd has no SUDO_USER to fall back on (thread
+        // 560d310b — reading it was the dead path this replaces).
+        let unit = render_key_bridge_unit(Path::new("/usr/local/bin/rotten-apple"), "asuramaya");
+        assert!(unit.contains("User=root"), "the daemon itself must run as root: {unit}");
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/rotten-apple key-bridge --watch --user asuramaya"),
+            "the target user must be baked into ExecStart, not read from the environment: {unit}"
+        );
+        assert!(unit.contains("StandardOutput=journal") && unit.contains("StandardError=journal"),
+                "must route through the already-capped journal, not a bespoke log file: {unit}");
+        assert!(unit.contains("Restart=always"), "a crashed watcher must come back: {unit}");
     }
 }

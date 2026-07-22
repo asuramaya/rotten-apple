@@ -565,6 +565,51 @@ Boot0005* Linux Firmware Updater\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubunt
     }
 
     #[test]
+    fn xen_cfg_kernel_and_ramdisk_names_are_members_of_the_sealed_allowlist() {
+        // Ra XXXI, 2026-07-22: TWO independent sources of the same
+        // truth — this template's own "vmlinuz"/"initrd.cpio.gz"
+        // literals, and rotten_apple_staging::DOM0_CORE_ASSET_NAMES
+        // (what `seal` refuses to push under any other name for
+        // --kind dom0-core) — with no compile-time link between them.
+        // If either is ever renamed without the other, the failure
+        // lands on a boot, not a build. This test IS the bind: it
+        // fails the moment the two drift, rather than trusting them to
+        // stay in sync by hand. Parses the GENERATED text rather than
+        // asserting a hardcoded name, so it catches a future rename on
+        // either side, not just today's.
+        let cfg = render_xen_cfg(&sample_inputs());
+        let mut checked_kernel = 0;
+        let mut checked_ramdisk = 0;
+        for line in cfg.lines() {
+            if let Some(rest) = line.strip_prefix("kernel=") {
+                let name = rest.split_whitespace().next()
+                    .expect("kernel= must name a file before any cmdline args");
+                assert!(
+                    rotten_apple_staging::DOM0_CORE_ASSET_NAMES.contains(&name),
+                    "xen.cfg's kernel= names {name:?}, which seal would refuse \
+                     to promote as a dom0-core asset (allowed: {:?})",
+                    rotten_apple_staging::DOM0_CORE_ASSET_NAMES
+                );
+                checked_kernel += 1;
+            }
+            if let Some(name) = line.strip_prefix("ramdisk=") {
+                assert!(
+                    rotten_apple_staging::DOM0_CORE_ASSET_NAMES.contains(&name),
+                    "xen.cfg's ramdisk= names {name:?}, which seal would refuse \
+                     to promote as a dom0-core asset (allowed: {:?})",
+                    rotten_apple_staging::DOM0_CORE_ASSET_NAMES
+                );
+                checked_ramdisk += 1;
+            }
+        }
+        // Both sections (thindom0 + recovery) must actually have been
+        // walked — a template change that silently drops a section
+        // must not make this test vacuously pass.
+        assert_eq!(checked_kernel, 2, "expected a kernel= line in both sections: {cfg}");
+        assert_eq!(checked_ramdisk, 2, "expected a ramdisk= line in both sections: {cfg}");
+    }
+
+    #[test]
     fn esp_mount_parsed_from_mountinfo() {
         let info = "\
 22 25 0:21 / /sys rw - sysfs sysfs rw

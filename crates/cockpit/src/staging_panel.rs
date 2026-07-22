@@ -143,9 +143,25 @@ pub fn pending_attention(entries: &[Entry]) -> PendingAttention {
 
 /// Pending candidates, stably ordered, with their signature presence.
 pub fn list_pending() -> Vec<Entry> {
-    let mut v: Vec<Entry> = staging()
-        .list()
-        .unwrap_or_default()
+    let cands = match staging().list() {
+        Ok(c) => c,
+        Err(e) => {
+            // A real read failure (permission denied, I/O error — NOT
+            // the pending dir simply not existing yet, which Staging::
+            // list() already treats as Ok(empty)) used to be invisible
+            // to every caller here: auto_pass, the guidance band's
+            // pending count, cockpit's startup scan all read it as
+            // "nothing pending" (Ra XXXI, 2026-07-22 — the same swallow
+            // shape as the rest of that night). Logged rather than
+            // threaded through the return type: Entry's callers are
+            // numerous and none handle a Result today, and staging.log
+            // is already the forensic trail for exactly this class of
+            // event.
+            log_line(&format!("list_pending: could not read {PENDING_ROOT}: {e}"));
+            Vec::new()
+        }
+    };
+    let mut v: Vec<Entry> = cands
         .into_iter()
         .map(|cand| {
             let dir = Path::new(PENDING_ROOT).join(&cand.id);

@@ -177,8 +177,10 @@ done",
 
 /// One remote shell loop listing (one candidate id per line) every pending
 /// candidate that is fully staged but not yet signed — exactly what
-/// `seal`'s zero-arg discovery needs, and the same condition the cockpit's
-/// [S] panel already renders as "awaiting signature" (`!has_sig`).
+/// `seal`'s zero-arg discovery needs, and the same condition the
+/// guidance band's unsigned-pending case renders (`!has_sig`, ruling
+/// 4f6f4ab1 — this used to be the [S] panel's own "awaiting signature",
+/// retired along with the panel).
 fn list_awaiting_signature_cmd(pending_root: &str) -> String {
     format!(
         "for d in {root}/*/; do \
@@ -576,8 +578,21 @@ fn seal_dom0_pending(namespace: &str, key_handle: &Path, label: Option<String>) 
                 listing.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
             match ids.len() {
                 0 => {
-                    eprintln!("seal: no pending candidate on dom0 is staged and unsigned.");
-                    eprintln!("Push one first: rotten-apple seal <assets…>");
+                    // Literally true and yet routinely the SUCCESS case
+                    // in the vocabulary of failure (Ra XXXI, 2026-07-22:
+                    // the operator hit this after a signature had
+                    // already landed, read it as something having gone
+                    // wrong, and it cost a diagnostic detour before the
+                    // string got traced). This listing is scoped to
+                    // STAGED-AND-UNSIGNED only, so an empty result most
+                    // often means the last push already got signed and
+                    // is simply waiting on dom0's own ~20s pass to
+                    // promote it — say that first, not "nothing here".
+                    eprintln!("seal: no unsigned candidate is waiting on dom0.");
+                    eprintln!("If you just pushed one, it's most likely already signed and");
+                    eprintln!("waiting on dom0's own pass (~20s) to promote it — check the");
+                    eprintln!("cockpit's guidance band. Otherwise, push a new one:");
+                    eprintln!("  rotten-apple seal <assets…>");
                     return ExitCode::from(2);
                 }
                 1 => ids[0].to_string(),

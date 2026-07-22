@@ -61,6 +61,16 @@ const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
+// linux/input.h: the kernel's own discriminator between a touchscreen
+// (INPUT_PROP_DIRECT — you touch what you're pointing at) and an indirect
+// pointing device like a touchpad (INPUT_PROP_POINTER, or no prop at all).
+// Bit position, same convention as EV_*/ABS_MT_* above (used with `1 <<`).
+const INPUT_PROP_DIRECT: u16 = 0x01;
+// linux/input-event-codes.h: BTN_TOOL_PEN..BTN_TOOL_QUADTAP, a contiguous
+// block of tool/stylus/multi-finger STATE codes (not buttons) that still
+// arrive as EV_KEY. xen_kbdfront has no mapping for any of them — see the
+// filter at the EV_KEY dispatch site below.
+const BTN_TOOL_RANGE: std::ops::RangeInclusive<u16> = 0x140..=0x14f;
 // The break-glass chord (ruling 58b0d7e3): Super+Shift+Esc, chosen because
 // nothing inside a guest uses it — unlike Ctrl+], which telnet/screen do.
 const KEY_ESC: u16 = 1;
@@ -198,8 +208,17 @@ pub struct InputDev {
 ///
 /// Pure over the file's text so the parsing is testable: the EV bitmask
 /// says what a device can emit — 0x120013-style masks (SYN|KEY|MSC|LED|REP)
-/// are keyboards, EV_REL (bit 2) means a pointer, EV_ABS (bit 3) with
-/// multitouch axes means a touchscreen.
+/// are keyboards, EV_REL (bit 2) means a pointer. EV_ABS (bit 3) with
+/// multitouch axes is necessary but NOT sufficient for a touchscreen — a
+/// touchpad reports ABS_MT_POSITION_X too, since it is an absolute device
+/// within its own pad even though it is an INDIRECT pointer (metal
+/// 2026-07-22: a Dell touchpad got classified as a touchscreen this way,
+/// forwarding its tool-state codes — BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP —
+/// down the KEY channel, where xen_kbdfront has no mapping for them:
+/// "unhandled keycode 0x145"). The kernel's own discriminator is
+/// INPUT_PROP_DIRECT (`B: PROP=`, always present, same convention as
+/// `B: EV=`) — set for a genuine touchscreen, absent (or POINTER) for a
+/// touchpad/trackpad. Both axes AND the DIRECT prop are required.
 pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
     let mut out = Vec::new();
     for block in text.split("\n\n") {
@@ -207,6 +226,7 @@ pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
         let mut handler = None;
         let mut ev: u64 = 0;
         let mut abs: u64 = 0;
+        let mut prop: u64 = 0;
         for line in block.lines() {
             if let Some(n) = line.strip_prefix("N: Name=") {
                 name = n.trim().trim_matches('"').to_string();
@@ -218,6 +238,8 @@ pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
                 }
             } else if let Some(b) = line.strip_prefix("B: EV=") {
                 ev = u64::from_str_radix(b.trim(), 16).unwrap_or(0);
+            } else if let Some(b) = line.strip_prefix("B: PROP=") {
+                prop = u64::from_str_radix(b.trim(), 16).unwrap_or(0);
             } else if let Some(b) = line.strip_prefix("B: ABS=") {
                 // The last word is the low 64 bits of the ABS bitmask.
                 abs = b.split_whitespace().last()
@@ -229,8 +251,9 @@ pub fn parse_input_devices(text: &str) -> Vec<InputDev> {
         let has_key = ev & (1 << EV_KEY) != 0;
         let has_rel = ev & (1 << EV_REL) != 0;
         let has_abs = ev & (1 << EV_ABS) != 0;
-        // A touchscreen reports the multi-touch position axes (0x35/0x36).
-        let touch = has_abs && abs & (1 << ABS_MT_POSITION_X) != 0;
+        let touch = has_abs
+            && abs & (1 << ABS_MT_POSITION_X) != 0
+            && prop & (1 << INPUT_PROP_DIRECT) != 0;
         // Buttons+relative motion = pointer. Lid/power buttons have EV_KEY
         // but a tiny mask, so require the full keyboard signature for
         // `keyboard` (REP bit 0x14 set) to avoid grabbing a power button.
@@ -466,6 +489,16 @@ pub fn serve_input(
                         if value == 2 {
                             continue; // autorepeat: the frontend repeats
                         }
+                        if BTN_TOOL_RANGE.contains(&code) {
+                            // Tool/stylus/multi-finger STATE (BTN_TOOL_*,
+                            // BTN_TOUCH, BTN_STYLUS*) — not a button,
+                            // xen_kbdfront has no mapping for it (metal
+                            // 2026-07-22: "unhandled keycode 0x145" etc).
+                            // A genuine touchscreen's touch/release already
+                            // travels via ABS_MT_TRACKING_ID → MTOUCH below;
+                            // this channel is not that device's job either.
+                            continue;
+                        }
                         // Caps/Num/Scroll Lock LED sync: while grabbed, the
                         // kernel's own LED handling is suppressed for this
                         // device, and the guest only has a virtual vkbd LED
@@ -620,8 +653,13 @@ mod tests {
 
     #[test]
     fn classifies_dom0s_real_input_devices() {
-        // Verbatim shapes from the operator's dom0 (2026-07-19) plus a
-        // synthetic touchscreen.
+        // Verbatim shapes from the operator's dom0 (2026-07-19), a
+        // synthetic ELAN-shaped touchscreen (now carrying its real
+        // PROP=2/INPUT_PROP_DIRECT — metal 2026-07-22), and a synthetic
+        // Dell-shaped touchpad pair: the absolute multitouch node (ABS_MT
+        // present, PROP=1/INPUT_PROP_POINTER, NOT direct) plus its
+        // synthesized relative companion (EV_REL, the actual motion
+        // source once the pad is correctly NOT classified as touch).
         let text = "\
 I: Bus=0019 Vendor=0000 Product=0005 Version=0000
 N: Name=\"Lid Switch\"
@@ -644,10 +682,24 @@ H: Handlers=mouse0 event6
 B: EV=7
 
 I: Bus=0018 Vendor=04f3 Product=0033 Version=0100
-N: Name=\"Fake Touchscreen\"
+N: Name=\"ELAN2097:00 04F3:2A15\"
 H: Handlers=event7
+B: PROP=2
 B: EV=b
-B: ABS=260800000000003";
+B: ABS=260800000000003
+
+I: Bus=0018 Vendor=06cb Product=ce7e Version=0100
+N: Name=\"VEN_06CB:00 06CB:CE7E Touchpad\"
+H: Handlers=event10
+B: PROP=1
+B: EV=b
+B: ABS=260800000000003
+
+I: Bus=0018 Vendor=06cb Product=ce7e Version=0100
+N: Name=\"VEN_06CB:00 06CB:CE7E Mouse\"
+H: Handlers=mouse2 event9
+B: PROP=0
+B: EV=7";
         let devs = parse_input_devices(text);
         let by = |n: &str| devs.iter().find(|d| d.name == n).cloned();
         // The keyboard is forwarded; lid/power buttons are NOT (a stray
@@ -660,8 +712,40 @@ B: ABS=260800000000003";
         // Pointer: EV_REL present.
         let mouse = by("PS/2 Generic Mouse").expect("mouse forwarded");
         assert!(mouse.pointer && !mouse.keyboard);
-        // Touch: EV_ABS with the multi-touch X axis in the low ABS word.
-        let ts = by("Fake Touchscreen").expect("touchscreen forwarded");
+        // Touch: EV_ABS with the multi-touch X axis AND INPUT_PROP_DIRECT.
+        let ts = by("ELAN2097:00 04F3:2A15").expect("touchscreen forwarded");
         assert!(ts.touch);
+        // THE REGRESSION: a touchpad reports the SAME multi-touch axes as
+        // a touchscreen but is PROP=POINTER, not DIRECT — it must NOT be
+        // classified as touch, and since it has neither REL nor the full
+        // keyboard signature either, it must not be forwarded AT ALL (the
+        // relative companion below is what actually drives the cursor).
+        assert!(
+            by("VEN_06CB:00 06CB:CE7E Touchpad").is_none(),
+            "an ABS_MT device without INPUT_PROP_DIRECT must not be treated \
+             as a touchscreen, and must not be forwarded on any other basis"
+        );
+        // The touchpad's synthesized relative node is the real motion +
+        // button source and must still work.
+        let pad_mouse = by("VEN_06CB:00 06CB:CE7E Mouse")
+            .expect("the touchpad's relative companion must still forward");
+        assert!(pad_mouse.pointer && !pad_mouse.touch);
+    }
+
+    #[test]
+    fn btn_tool_range_excludes_mouse_buttons() {
+        // The filter that keeps BTN_TOOL_FINGER (0x145) etc. off the KEY
+        // channel must not also eat BTN_LEFT/RIGHT/MIDDLE (0x110-0x112) —
+        // those still need to reach the guest as real clicks.
+        for code in [0x110u16, 0x111, 0x112, 0x113, 0x114] {
+            assert!(!BTN_TOOL_RANGE.contains(&code),
+                    "mouse button {code:#x} must not fall in the tool range");
+        }
+        // The actual codes seen in the operator's dmesg, plus the rest of
+        // the contiguous tool/stylus/multi-finger block they belong to.
+        for code in [0x140u16, 0x145, 0x14a, 0x14d, 0x14f] {
+            assert!(BTN_TOOL_RANGE.contains(&code),
+                    "{code:#x} must be filtered off the KEY channel");
+        }
     }
 }

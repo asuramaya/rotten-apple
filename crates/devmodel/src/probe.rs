@@ -10,12 +10,30 @@
 //! `uncompleted_ioreq_tests`).
 //!
 //! Structure: three RAII guards (`Handles`, `IoreqServer`, `MappedPage`)
-//! so a failure at any step — including a Ctrl-C mid-event-loop — unwinds
-//! through normal `Drop`, in the reverse order they were acquired.
-//! Nothing here calls `std::process::exit`; the signal handler only sets
-//! a flag, and `main` lets the stack unwind so every guard's `Drop` runs
-//! ("clean teardown on SIGINT/SIGTERM... a leaked ioreq server on a live
-//! domain is a mess I do not want to debug later" — msg 1165).
+//! so a failure during SETUP — before the fork described below —
+//! unwinds through normal `Drop`, in the reverse order they were
+//! acquired ("clean teardown on SIGINT/SIGTERM... a leaked ioreq server
+//! on a live domain is a mess I do not want to debug later" — msg 1165).
+//!
+//! **Two processes, not one, once setup finishes (Ra XXXIV, msg
+//! 3641/thread `dbac6d21`).** Xen's `wait_for_io()` has no timeout, and
+//! `ioreq_server_disable()` does not wake blocked waiters — so if the
+//! process servicing requests dies with one outstanding (`SIGKILL`, OOM,
+//! a segfault), NO in-process code runs at all, and R1's `catch_unwind`
+//! plus `UncompletedIoreq`'s `Drop` guard — both real, both correct —
+//! are defeated by construction, because Drop only runs on a normal
+//! unwind within the SAME process. `run()` forks after setup (server
+//! created+registered, page mapped, evtchns bound) but BEFORE `enable()`
+//! — the reaper (parent) must exist before real traffic can start. The
+//! worker (child) gets `PR_SET_PDEATHSIG(SIGTERM)`, enables the server,
+//! and services requests exactly as this file always has; the reaper
+//! does nothing but `waitpid()`, and on ANY worker exit — clean or not —
+//! walks every per-vcpu slot, completes anything still outstanding
+//! through the REAL `complete_slot` path (R3/R4 hold across the process
+//! boundary too), notifies the matching evtchn, and only then lets its
+//! own `server`/`page`/`handles` drop, tearing the whole thing down
+//! exactly once. See `fork_and_reap`'s own doc for why the WORKER must
+//! `std::process::exit` rather than ever `return` from `run()` normally.
 
 use crate::ioreq::{self, DecodedIoreq, RawIoreqFields};
 use crate::pciconfig;
@@ -476,7 +494,203 @@ impl Drop for UncompletedIoreq {
 
 pub struct RunConfig {
     pub domid: u32,
+    /// See `main.rs`'s `DEFAULT_MAX_SECONDS` doc — the worker tears
+    /// itself down after this long rather than outliving the operator's
+    /// attention.
+    pub max_seconds: u64,
     pub log: Box<dyn FnMut(&str)>,
+}
+
+// ---------------------------------------------------------------------
+// The fork-reaper (Ra XXXIV, msg 3641/thread `dbac6d21`). See `probe.rs`'s
+// module doc for WHY; this section is HOW.
+
+/// How the child (worker) actually ended, as `waitpid`'s status word
+/// decodes it — deliberately not just "did it succeed": `SIGKILL`/OOM/a
+/// segfault all land in `Signaled`, and that is the exact case this
+/// whole mechanism exists for, so the reaper's own log line needs to be
+/// able to say which one happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildExit {
+    Exited(i32),
+    Signaled(i32),
+}
+
+/// Which role THIS process now has, the instant after `fork_and_reap`
+/// returns — Rust's ownership model doesn't span processes, so there is
+/// no single value representing "the child"; each process gets its own
+/// answer to "which one am I", and `run()` branches on it.
+enum ForkRole {
+    /// This process is the reaper (the parent). Reaping already
+    /// happened by the time this variant exists — there is nothing left
+    /// to do but report and let this process's own `server`/`page`/
+    /// `handles` drop normally, which is the ONLY place teardown happens
+    /// (see `fork_and_reap`'s doc for why the worker must never do this
+    /// too).
+    Reaper { child_exit: ChildExit, completed_vcpus: Vec<u32> },
+    /// This process is the worker (the child). Proceed to `enable()` and
+    /// the event loop.
+    Worker,
+}
+
+/// Walk every slot `0..=max_vcpu_id` via `slot_for` and complete any that
+/// are still `STATE_IOREQ_READY` or `STATE_IOREQ_INPROCESS` with a safe
+/// sentinel, through the exact same `complete_slot` primitive normal
+/// dispatch uses — R3/R4 (never write `STATE_IOREQ_NONE`, exactly once)
+/// hold here too, across whatever boundary put this slot in that state.
+/// A slot already at `STATE_IORESP_READY` (already answered) or
+/// `STATE_IOREQ_NONE` (nothing posted) is left untouched — touching
+/// either would be the double-write R4 exists to prevent, not a missed
+/// case. Returns the vcpu indices actually completed, so the caller
+/// knows which evtchn ports to notify.
+///
+/// `slot_for` is a closure rather than `&MappedPage` directly — the same
+/// raw-pointer polymorphism `dispatch_one_ioreq_with` already uses —
+/// specifically so this can be driven against a heap-allocated or
+/// `mmap`'d fake slot in tests with zero Xen FFI, not just a real mapped
+/// page.
+fn reap_pending_slots(
+    max_vcpu_id: u32,
+    slot_for: impl Fn(u32) -> *mut sys::ioreq,
+    log: &mut dyn FnMut(&str),
+) -> Vec<u32> {
+    let mut completed = Vec::new();
+    for vcpu in 0..=max_vcpu_id {
+        let slot = slot_for(vcpu);
+        let raw = read_slot(slot);
+        let state = ioreq::IoreqState::from_raw(raw.state);
+        if state != ioreq::IoreqState::Ready && state != ioreq::IoreqState::InProcess {
+            continue;
+        }
+        let decoded = ioreq::decode(raw);
+        let response = crate::safety::sentinel_response(decoded.dir, decoded.size, decoded.data);
+        complete_slot(slot, &decoded, response);
+        log(&format!("reaper: completed vcpu {vcpu}'s outstanding ioreq (was {state:?})"));
+        completed.push(vcpu);
+    }
+    completed
+}
+
+/// Fork a reaper/worker pair and, in the reaper, block until the worker
+/// exits and reap it — the testable core, generic over `slot_for`
+/// (see [`reap_pending_slots`]) and `notify` (called once per vcpu
+/// [`reap_pending_slots`] actually completed) so a test can drive the
+/// REAL `fork`/`waitpid`/`PR_SET_PDEATHSIG` plumbing against a fake
+/// shared page with zero Xen FFI. [`fork_and_reap`] is the thin
+/// production shim that supplies real ones.
+///
+/// # Why the worker must `std::process::exit`, never `return`
+/// The CHILD branch below returns [`ForkRole::Worker`] and nothing
+/// else — it does NOT touch `server`/`page`/`handles`. That is
+/// deliberate: this function cannot stop the caller from later letting
+/// those drop normally, so the CONTRACT is on `run()`'s worker
+/// continuation instead — it must call `std::process::exit` (which runs
+/// no destructors for variables still in scope) rather than ever
+/// `return`ing from `run()`. If the worker returned normally instead,
+/// its own copy of the guards would drop IN THE CHILD, disabling and
+/// destroying the server from a process the parent has no way to know
+/// already did that — and the parent would then try to do it AGAIN once
+/// `waitpid` below returns. Keeping teardown in exactly one process, on
+/// every exit path, is what avoids that question ever coming up.
+///
+/// # Safety of forking here specifically
+/// This runs after all setup (handles opened, server created, page
+/// mapped, evtchns bound) and before `enable()` — the reaper must exist
+/// before real guest traffic can start being routed to us at all, which
+/// is the entire point (Ra XXXIV: "fork AFTER setup... BEFORE
+/// servicing"). `fork()`'s own hazards (only the calling thread survives
+/// in the child; a lock another thread held at fork time can deadlock
+/// the child on its first use) do not apply to production use here: this
+/// binary is single-threaded start to finish, `install_signal_handlers`
+/// notwithstanding (a signal handler is not a thread).
+fn fork_and_reap_with(
+    slot_for: impl Fn(u32) -> *mut sys::ioreq,
+    max_vcpu_id: u32,
+    mut notify: impl FnMut(u32),
+    log: &mut dyn FnMut(&str),
+) -> Result<ForkRole, String> {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!("fork: {}", last_os_error()));
+    }
+    if pid == 0 {
+        // CHILD (worker). SAFETY: PR_SET_PDEATHSIG takes no pointer
+        // arguments and is documented safe to call unconditionally; a
+        // dead parent then delivers SIGTERM to us, which re-uses the
+        // EXACT SAME clean-shutdown path SIGINT/SIGTERM already trigger
+        // (`on_shutdown_signal`/`SHUTDOWN`) — no new signal-handling
+        // logic needed for "the reaper itself died" specifically.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+        }
+        return Ok(ForkRole::Worker);
+    }
+
+    // PARENT (reaper). Keep this path the smallest, dullest code in the
+    // crate on purpose — no logging loop, no allocation beyond one Vec
+    // sized by vcpu count — because it is the code that must not fail
+    // (Ra XXXIV's own framing: "it is the code that must not fail").
+    let mut status: libc::c_int = 0;
+    let wait_rc = loop {
+        // SAFETY: pid came from the fork() call immediately above in
+        // this same process; waitpid on our own direct child with a
+        // valid out-pointer is always safe to call.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc < 0 && last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            // The reaper installed the SAME SIGINT/SIGTERM handler the
+            // worker did (signal dispositions survive fork), so an
+            // interactive Ctrl-C hits BOTH processes directly, not just
+            // the worker — EINTR here does not mean the worker died, it
+            // means retry. Treating it as fatal would return an error
+            // from `run()` WITHOUT ever reaping, defeating this whole
+            // mechanism on the single most ordinary shutdown path there
+            // is.
+            continue;
+        }
+        break rc;
+    };
+    if wait_rc < 0 {
+        return Err(format!("waitpid(child={pid}): {}", last_os_error()));
+    }
+    let child_exit = if libc::WIFSIGNALED(status) {
+        ChildExit::Signaled(libc::WTERMSIG(status))
+    } else {
+        ChildExit::Exited(libc::WEXITSTATUS(status))
+    };
+    log(&format!("reaper: worker (pid {pid}) exited: {child_exit:?} — reaping any outstanding ioreq"));
+
+    let completed_vcpus = reap_pending_slots(max_vcpu_id, slot_for, log);
+    for &vcpu in &completed_vcpus {
+        notify(vcpu);
+    }
+
+    Ok(ForkRole::Reaper { child_exit, completed_vcpus })
+}
+
+/// Production wrapper over [`fork_and_reap_with`]: real slots off `page`,
+/// real evtchn notify through `handles.xce` for whichever bound port
+/// matches a completed vcpu.
+fn fork_and_reap(
+    handles: &Handles,
+    page: &MappedPage,
+    bound: &[(sys::evtchn_port_t, u32)],
+    max_vcpu_id: u32,
+    log: &mut dyn FnMut(&str),
+) -> Result<ForkRole, String> {
+    fork_and_reap_with(
+        |vcpu| page.slot(vcpu),
+        max_vcpu_id,
+        |vcpu| {
+            if let Some(&(port, _)) = bound.iter().find(|(_, v)| *v == vcpu) {
+                // SAFETY: `port` came from this same process's own
+                // earlier successful `xenevtchn_bind_interdomain` call,
+                // before the fork; `handles.xce`'s fd is still open in
+                // this process (the reaper never closes it early).
+                let _ = unsafe { sys::xenevtchn_notify(handles.xce, port) };
+            }
+        },
+        log,
+    )
 }
 
 /// Run E1 end to end: open handles, create+configure the ioreq server,
@@ -594,20 +808,47 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         u64::from(bar0_base) + u64::from(pciconfig::BAR0_SIZE) - 1,
     ));
 
-    server.enable()?;
-    (cfg.log)("ioreq server enabled — watching for conf1 traffic");
+    // Setup is complete and the server is NOT yet enabled — fork here,
+    // before any real traffic can be routed to us. See this file's
+    // module doc and `fork_and_reap`'s own doc for the full argument.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(cfg.max_seconds);
+    (cfg.log)("setup complete — forking a reaper before enabling the server (Ra XXXIV, thread dbac6d21)");
+    match fork_and_reap(&handles, &page, &bound, max_vcpu_id, &mut cfg.log)? {
+        ForkRole::Reaper { child_exit, completed_vcpus } => {
+            (cfg.log)(&format!(
+                "reaper: tearing down — worker exit={child_exit:?}, {} outstanding ioreq(s) completed",
+                completed_vcpus.len(),
+            ));
+            return Ok(());
+            // `page`, `server`, `handles` drop here, in the REAPER ONLY,
+            // in reverse declaration order: page unmapped, server
+            // disabled+destroyed, handles closed. The worker (child)
+            // never reaches this line — see `fork_and_reap`'s doc.
+        }
+        ForkRole::Worker => {}
+    }
+
+    // From here down, this process is the worker. No `?` past this
+    // point: a setup failure here must still exit without running this
+    // process's own copy of `server`/`page`/`handles`'s Drop — see
+    // `fork_and_reap`'s doc for why that responsibility belongs to the
+    // reaper alone, on every exit path, not just the crash ones.
+    if let Err(e) = server.enable() {
+        (cfg.log)(&format!("worker: {e}"));
+        std::process::exit(1);
+    }
+    (cfg.log)("worker: ioreq server enabled — watching for conf1 traffic");
 
     let evtchn_fd = unsafe { sys::xenevtchn_fd(handles.xce) };
     if evtchn_fd < 0 {
-        return Err(format!("xenevtchn_fd: {}", last_os_error()));
+        (cfg.log)(&format!("worker: xenevtchn_fd: {}", last_os_error()));
+        std::process::exit(1);
     }
 
-    event_loop(&handles, &page, evtchn_fd, &bound, &mut cfg.log, &mut devices);
+    event_loop(&handles, &page, evtchn_fd, &bound, &mut cfg.log, &mut devices, deadline);
 
-    (cfg.log)("shutting down — tearing down ioreq server and unmapping");
-    Ok(())
-    // `page`, `server`, `handles` drop here, in reverse declaration
-    // order: page unmapped, server disabled+destroyed, handles closed.
+    (cfg.log)("worker: event loop returned — exiting without running local teardown (the reaper owns it)");
+    std::process::exit(0);
 }
 
 /// The two PCI functions Phase B presents, and BAR0's derived base —
@@ -757,10 +998,10 @@ impl Devices {
     }
 }
 
-/// Poll the evtchn fd with a timeout so `SHUTDOWN` gets noticed promptly
-/// even with no traffic; on each pending port, decode+log+complete the
-/// matching vcpu's slot. Not unit-tested (needs a live evtchn fd and a
-/// real hypervisor-shared page) — see module doc.
+/// Poll the evtchn fd with a timeout so `SHUTDOWN` (and `deadline`) gets
+/// noticed promptly even with no traffic; on each pending port,
+/// decode+log+complete the matching vcpu's slot. Not unit-tested (needs
+/// a live evtchn fd and a real hypervisor-shared page) — see module doc.
 fn event_loop(
     handles: &Handles,
     page: &MappedPage,
@@ -768,6 +1009,7 @@ fn event_loop(
     bound: &[(sys::evtchn_port_t, u32)],
     log: &mut dyn FnMut(&str),
     devices: &mut Devices,
+    deadline: std::time::Instant,
 ) {
     let mut pfd = libc::pollfd { fd: evtchn_fd, events: libc::POLLIN, revents: 0 };
     // CONFIG_ADDRESS's real value, latched byte-lane-by-byte-lane on
@@ -786,6 +1028,10 @@ fn event_loop(
     // result, not a compromise.
     let mut cf8_latch: u32 = 0;
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        if std::time::Instant::now() >= deadline {
+            log("--max-seconds deadline reached — tearing itself down rather than outliving the operator's attention");
+            return;
+        }
         pfd.revents = 0;
         let n = unsafe { libc::poll(&mut pfd, 1, 500 /* ms */) };
         if n < 0 {
@@ -1296,6 +1542,176 @@ mod dispatch_one_ioreq_tests {
         fake.post_request(&sample_decoded(false, 4, 0xABCD_1234));
         dispatch_one_ioreq(fake.0, 0, &mut latch, &mut log, &mut Devices::new(0xF000_0000));
         assert_eq!(fake.read().data, 0xABCD_1234, "a write's own data is echoed back, untouched");
+    }
+}
+
+/// The fork-reaper (Ra XXXIV, msg 3641/thread `dbac6d21`). Two tiers,
+/// matching what's actually testable: `reap_pending_slots` is pure
+/// state-machine logic over raw pointers, exercised with `FakeSlot`s
+/// exactly like `dispatch_one_ioreq_tests` above — no fork needed. The
+/// LAST test is different on purpose: Ra's own bar was "the thing I do
+/// not trust is the plumbing between a dead child and a live parent,
+/// and only the real fork exercises that" — a unit test of the reap
+/// FUNCTION alone cannot prove `fork`/`waitpid`/`PR_SET_PDEATHSIG`
+/// actually behave as designed, so that one test uses a REAL `fork()`
+/// and a REAL `SIGKILL`, against an `mmap(MAP_SHARED|MAP_ANONYMOUS)`
+/// page — the same cross-process-shared-memory property
+/// `xenforeignmemory_map`'s real mapping has, and the reason a plain
+/// heap allocation would not prove anything (a `Box`/`Vec` page is only
+/// copy-on-write across `fork`; a write in the child would never become
+/// visible to the parent, silently testing nothing).
+#[cfg(test)]
+mod reaper_tests {
+    use super::uncompleted_ioreq_tests::{sample_decoded, FakeSlot};
+    use super::*;
+
+    #[test]
+    fn a_ready_slot_is_completed_with_the_correct_sentinel_for_read_and_write() {
+        let read_slot = FakeSlot::new();
+        read_slot.post_request(&sample_decoded(true, 4, 0));
+        let write_slot = FakeSlot::new();
+        write_slot.post_request(&sample_decoded(false, 4, 0x5555_AAAA));
+
+        let mut log = |_: &str| {};
+        let slots = [read_slot.0, write_slot.0];
+        let completed = reap_pending_slots(1, |vcpu| slots[vcpu as usize], &mut log);
+
+        assert_eq!(completed, vec![0, 1]);
+        assert_eq!(read_slot.read().state(), sys::STATE_IORESP_READY as u8);
+        assert_eq!(read_slot.read().data, 0xFFFF_FFFF, "a read's sentinel is all-ones");
+        assert_eq!(write_slot.read().state(), sys::STATE_IORESP_READY as u8);
+        assert_eq!(write_slot.read().data, 0x5555_AAAA, "a write's sentinel echoes the write data");
+    }
+
+    #[test]
+    fn an_inprocess_slot_is_completed_same_as_ready() {
+        // The worker could die AFTER the hypervisor set INPROCESS but
+        // BEFORE dispatch_one_ioreq_with got around to completing it —
+        // that gap is exactly what this mechanism exists to close, so
+        // INPROCESS must be treated the same as READY, not skipped.
+        let fake = FakeSlot::new();
+        fake.post_request(&sample_decoded(true, 4, 0));
+        unsafe { (*fake.0).set_state(sys::STATE_IOREQ_INPROCESS as u8) };
+
+        let mut log = |_: &str| {};
+        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
+
+        assert_eq!(completed, vec![0]);
+        assert_eq!(fake.read().state(), sys::STATE_IORESP_READY as u8);
+    }
+
+    #[test]
+    fn a_slot_already_answered_is_left_untouched_r4_holds_across_the_boundary() {
+        let fake = FakeSlot::new();
+        fake.post_request(&sample_decoded(true, 4, 0));
+        unsafe {
+            (*fake.0).set_state(sys::STATE_IORESP_READY as u8);
+            (*fake.0).data = 0x1234; // a value complete_slot's sentinel would never produce
+        }
+
+        let mut log = |_: &str| {};
+        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
+
+        assert!(completed.is_empty(), "an already-completed slot must not be touched a second time");
+        assert_eq!(fake.read().data, 0x1234, "untouched means untouched, not merely 'still RespReady'");
+    }
+
+    #[test]
+    fn a_none_slot_with_nothing_posted_is_left_untouched() {
+        let fake = FakeSlot::new(); // default: STATE_IOREQ_NONE, data=0
+        let mut log = |_: &str| {};
+        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
+        assert!(completed.is_empty());
+        assert_eq!(fake.read().state(), sys::STATE_IOREQ_NONE as u8);
+    }
+
+    #[test]
+    fn one_pass_over_mixed_vcpu_states_completes_exactly_the_ones_needing_it() {
+        let ready = FakeSlot::new();
+        ready.post_request(&sample_decoded(true, 4, 0));
+        let inprocess = FakeSlot::new();
+        inprocess.post_request(&sample_decoded(true, 4, 0));
+        unsafe { (*inprocess.0).set_state(sys::STATE_IOREQ_INPROCESS as u8) };
+        let resp_ready = FakeSlot::new();
+        resp_ready.post_request(&sample_decoded(true, 4, 0));
+        unsafe { (*resp_ready.0).set_state(sys::STATE_IORESP_READY as u8) };
+        let none = FakeSlot::new();
+
+        let slots = [ready.0, inprocess.0, resp_ready.0, none.0];
+        let mut log = |_: &str| {};
+        let completed = reap_pending_slots(3, |vcpu| slots[vcpu as usize], &mut log);
+
+        assert_eq!(completed, vec![0, 1], "only the READY and INPROCESS vcpus need reaping");
+        assert_eq!(ready.read().state(), sys::STATE_IORESP_READY as u8);
+        assert_eq!(inprocess.read().state(), sys::STATE_IORESP_READY as u8);
+    }
+
+    #[test]
+    fn the_reaper_actually_completes_a_slot_after_a_real_sigkill() {
+        // Real shared memory across a REAL fork -- see this module's own
+        // doc for why a Box/Vec page would prove nothing here.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let addr = unsafe {
+            libc::mmap(
+                ptr::null_mut(), page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1, 0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        let slot = addr as *mut sys::ioreq;
+
+        // Post a request the "worker" received but will never answer --
+        // same field-then-state ordering FakeSlot::post_request uses,
+        // written directly since this is real mmap'd memory, not a
+        // FakeSlot's own heap allocation.
+        let decoded = sample_decoded(true, 4, 0);
+        unsafe {
+            (*slot).addr = decoded.addr;
+            (*slot).data = decoded.data;
+            (*slot).count = decoded.count;
+            (*slot).size = decoded.size;
+            (*slot).vp_eport = decoded.vp_eport;
+            (*slot).type_ = sys::IOREQ_TYPE_PIO as u8;
+            (*slot)._bitfield_1 =
+                sys::ioreq::new_bitfield_1(sys::STATE_IOREQ_NONE as u8, 0, decoded.dir as u8, 0, 0);
+            (*slot).set_state(sys::STATE_IOREQ_READY as u8);
+        }
+
+        let mut log_lines: Vec<String> = Vec::new();
+        let mut log = |line: &str| log_lines.push(line.to_string());
+        let result = fork_and_reap_with(|_vcpu| slot, 0, |_vcpu| {}, &mut log);
+
+        match result.expect("fork_and_reap_with must not itself error in either process") {
+            ForkRole::Worker => {
+                // We are the child. No allocation, no logging, no
+                // `panic!`-based control flow before dying -- a SIGKILL
+                // is the entire point of this test, and this path must
+                // never continue on to report a spurious test result of
+                // its own (a forked child inherits the WHOLE test
+                // binary's memory, including this function's own
+                // continuation, so it must diverge here, not fall
+                // through).
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                // SIGKILL cannot be caught, blocked, or ignored, and is
+                // delivered before `kill()` returns control to us here —
+                // this line never actually executes.
+                unreachable!("SIGKILL does not return");
+            }
+            ForkRole::Reaper { child_exit, completed_vcpus } => {
+                assert_eq!(child_exit, ChildExit::Signaled(libc::SIGKILL));
+                assert_eq!(completed_vcpus, vec![0], "the reaper must have actually walked and completed vcpu 0");
+                let after = read_slot(slot);
+                assert_eq!(
+                    ioreq::IoreqState::from_raw(after.state), ioreq::IoreqState::RespReady,
+                    "must be completed via IORESP_READY, never left at READY and never NONE"
+                );
+                assert_eq!(after.data, 0xFFFF_FFFF, "a read's sentinel is all-ones");
+            }
+        }
+
+        unsafe { libc::munmap(addr, page_size) };
     }
 }
 

@@ -39,8 +39,20 @@ fn open_log() -> Result<std::fs::File, String> {
         .map_err(|e| format!("open {LOG_PATH}: {e}"))
 }
 
-fn parse_domid(args: &[String]) -> Result<u32, String> {
+/// `--max-seconds`'s default (Ra XXXIV, msg 3641/thread `dbac6d21`): the
+/// probe tears itself down rather than outliving the operator's
+/// attention, so a forgotten E1 run doesn't sit registered against a
+/// live domain indefinitely.
+const DEFAULT_MAX_SECONDS: u64 = 300;
+
+struct Args {
+    domid: u32,
+    max_seconds: u64,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut domid: Option<u32> = None;
+    let mut max_seconds: u64 = DEFAULT_MAX_SECONDS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -49,16 +61,26 @@ fn parse_domid(args: &[String]) -> Result<u32, String> {
                 domid = Some(v.parse().map_err(|_| format!("--domid: not a number: {v:?}"))?);
                 i += 2;
             }
-            other => return Err(format!("unrecognized argument: {other:?} (usage: --domid N)")),
+            "--max-seconds" => {
+                let v = args.get(i + 1).ok_or("--max-seconds needs a value")?;
+                max_seconds = v.parse().map_err(|_| format!("--max-seconds: not a number: {v:?}"))?;
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument: {other:?} (usage: --domid N [--max-seconds N])"
+                ));
+            }
         }
     }
-    domid.ok_or_else(|| "missing required --domid N".to_string())
+    let domid = domid.ok_or_else(|| "missing required --domid N".to_string())?;
+    Ok(Args { domid, max_seconds })
 }
 
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let domid = match parse_domid(&args) {
-        Ok(d) => d,
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(&raw_args) {
+        Ok(a) => a,
         Err(e) => {
             eprintln!("rotten-apple-devmodel-probe: {e}");
             return std::process::ExitCode::from(2);
@@ -73,7 +95,10 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    eprintln!("rotten-apple-devmodel-probe: domid={domid}, log={LOG_PATH}");
+    eprintln!(
+        "rotten-apple-devmodel-probe: domid={}, max_seconds={}, log={LOG_PATH}",
+        args.domid, args.max_seconds,
+    );
 
     let log_to_file = move |line: &str| {
         let now = std::time::SystemTime::now()
@@ -84,7 +109,16 @@ fn main() -> std::process::ExitCode {
         let _ = log_file.flush(); // unbuffered in spirit, matching libxl.log
     };
 
-    let cfg = probe::RunConfig { domid, log: Box::new(log_to_file) };
+    let cfg = probe::RunConfig {
+        domid: args.domid,
+        max_seconds: args.max_seconds,
+        log: Box::new(log_to_file),
+    };
+    // NOTE: after this point the process may have forked (Ra XXXIV, msg
+    // 3641/thread `dbac6d21`) — the reaper (parent) returns from `run()`
+    // normally, but the worker (child) calls `std::process::exit`
+    // directly from inside `run()` and never reaches this match at all.
+    // See `probe::run`'s own doc for why.
     match probe::run(cfg) {
         Ok(()) => {
             eprintln!("rotten-apple-devmodel-probe: clean shutdown");

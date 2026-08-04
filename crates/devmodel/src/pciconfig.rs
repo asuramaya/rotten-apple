@@ -12,11 +12,14 @@
 //! Pure logic, no FFI, no I/O — this crate's established shape (see
 //! `ioreq.rs`'s own module doc): a config-space model is exactly the
 //! kind of state machine a bug hides in, so it needs to be fully
-//! checkable without a domain before it's ever wired to one. Nothing
-//! here is wired into the live event loop yet — E1 never calls
-//! `map_pcidev_to_ioreq_server`, so there is no live PCI_CONFIG traffic
-//! to feed it (see `ioreq.rs`'s module doc) — this is the foundation
-//! whichever stage registers a device first will need from day one.
+//! checkable without a domain before it's ever wired to one. This WAS
+//! the foundation sitting ahead of any live traffic during E1; as of
+//! Phase B, `probe.rs`'s `Devices` registers both PCI functions via
+//! `map_pcidev_to_ioreq_server` and routes real `PciConfig`/`Copy`
+//! ioreqs into `ConfigSpace`/`MsixState`/`CommonCfg` below — this module
+//! is live, not merely pre-positioned, and stays pure/no-FFI on its own
+//! merits (still fully checkable without a domain), not because nothing
+//! calls it yet.
 //!
 //! `#![allow(dead_code)]`: every item here is exercised by this module's
 //! own tests but has no call site in the live binary yet, for exactly
@@ -514,25 +517,405 @@ impl MsixState {
     }
 }
 
-/// One PCI function: its config space plus its MSI-X state. Bundled
-/// together because BAR0's MMIO dispatch needs both — config space to
-/// know whether Memory Space is even enabled, MSI-X state to answer the
-/// table/PBA windows within BAR0.
+// ---------------------------------------------------------------------
+// COMMON_CFG (Ra XXXII msg 1180, Phase C1): the virtio 1.x device-status
+// state machine, feature negotiation, and per-queue register bank that
+// lives at BAR0+0x0000, inside VIRTIO_PCI_CAP_COMMON_CFG's declared
+// window. Plain typed state, not a wmask model — that machinery is
+// BAR-sizing-specific (see the module doc); every field below is either
+// genuinely guest-writable or genuinely read-only, and `read()`/`write()`
+// encode that directly through which offsets have a write arm, rather
+// than through a byte mask.
+//
+// Three groups, and the scope fence (msg 1180) draws a hard line between
+// them:
+// - device_feature_select/device_feature/driver_feature_select/
+//   driver_feature/device_status/config_generation: real, live state —
+//   feature negotiation and the full status handshake actually work.
+// - queue_select/queue_size/queue_msix_vector/queue_enable/
+//   queue_notify_off: real, live PER-QUEUE state — selecting a different
+//   queue actually changes what these read as.
+// - queue_desc/queue_driver/queue_device: WRITE-ONLY STATE for now (msg
+//   1180 point 1) — they store, round-trip, and reset correctly, but
+//   nothing reads them to walk a real vring yet; that is C2's job.
+
+pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
+
+/// The queue depth this crate reports before any driver negotiation —
+/// arbitrary in Phase C1 (no vring is ever walked, see above), picked to
+/// look like a plausible real device rather than 0. Whichever phase
+/// actually allocates a vring should derive this from that allocation
+/// instead of carrying this placeholder forward blind.
+pub const QUEUE_SIZE_BIRTH: u16 = 256;
+
+pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
+pub const VIRTIO_STATUS_DRIVER: u8 = 2;
+pub const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+pub const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+pub const VIRTIO_STATUS_DEVICE_NEEDS_RESET: u8 = 64;
+pub const VIRTIO_STATUS_FAILED: u8 = 128;
+
+/// The number of virtqueues `virtio_input_function` declares — one,
+/// matching `MSIX_VECTOR_COUNT`'s existing "config vector + one queue
+/// vector" shape from Phase B. virtio-input's real 5.8 spec actually
+/// defines two (eventq, statusq); widening this is Phase D's problem,
+/// not this phase's — COMMON_CFG's own machinery below already works
+/// for any `num_queues`, so it costs nothing to leave narrow today.
+pub const NUM_QUEUES: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueueState {
+    size: u16,
+    msix_vector: u16,
+    enable: u16,
+    desc: u64,
+    driver: u64,
+    device: u64,
+}
+
+impl QueueState {
+    fn birth() -> Self {
+        Self {
+            size: QUEUE_SIZE_BIRTH,
+            msix_vector: VIRTIO_MSI_NO_VECTOR,
+            enable: 0,
+            desc: 0,
+            driver: 0,
+            device: 0,
+        }
+    }
+}
+
+/// Truncate `value` to `size` bytes — the read-side counterpart of every
+/// merge helper below. An access width this module doesn't expect (not
+/// 1/2/4) returns the value untruncated, same fallback `ioreq::read_lane`
+/// already uses, rather than guessing.
+fn field_read(value: u64, size: u32) -> u64 {
+    match size {
+        1 => value & 0xFF,
+        2 => value & 0xFFFF,
+        4 => value & 0xFFFF_FFFF,
+        _ => value,
+    }
+}
+
+fn field_write_u32(current: u32, size: u32, value: u64) -> u32 {
+    let mask: u32 = match size {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => 0xFFFF_FFFF,
+    };
+    (current & !mask) | ((value as u32) & mask)
+}
+
+fn field_write_u16(current: u16, size: u32, value: u64) -> u16 {
+    let mask: u16 = if size == 1 { 0xFF } else { 0xFFFF };
+    (current & !mask) | ((value as u16) & mask)
+}
+
+/// Merge a write into a 64-bit field's LOW dword, or replace the whole
+/// field at once if the access is genuinely 8 bytes wide — real drivers
+/// mostly do the former (spec 4.1.3.1 recommends touching each 32-bit
+/// half separately), but nothing stops a caller from doing the latter.
+fn merge_low_dword(current: u64, size: u32, value: u64) -> u64 {
+    if size == 8 {
+        value
+    } else {
+        u64::from(field_write_u32(current as u32, size, value)) | (current & 0xFFFF_FFFF_0000_0000)
+    }
+}
+
+fn merge_high_dword(current: u64, size: u32, value: u64) -> u64 {
+    (u64::from(field_write_u32((current >> 32) as u32, size, value)) << 32) | (current & 0xFFFF_FFFF)
+}
+
+/// The virtio 1.x COMMON_CFG register file — all 56 bytes (Ra XXXII msg
+/// 1180). Byte offsets in `read()`/`write()` match `struct virtio_pci_
+/// common_cfg` from the VIRTIO 1.x spec exactly (the same struct Linux's
+/// `virtio_pci_modern.c` compiles against) — this IS the spec's fixed
+/// wire format, not something discovered at runtime, the same way the
+/// MSI-X table entry's field offsets (+0/+4/+8/+12) are a fixed struct
+/// the T1 test already hardcodes rather than looking up.
+pub struct CommonCfg {
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    /// Indexed by `driver_feature_select & 1` — what the DRIVER has
+    /// written into each 32-bit half of the 64-bit feature space so far.
+    driver_feature: [u32; 2],
+    config_msix_vector: u16,
+    num_queues: u16,
+    device_status: u8,
+    /// Never mutated in this phase — DEVICE_CFG stays a stub (Phase D),
+    /// and this is the counter of DEVICE_CFG changes, so it can only
+    /// ever read as 0 here. Kept as a real field (not a hardcoded 0 in
+    /// `read()`) so whichever phase starts mutating DEVICE_CFG has
+    /// somewhere to bump it that already round-trips and resets right.
+    config_generation: u8,
+    queue_select: u16,
+    queues: Vec<QueueState>,
+    isr_status: u8,
+    last_notified_queue: Option<u16>,
+}
+
+impl CommonCfg {
+    pub fn new(num_queues: u16) -> Self {
+        Self {
+            device_feature_select: 0,
+            driver_feature_select: 0,
+            driver_feature: [0, 0],
+            config_msix_vector: VIRTIO_MSI_NO_VECTOR,
+            num_queues,
+            device_status: 0,
+            config_generation: 0,
+            queue_select: 0,
+            queues: vec![QueueState::birth(); num_queues as usize],
+            isr_status: 0,
+            last_notified_queue: None,
+        }
+    }
+
+    fn current_queue(&self) -> Option<&QueueState> {
+        self.queues.get(self.queue_select as usize)
+    }
+
+    fn current_queue_mut(&mut self) -> Option<&mut QueueState> {
+        self.queues.get_mut(self.queue_select as usize)
+    }
+
+    /// Bits 32-63 of the 64-bit feature space, the only word we ever
+    /// offer anything in: bit 0 of it (global bit 32) is
+    /// VIRTIO_F_VERSION_1, and NOTHING else — explicitly not bit 8
+    /// (global bit 40, VIRTIO_F_RING_RESET; Ra XXXII msg 1180 point 2:
+    /// optional, real risk to commit to before queues exist). Bits 0-31
+    /// (select=0) offer nothing at all.
+    fn device_feature_word(&self) -> u32 {
+        if self.device_feature_select == 1 { 1 } else { 0 }
+    }
+
+    /// Only bits we actually offered may end up ACCEPTED — anything else
+    /// in `driver_feature` is a driver bug (Ra XXXII msg 1180 point 2,
+    /// the spec's own FEATURES_OK validation requirement).
+    fn accepted_features_are_a_subset_of_offered(&self) -> bool {
+        let offered_low: u32 = 0;
+        let offered_high: u32 = 1; // bit 0 = VIRTIO_F_VERSION_1, nothing else
+        (self.driver_feature[0] & !offered_low) == 0 && (self.driver_feature[1] & !offered_high) == 0
+    }
+
+    /// R12 in full (Ra XXXII msg 1180 point 3): a `device_status` write
+    /// of 0 resets EVERYTHING this register file owns back to its birth
+    /// values, not just the status byte — otherwise a re-init would
+    /// silently inherit stale queue geometry from before the reset.
+    fn reset(&mut self) {
+        self.device_feature_select = 0;
+        self.driver_feature_select = 0;
+        self.driver_feature = [0, 0];
+        self.config_msix_vector = VIRTIO_MSI_NO_VECTOR;
+        self.device_status = 0;
+        self.queue_select = 0;
+        for q in &mut self.queues {
+            *q = QueueState::birth();
+        }
+        self.isr_status = 0;
+        self.last_notified_queue = None;
+        // config_generation is deliberately NOT touched here — see its
+        // field doc; nothing in this phase ever moves it away from 0.
+    }
+
+    /// `device_status`'s write path is where R12's reset and the
+    /// FEATURES_OK validation both live — everything else in this
+    /// register file is plain storage.
+    fn write_device_status(&mut self, new_status: u8) {
+        if new_status == 0 {
+            self.reset();
+            return;
+        }
+        let features_ok_before = self.device_status & VIRTIO_STATUS_FEATURES_OK != 0;
+        self.device_status = new_status;
+        let features_ok_now = self.device_status & VIRTIO_STATUS_FEATURES_OK != 0;
+        if features_ok_now && !features_ok_before && !self.accepted_features_are_a_subset_of_offered() {
+            // Spec step 6's whole purpose: the driver accepted something
+            // we never offered — refuse by clearing the bit straight
+            // back off, so the driver's own mandatory re-read sees the
+            // refusal.
+            self.device_status &= !VIRTIO_STATUS_FEATURES_OK;
+        }
+    }
+
+    /// Read `size` bytes at `offset` (relative to this register file's
+    /// own base, i.e. BAR0+0x0000). `_` covers both the reserved tail of
+    /// the capability's declared 0x1000 window (0x38..0x1000) and any
+    /// genuinely unrecognized offset — both correctly answered as
+    /// unclaimed (all-ones), the same convention as the rest of this
+    /// module.
+    pub fn read(&self, offset: u64, size: u32) -> u64 {
+        let q = self.current_queue();
+        match offset {
+            0x00 => field_read(u64::from(self.device_feature_select), size),
+            0x04 => field_read(u64::from(self.device_feature_word()), size),
+            0x08 => field_read(u64::from(self.driver_feature_select), size),
+            0x0C => field_read(u64::from(self.driver_feature[(self.driver_feature_select & 1) as usize]), size),
+            0x10 => field_read(u64::from(self.config_msix_vector), size),
+            0x12 => field_read(u64::from(self.num_queues), size),
+            0x14 => field_read(u64::from(self.device_status), size),
+            0x15 => field_read(u64::from(self.config_generation), size),
+            0x16 => field_read(u64::from(self.queue_select), size),
+            0x18 => field_read(u64::from(q.map_or(0, |q| q.size)), size),
+            0x1A => field_read(u64::from(q.map_or(VIRTIO_MSI_NO_VECTOR, |q| q.msix_vector)), size),
+            0x1C => field_read(u64::from(q.map_or(0, |q| q.enable)), size),
+            // notify_off: fixed 1:1 with the queue's own index — see
+            // `PciFunction`'s NOTIFY_CFG doc for why that's the whole
+            // mechanism, not a lookup.
+            0x1E => field_read(u64::from(self.queue_select), size),
+            0x20 if size == 8 => q.map_or(0, |q| q.desc),
+            0x20 => field_read(q.map_or(0, |q| q.desc) & 0xFFFF_FFFF, size),
+            0x24 => field_read(q.map_or(0, |q| q.desc) >> 32, size),
+            0x28 if size == 8 => q.map_or(0, |q| q.driver),
+            0x28 => field_read(q.map_or(0, |q| q.driver) & 0xFFFF_FFFF, size),
+            0x2C => field_read(q.map_or(0, |q| q.driver) >> 32, size),
+            0x30 if size == 8 => q.map_or(0, |q| q.device),
+            0x30 => field_read(q.map_or(0, |q| q.device) & 0xFFFF_FFFF, size),
+            0x34 => field_read(q.map_or(0, |q| q.device) >> 32, size),
+            _ => crate::ioreq::all_ones_response(size),
+        }
+    }
+
+    /// Write `size` bytes of `value` at `offset` — the register-file
+    /// counterpart to `read()`. Read-only fields (device_feature,
+    /// num_queues, config_generation, queue_notify_off) simply have no
+    /// arm here, so a write to their bytes is silently ignored — the
+    /// "plain state, no wmask" shape Ra asked for (msg 1180's design-
+    /// continuity note), just enforced by dispatch instead of a byte
+    /// mask. A `queue_select` beyond `num_queues` makes every per-queue
+    /// arm below a no-op (`current_queue_mut()` returns `None`) rather
+    /// than indexing out of bounds.
+    pub fn write(&mut self, offset: u64, size: u32, value: u64) {
+        match offset {
+            0x00 => self.device_feature_select = field_write_u32(self.device_feature_select, size, value),
+            0x08 => self.driver_feature_select = field_write_u32(self.driver_feature_select, size, value),
+            0x0C => {
+                let idx = (self.driver_feature_select & 1) as usize;
+                self.driver_feature[idx] = field_write_u32(self.driver_feature[idx], size, value);
+            }
+            0x10 => self.config_msix_vector = field_write_u16(self.config_msix_vector, size, value),
+            0x14 => self.write_device_status(value as u8),
+            0x16 => self.queue_select = field_write_u16(self.queue_select, size, value),
+            0x18 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.size = field_write_u16(q.size, size, value);
+                }
+            }
+            0x1A => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.msix_vector = field_write_u16(q.msix_vector, size, value);
+                }
+            }
+            0x1C => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.enable = field_write_u16(q.enable, size, value) & 1;
+                }
+            }
+            0x20 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.desc = merge_low_dword(q.desc, size, value);
+                }
+            }
+            0x24 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.desc = merge_high_dword(q.desc, size, value);
+                }
+            }
+            0x28 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.driver = merge_low_dword(q.driver, size, value);
+                }
+            }
+            0x2C => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.driver = merge_high_dword(q.driver, size, value);
+                }
+            }
+            0x30 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.device = merge_low_dword(q.device, size, value);
+                }
+            }
+            0x34 => {
+                if let Some(q) = self.current_queue_mut() {
+                    q.device = merge_high_dword(q.device, size, value);
+                }
+            }
+            _ => {} // read-only fields and the reserved tail of the window
+        }
+    }
+
+    /// Read-then-clear the ISR status byte (spec 4.1.4.5: reading it
+    /// clears every bit) — the whole byte, regardless of `size` (a real
+    /// driver only ever reads this as one byte; `field_read` degrades
+    /// any other width the same harmless way the rest of this module
+    /// already does for an unusual access width).
+    fn isr_read_and_clear(&mut self, size: u32) -> u64 {
+        let v = self.isr_status;
+        self.isr_status = 0;
+        field_read(u64::from(v), size)
+    }
+
+    /// NOTIFY_CFG's whole job in this phase (Ra XXXII msg 1180 point 4):
+    /// accept the write, remember which queue it named, do nothing else.
+    /// The spec says the VALUE written IS the queue's own index,
+    /// regardless of which byte offset within the notify window the
+    /// driver's `queue_notify_off * notify_off_multiplier` arithmetic
+    /// landed on — so this doesn't need to know the offset at all.
+    fn notify(&mut self, value: u64) {
+        self.last_notified_queue = Some(value as u16);
+    }
+
+    /// Test/future-event-source hook — see `Devices::raise_input_vector`
+    /// for the identical reasoning: nothing in this phase has a real
+    /// event source that sets ISR status (no vring, no DEVICE_CFG
+    /// writer), but the read-to-clear MECHANISM above still needs to be
+    /// exercised through the real dispatch path, not by reaching into
+    /// this struct's private field. `#[allow(dead_code)]` for the same
+    /// reason as that precedent.
+    #[allow(dead_code)]
+    pub fn raise_isr(&mut self, bits: u8) {
+        self.isr_status |= bits;
+    }
+
+    /// Same reasoning as `raise_isr` — lets a test (or a future caller)
+    /// observe NOTIFY_CFG's recorded state without reaching into a
+    /// private field.
+    #[allow(dead_code)]
+    pub fn last_notified_queue(&self) -> Option<u16> {
+        self.last_notified_queue
+    }
+}
+
+/// One PCI function: its config space, its MSI-X state, and its
+/// COMMON_CFG register file. Bundled together because BAR0's MMIO
+/// dispatch needs all three — config space to know whether Memory Space
+/// is even enabled, MSI-X state to answer the table/PBA windows, COMMON_
+/// CFG for everything else a virtio driver touches inside BAR0.
 pub struct PciFunction {
     pub config: ConfigSpace,
     pub msix: MsixState,
+    pub common_cfg: CommonCfg,
 }
 
 impl PciFunction {
     /// Read `size` bytes at `bar_offset` (an offset WITHIN BAR0, already
     /// translated from the guest-physical address by the caller).
-    /// COMMON_CFG/ISR_CFG/NOTIFY_CFG/DEVICE_CFG are deliberate stubs for
-    /// Phase B — "no virtio-input device logic" is explicitly out of
-    /// scope (Ra XXXII msg 1178) — so those ranges read as all-ones,
-    /// same as an unclaimed region, until a later phase gives them real
-    /// content. Only the MSI-X table and PBA have real logic here.
-    pub fn mmio_read(&self, bar_offset: u64, size: u32) -> u64 {
-        if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
+    /// COMMON_CFG and ISR_CFG are real as of Phase C1 (Ra XXXII msg
+    /// 1180); DEVICE_CFG stays a deliberate stub — virtio-input's
+    /// select/subsel config window is Phase D's job, explicitly out of
+    /// this phase's scope fence — so it still reads as all-ones, same as
+    /// an unclaimed region. NOTIFY_CFG has no defined read semantics in
+    /// the spec either, so it falls into the same all-ones catch-all.
+    pub fn mmio_read(&mut self, bar_offset: u64, size: u32) -> u64 {
+        if (BAR0_COMMON_CFG_OFFSET..BAR0_ISR_CFG_OFFSET).contains(&bar_offset) {
+            self.common_cfg.read(bar_offset - BAR0_COMMON_CFG_OFFSET, size)
+        } else if bar_offset == BAR0_ISR_CFG_OFFSET {
+            self.common_cfg.isr_read_and_clear(size)
+        } else if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
             self.msix_table_read(bar_offset - BAR0_MSIX_TABLE_OFFSET, size)
         } else if bar_offset >= BAR0_MSIX_PBA_OFFSET {
             self.msix_pba_read(bar_offset - BAR0_MSIX_PBA_OFFSET, size)
@@ -544,14 +927,21 @@ impl PciFunction {
     /// Write `size` bytes of `value` at `bar_offset`. Returns the
     /// outcomes of any vector this write actually unmasked with a
     /// pending interrupt (see [`MsixState::set_masked`]) — empty for
-    /// every other kind of write, including the stubbed ranges.
+    /// every other kind of write, including the still-stubbed DEVICE_CFG
+    /// range.
     pub fn mmio_write(&mut self, bar_offset: u64, size: u32, value: u64) -> Vec<MsixOutcome> {
-        if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
+        if (BAR0_COMMON_CFG_OFFSET..BAR0_ISR_CFG_OFFSET).contains(&bar_offset) {
+            self.common_cfg.write(bar_offset - BAR0_COMMON_CFG_OFFSET, size, value);
+            Vec::new()
+        } else if (BAR0_NOTIFY_CFG_OFFSET..BAR0_DEVICE_CFG_OFFSET).contains(&bar_offset) {
+            self.common_cfg.notify(value);
+            Vec::new()
+        } else if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
             self.msix_table_write(bar_offset - BAR0_MSIX_TABLE_OFFSET, size, value)
         } else {
             // PBA is read-only from the guest's side (it reflects OUR
-            // state, the guest never sets pending bits itself), and the
-            // stubbed virtio ranges simply ignore writes for now.
+            // state, the guest never sets pending bits itself), and
+            // DEVICE_CFG still simply ignores writes for now.
             Vec::new()
         }
     }
@@ -643,7 +1033,7 @@ pub fn host_bridge_function() -> PciFunction {
         header_type: 0x00,
     };
     let config = ConfigSpace::new([BarKind::None; BAR_COUNT]).with_identity(&identity);
-    PciFunction { config, msix: MsixState::new(0) }
+    PciFunction { config, msix: MsixState::new(0), common_cfg: CommonCfg::new(0) }
 }
 
 /// `00:01.0` — virtio-input (Ra XXXII msg 1178): vendor 0x1AF4, device
@@ -671,7 +1061,7 @@ pub fn virtio_input_function(bar0_base: u32) -> PciFunction {
     // runs a full assign pass, so the device starts already placed.
     config.write(BAR0_OFFSET as u8, 4, bar0_base);
     let config = config.with_capabilities(CAP_LIST_START, &build_capability_list());
-    PciFunction { config, msix: MsixState::new(MSIX_VECTOR_COUNT) }
+    PciFunction { config, msix: MsixState::new(MSIX_VECTOR_COUNT), common_cfg: CommonCfg::new(NUM_QUEUES) }
 }
 
 /// An abstract memory-mapping action — this module has no real address

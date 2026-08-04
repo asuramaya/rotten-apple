@@ -739,6 +739,22 @@ impl Devices {
     pub fn reset_input_msix(&mut self) {
         self.virtio_input.msix.reset();
     }
+
+    /// Test/future-event-source hook (Phase C1) — same reasoning as
+    /// `raise_input_vector`: nothing wires a real ISR-status source yet,
+    /// but the read-to-clear mechanism needs to be exercisable without
+    /// reaching into `PciFunction`/`CommonCfg`'s private state.
+    #[allow(dead_code)]
+    pub fn raise_input_isr(&mut self, bits: u8) {
+        self.virtio_input.common_cfg.raise_isr(bits);
+    }
+
+    /// Which queue NOTIFY_CFG last recorded a kick for, if any — same
+    /// reasoning as `raise_input_isr`.
+    #[allow(dead_code)]
+    pub fn input_last_notified_queue(&self) -> Option<u16> {
+        self.virtio_input.common_cfg.last_notified_queue()
+    }
 }
 
 /// Poll the evtchn fd with a timeout so `SHUTDOWN` gets noticed promptly
@@ -1413,6 +1429,42 @@ mod phase_b_tests {
             }
             chain
         }
+
+        /// Find 00:01.0's virtio-shaped cap whose `cfg_type` byte
+        /// matches (1=COMMON_CFG, 2=NOTIFY_CFG, 3=ISR_CFG, 4=DEVICE_CFG)
+        /// and return its BAR-relative `offset` field — read from the
+        /// capability itself, like `walk_capabilities`'s own MSI-X
+        /// lookups already do, never from this crate's own BAR0_*_OFFSET
+        /// constants.
+        fn virtio_cap_offset(&mut self, cfg_type: u8) -> u64 {
+            let chain = self.walk_capabilities();
+            for (id, ptr) in chain {
+                if id == 0x09 && self.config_read(0, 1, 0, ptr + 3, 1) as u8 == cfg_type {
+                    return self.config_read(0, 1, 0, ptr + 8, 4);
+                }
+            }
+            panic!("no virtio cap with cfg_type {cfg_type} found");
+        }
+
+        fn common_cfg_read(&mut self, field_offset: u64, size: u32) -> u64 {
+            let base = self.virtio_cap_offset(1); // VIRTIO_PCI_CAP_COMMON_CFG
+            self.mmio_read(BAR0_BASE + base + field_offset, size)
+        }
+
+        fn common_cfg_write(&mut self, field_offset: u64, size: u32, value: u64) {
+            let base = self.virtio_cap_offset(1); // VIRTIO_PCI_CAP_COMMON_CFG
+            self.mmio_write(BAR0_BASE + base + field_offset, size, value);
+        }
+
+        fn isr_cfg_read(&mut self, size: u32) -> u64 {
+            let base = self.virtio_cap_offset(3); // VIRTIO_PCI_CAP_ISR_CFG
+            self.mmio_read(BAR0_BASE + base, size)
+        }
+
+        fn notify_cfg_write(&mut self, value: u64) {
+            let base = self.virtio_cap_offset(2); // VIRTIO_PCI_CAP_NOTIFY_CFG
+            self.mmio_write(BAR0_BASE + base, 2, value);
+        }
     }
 
     #[test]
@@ -1541,5 +1593,169 @@ mod phase_b_tests {
         let read_while_disabled = bus.mmio_read(BAR0_BASE, 4);
         assert_eq!(read_while_disabled, 0xFFFF_FFFF, "must read as unclaimed the instant Memory Space Enable clears");
         bus.config_write(0, 1, 0, 0x04, 2, command); // restore
+    }
+
+    // -------------------------------------------------------------
+    // Phase C1 (Ra XXXII msg 1180): the virtio-input function becomes a
+    // real virtio device at the COMMON_CFG level. Same T1 discipline as
+    // Phase B — every field offset below is the VIRTIO 1.x spec's own
+    // `struct virtio_pci_common_cfg` layout (the same struct a real
+    // driver's `virtio_pci_modern.c` compiles against), hardcoded here
+    // the same way the MSI-X table's `+12` (vector_control) already is
+    // in the tests above — and the COMMON_CFG/ISR_CFG/NOTIFY_CFG WINDOW
+    // locations are discovered from the capability chain via
+    // `virtio_cap_offset`, never from this crate's own BAR0_*_OFFSET
+    // constants.
+
+    #[test]
+    fn t1_feature_negotiation_offers_only_version_1() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        bus.common_cfg_write(0x00, 4, 0); // device_feature_select = 0
+        assert_eq!(bus.common_cfg_read(0x04, 4), 0, "bits 0-31 must offer nothing");
+        bus.common_cfg_write(0x00, 4, 1); // device_feature_select = 1
+        let high = bus.common_cfg_read(0x04, 4);
+        assert_eq!(high & 1, 1, "bit 32 (VIRTIO_F_VERSION_1) must be offered");
+        assert_eq!(high & !1, 0, "nothing else may be offered -- specifically not bit 40 (VIRTIO_F_RING_RESET)");
+    }
+
+    #[test]
+    fn t1_full_virtio_init_handshake_then_reset_restores_birth_state_byte_for_byte() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+
+        let mut status: u64 = 0;
+        status |= u64::from(pciconfig::VIRTIO_STATUS_ACKNOWLEDGE);
+        bus.common_cfg_write(0x14, 1, status);
+        status |= u64::from(pciconfig::VIRTIO_STATUS_DRIVER);
+        bus.common_cfg_write(0x14, 1, status);
+
+        // read device_feature, both selects
+        bus.common_cfg_write(0x00, 4, 0);
+        assert_eq!(bus.common_cfg_read(0x04, 4), 0);
+        bus.common_cfg_write(0x00, 4, 1);
+        assert_eq!(bus.common_cfg_read(0x04, 4), 1);
+
+        // write driver_feature: accept ONLY VIRTIO_F_VERSION_1
+        bus.common_cfg_write(0x08, 4, 0); // driver_feature_select = 0
+        bus.common_cfg_write(0x0C, 4, 0); // accept nothing in the low word
+        bus.common_cfg_write(0x08, 4, 1); // driver_feature_select = 1
+        bus.common_cfg_write(0x0C, 4, 1); // accept bit 32 (VERSION_1) only
+
+        status |= u64::from(pciconfig::VIRTIO_STATUS_FEATURES_OK);
+        bus.common_cfg_write(0x14, 1, status);
+        let read_back = bus.common_cfg_read(0x14, 1);
+        assert_eq!(
+            read_back & u64::from(pciconfig::VIRTIO_STATUS_FEATURES_OK),
+            u64::from(pciconfig::VIRTIO_STATUS_FEATURES_OK),
+            "FEATURES_OK must survive re-read when every accepted bit was offered"
+        );
+
+        // configure a queue
+        bus.common_cfg_write(0x16, 2, 0); // queue_select = 0
+        assert_eq!(
+            bus.common_cfg_read(0x18, 2), u64::from(pciconfig::QUEUE_SIZE_BIRTH),
+            "queue_size must report the device's birth value before any driver write"
+        );
+        bus.common_cfg_write(0x18, 2, 64);
+        bus.common_cfg_write(0x1A, 2, 5); // queue_msix_vector
+        bus.common_cfg_write(0x20, 4, 0x1000); // queue_desc low
+        bus.common_cfg_write(0x24, 4, 0); // queue_desc high
+        bus.common_cfg_write(0x28, 4, 0x2000); // queue_driver low
+        bus.common_cfg_write(0x2C, 4, 0); // queue_driver high
+        bus.common_cfg_write(0x30, 4, 0x3000); // queue_device low
+        bus.common_cfg_write(0x34, 4, 0); // queue_device high
+        bus.common_cfg_write(0x1C, 2, 1); // queue_enable
+
+        assert_eq!(bus.common_cfg_read(0x18, 2), 64, "queue_size round-trips the driver's write");
+        assert_eq!(bus.common_cfg_read(0x1A, 2), 5, "queue_msix_vector round-trips");
+        assert_eq!(bus.common_cfg_read(0x1C, 2), 1, "queue_enable round-trips");
+        assert_eq!(bus.common_cfg_read(0x20, 4), 0x1000, "queue_desc low round-trips");
+        assert_eq!(bus.common_cfg_read(0x28, 4), 0x2000, "queue_driver low round-trips");
+        assert_eq!(bus.common_cfg_read(0x30, 4), 0x3000, "queue_device low round-trips");
+
+        status |= u64::from(pciconfig::VIRTIO_STATUS_DRIVER_OK);
+        bus.common_cfg_write(0x14, 1, status);
+        assert_eq!(bus.common_cfg_read(0x14, 1), status, "the full handshake bit set must all still be present");
+
+        let generation_before_reset = bus.common_cfg_read(0x15, 1);
+
+        // reset AGAIN -- everything must return to birth, byte-for-byte
+        bus.common_cfg_write(0x14, 1, 0);
+        assert_eq!(bus.common_cfg_read(0x14, 1), 0, "device_status");
+        assert_eq!(bus.common_cfg_read(0x00, 4), 0, "device_feature_select");
+        assert_eq!(bus.common_cfg_read(0x08, 4), 0, "driver_feature_select");
+        assert_eq!(bus.common_cfg_read(0x16, 2), 0, "queue_select");
+        assert_eq!(bus.common_cfg_read(0x18, 2), u64::from(pciconfig::QUEUE_SIZE_BIRTH), "queue_size back to birth");
+        assert_eq!(bus.common_cfg_read(0x1A, 2), u64::from(pciconfig::VIRTIO_MSI_NO_VECTOR), "queue_msix_vector back to NO_VECTOR");
+        assert_eq!(bus.common_cfg_read(0x1C, 2), 0, "queue_enable back to 0");
+        assert_eq!(bus.common_cfg_read(0x20, 4), 0, "queue_desc low back to 0");
+        assert_eq!(bus.common_cfg_read(0x24, 4), 0, "queue_desc high back to 0");
+        assert_eq!(bus.common_cfg_read(0x28, 4), 0, "queue_driver low back to 0");
+        assert_eq!(bus.common_cfg_read(0x2C, 4), 0, "queue_driver high back to 0");
+        assert_eq!(bus.common_cfg_read(0x30, 4), 0, "queue_device low back to 0");
+        assert_eq!(bus.common_cfg_read(0x34, 4), 0, "queue_device high back to 0");
+        assert_eq!(bus.common_cfg_read(0x15, 1), generation_before_reset, "config_generation is untouched by a COMMON_CFG-only reset");
+    }
+
+    #[test]
+    fn t1_virtio_refuses_features_ok_if_driver_accepted_an_unoffered_bit() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        bus.common_cfg_write(0x08, 4, 1); // driver_feature_select = 1
+        // Accept bit 0 (VERSION_1, legitimately offered) AND bit 8
+        // (global bit 40, VIRTIO_F_RING_RESET -- never offered, per the
+        // scope fence) -- a driver bug.
+        bus.common_cfg_write(0x0C, 4, 0b1_0000_0001);
+        bus.common_cfg_write(0x14, 1, u64::from(pciconfig::VIRTIO_STATUS_FEATURES_OK));
+        let status = bus.common_cfg_read(0x14, 1);
+        assert_eq!(
+            status & u64::from(pciconfig::VIRTIO_STATUS_FEATURES_OK), 0,
+            "FEATURES_OK must be refused (cleared on re-read) once an unoffered bit was accepted"
+        );
+    }
+
+    #[test]
+    fn t1_config_generation_is_stable_under_common_cfg_activity() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        let before = bus.common_cfg_read(0x15, 1);
+        bus.common_cfg_write(0x14, 1, u64::from(pciconfig::VIRTIO_STATUS_ACKNOWLEDGE));
+        bus.common_cfg_write(0x16, 2, 0);
+        bus.common_cfg_write(0x18, 2, 64);
+        let after = bus.common_cfg_read(0x15, 1);
+        assert_eq!(before, after, "config_generation must not move -- DEVICE_CFG never changed, only COMMON_CFG did");
+    }
+
+    #[test]
+    fn t1_queue_select_beyond_num_queues_reads_back_safely() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        bus.common_cfg_write(0x16, 2, 5); // NUM_QUEUES is 1 -- this is out of range
+        assert_eq!(bus.common_cfg_read(0x16, 2), 5, "queue_select itself just stores whatever was written");
+        assert_eq!(bus.common_cfg_read(0x18, 2), 0, "queue_size for a nonexistent queue reads 0 (\"queue not available\"), not garbage");
+        assert_eq!(bus.common_cfg_read(0x1A, 2), u64::from(pciconfig::VIRTIO_MSI_NO_VECTOR), "queue_msix_vector degrades to NO_VECTOR");
+        assert_eq!(bus.common_cfg_read(0x1C, 2), 0, "queue_enable degrades to 0");
+        assert_eq!(bus.common_cfg_read(0x20, 4), 0, "queue_desc degrades to 0, no OOB indexing");
+        bus.common_cfg_write(0x18, 2, 999); // must be a silent no-op, not a panic
+        assert_eq!(bus.common_cfg_read(0x12, 2), u64::from(pciconfig::NUM_QUEUES), "num_queues itself is unaffected by queue_select");
+    }
+
+    #[test]
+    fn t1_isr_cfg_read_to_clear() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        bus.devices.raise_input_isr(0b11);
+        assert_eq!(bus.isr_cfg_read(1), 0b11, "ISR status must reflect what was raised");
+        assert_eq!(bus.isr_cfg_read(1), 0, "reading it must have cleared it (read-to-clear, spec 4.1.4.5)");
+    }
+
+    #[test]
+    fn t1_notify_cfg_records_the_kicked_queue() {
+        let mut bus = TestBus::new();
+        bus.enable_memory_space();
+        assert_eq!(bus.devices.input_last_notified_queue(), None, "nothing kicked yet");
+        bus.notify_cfg_write(0); // the spec: the VALUE written is the queue's own index
+        assert_eq!(bus.devices.input_last_notified_queue(), Some(0), "NOTIFY_CFG must record which queue was kicked");
     }
 }

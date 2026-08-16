@@ -319,7 +319,7 @@ mod tests {
     fn intent_still_resolves_on_hardware_that_has_no_classes() {
         // A manifest written for this laptop must still mean something on
         // a homogeneous server -- that is why Placement is about intent.
-        let cap = typed_capacity(&uniform(8), 1, 1, 16384, |c| Some(c));
+        let cap = typed_capacity(&uniform(8), 1, 1, 16384, Some);
         for want in [Placement::Performance, Placement::Background, Placement::Any] {
             let (class, cpus) = resolve(&cap, want);
             assert_eq!(class, CoreClass::Uniform, "{want:?}");

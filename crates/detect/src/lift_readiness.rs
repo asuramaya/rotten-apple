@@ -162,6 +162,15 @@ impl LiftReadiness {
                  firmware/cmdline, or this kernel doesn't expose them. \
                  GPU passthrough will not work until this is fixed.".into());
         }
+        // Guest-kernel drift. Runs before anyone reboots, because dom0
+        // cannot check it from the inside — the guest root is LUKS'd and
+        // /init never sees /lib/modules.
+        match probe_guest_kernel_staging() {
+            s if s.is_blocker() => {
+                if let Some(a) = s.advisory() { self.blockers.push(a); }
+            }
+            s => if let Some(a) = s.advisory() { self.warnings.push(a); },
+        }
         if self.grub_flavor.is_empty() {
             // Only genuinely-nothing reaches here now. Name the firmware
             // mode so the reader knows which family SHOULD be present
@@ -281,6 +290,145 @@ fn pci_class_label(class_hex: &str) -> String {
     label.to_string()
 }
 
+/// What the guest kernel staging will actually do at the next ThinDom0
+/// boot, decided from `/boot` and `/lib/modules` before anyone reboots.
+///
+/// `/init` stages the guest's kernel by dom0's OWN `uname -r`, on the
+/// reasoning that the lift bundled dom0 from a kernel the host was running,
+/// so its modules must be on the guest root. That reasoning decays: apt
+/// autoremoves old kernel IMAGES on its own schedule, and after a couple of
+/// updates the version dom0 asks for is simply gone from `/boot`. `/init`
+/// then falls back to the bare `vmlinuz` symlink — which works, silently,
+/// right up until the symlink points at a kernel whose modules were purged,
+/// at which point the guest dies in early boot with root/module errors and
+/// nothing on screen explains why.
+///
+/// dom0 cannot check this itself: the guest root is LUKS-encrypted and
+/// `/init` never unlocks it, so it cannot see `/lib/modules` at all. Bare
+/// metal can, which is why this check lives here — on the one side that
+/// has both halves in view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestKernelStaging {
+    /// The exact version dom0 will ask for is present. Nothing to say.
+    ExactMatch { version: String },
+    /// dom0's version is gone; the symlink fallback will be used and its
+    /// target has modules, so the guest boots.
+    FallbackUsable { wanted: String, fallback: String },
+    /// The fallback target has NO module tree. The guest will not boot.
+    FallbackBroken { wanted: String, fallback: String },
+    /// Could not determine — never a blocker, since guessing wrong here
+    /// would block a boot that was going to be fine.
+    Unknown,
+}
+
+/// Decide the staging outcome. Pure over already-gathered facts so every
+/// branch is testable without a `/boot`.
+///
+/// `dom0_version` is what dom0 will ask for (None when unreadable — it is
+/// a root-owned file). `boot_versions` are the `vmlinuz-*` present.
+/// `symlink_target` is what bare `vmlinuz` resolves to. `module_trees` are
+/// the directories under `/lib/modules`.
+pub fn classify_guest_kernel_staging(
+    dom0_version: Option<&str>,
+    boot_versions: &[String],
+    symlink_target: Option<&str>,
+    module_trees: &[String],
+) -> GuestKernelStaging {
+    let Some(want) = dom0_version else { return GuestKernelStaging::Unknown };
+    if boot_versions.iter().any(|v| v == want) {
+        return GuestKernelStaging::ExactMatch { version: want.to_string() };
+    }
+    let Some(fb) = symlink_target else { return GuestKernelStaging::Unknown };
+    if module_trees.iter().any(|m| m == fb) {
+        GuestKernelStaging::FallbackUsable {
+            wanted: want.to_string(), fallback: fb.to_string() }
+    } else {
+        GuestKernelStaging::FallbackBroken {
+            wanted: want.to_string(), fallback: fb.to_string() }
+    }
+}
+
+impl GuestKernelStaging {
+    /// The line a human reads before deciding to reboot. `None` when there
+    /// is nothing worth saying.
+    pub fn advisory(&self) -> Option<String> {
+        match self {
+            Self::ExactMatch { .. } | Self::Unknown => None,
+            Self::FallbackUsable { wanted, fallback } => Some(format!(
+                "guest kernel drift: dom0 was built against {wanted}, which apt has \
+                 since removed from /boot. /init will fall back to the bare vmlinuz \
+                 symlink ({fallback}), whose modules ARE present, so the guest will \
+                 boot — on the fallback path rather than the intended one. A lift \
+                 resyncs dom0 to the current kernel.")),
+            Self::FallbackBroken { wanted, fallback } => Some(format!(
+                "GUEST WILL NOT BOOT: dom0 was built against {wanted} (gone from \
+                 /boot), and the fallback {fallback} has NO /lib/modules tree. The \
+                 guest would die in early boot with root/module errors. Run a lift \
+                 before booting ThinDom0."))
+        }
+    }
+    /// A broken fallback is a blocker, not a warning — it is a guest that
+    /// cannot boot, known in advance.
+    pub fn is_blocker(&self) -> bool { matches!(self, Self::FallbackBroken { .. }) }
+}
+
+/// Gather the four facts and classify. Every probe degrades to `None`
+/// rather than erroring: an unreadable fact must never block a boot.
+fn probe_guest_kernel_staging() -> GuestKernelStaging {
+    let versions_in = |dir: &str, prefix: &str| -> Vec<String> {
+        std::fs::read_dir(dir).map(|rd| rd.flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.strip_prefix(prefix).map(|s| s.to_string())
+            })
+            .collect()).unwrap_or_default()
+    };
+    let boot_versions = versions_in("/boot", "vmlinuz-");
+    let module_trees: Vec<String> = std::fs::read_dir("/lib/modules")
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+             .collect()).unwrap_or_default();
+    let symlink_target = std::fs::canonicalize("/boot/vmlinuz").ok()
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+        .and_then(|n| n.strip_prefix("vmlinuz-").map(|s| s.to_string()));
+
+    // dom0's own staged kernel carries its version as a bzImage string.
+    // Root-owned, so this is often None when run as the user — hence
+    // Unknown rather than an error.
+    let dom0_version = read_bzimage_version(std::path::Path::new("/boot/rotten-apple/vmlinuz"));
+
+    classify_guest_kernel_staging(
+        dom0_version.as_deref(), &boot_versions,
+        symlink_target.as_deref(), &module_trees)
+}
+
+/// Pull `x.y.z-N-flavour` out of a bzImage's version string. The version
+/// lives near the setup header, so a bounded read is enough and we never
+/// pull a 17 MB kernel into memory.
+pub fn parse_bzimage_version(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    let start = text.find(char::is_numeric)?;
+    let cand: String = text[start..].chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    // Must look like a kernel release: digits, dots, then a -N-name tail.
+    (cand.contains('.') && cand.contains('-') && cand.len() >= 5).then_some(cand)
+}
+
+fn read_bzimage_version(p: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    // setup_header's kernel_version field holds an offset (from 0x200)
+    // to the NUL-terminated version string.
+    let mut off = [0u8; 2];
+    f.seek(SeekFrom::Start(0x20e)).ok()?;
+    f.read_exact(&mut off).ok()?;
+    let at = 0x200 + u16::from_le_bytes(off) as u64;
+    let mut buf = [0u8; 128];
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let n = f.read(&mut buf).ok()?;
+    parse_bzimage_version(&buf[..n])
+}
+
 /// Bootloader FAMILIES, matched by prefix rather than by exact name.
 ///
 /// An exact-name allowlist was silently wrong on the very machine this
@@ -345,6 +493,68 @@ fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // Tests
+
+#[cfg(test)]
+mod guest_kernel_staging_tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn this_machines_real_state_is_a_usable_fallback() {
+        // Verbatim, 2026-08-16: dom0 staged 7.0.0-27 on Jul 20; apt has
+        // since removed that IMAGE from /boot (the module tree survives),
+        // and the bare symlink points at -29 whose modules are present.
+        let s = classify_guest_kernel_staging(
+            Some("7.0.0-27-generic"),
+            &v(&["6.17.0-29-generic", "7.0.0-28-generic", "7.0.0-29-generic"]),
+            Some("7.0.0-29-generic"),
+            &v(&["6.17.0-22-generic", "6.17.0-29-generic", "7.0.0-15-generic",
+                 "7.0.0-22-generic", "7.0.0-27-generic", "7.0.0-28-generic",
+                 "7.0.0-29-generic"]));
+        assert!(matches!(s, GuestKernelStaging::FallbackUsable { .. }), "{s:?}");
+        assert!(!s.is_blocker(), "a usable fallback must not block a boot that will work");
+        let a = s.advisory().unwrap();
+        assert!(a.contains("7.0.0-27") && a.contains("7.0.0-29"), "{a}");
+        assert!(a.contains("will boot"), "must say plainly that it works: {a}");
+    }
+
+    #[test]
+    fn a_fallback_with_no_modules_is_a_blocker_known_in_advance() {
+        // The failure this whole check exists to catch BEFORE a reboot:
+        // the guest dies in early boot and the screen explains nothing.
+        let s = classify_guest_kernel_staging(
+            Some("7.0.0-27-generic"),
+            &v(&["7.0.0-29-generic"]),
+            Some("7.0.0-29-generic"),
+            &v(&["7.0.0-27-generic"]));   // modules for -29 purged
+        assert!(s.is_blocker());
+        let a = s.advisory().unwrap();
+        assert!(a.contains("WILL NOT BOOT"), "{a}");
+        assert!(a.contains("Run a lift"), "must name the fix: {a}");
+    }
+
+    #[test]
+    fn an_exact_match_says_nothing_at_all() {
+        let s = classify_guest_kernel_staging(
+            Some("7.0.0-29-generic"), &v(&["7.0.0-29-generic"]),
+            Some("7.0.0-29-generic"), &v(&["7.0.0-29-generic"]));
+        assert_eq!(s, GuestKernelStaging::ExactMatch { version: "7.0.0-29-generic".into() });
+        assert!(s.advisory().is_none(), "a healthy machine must stay quiet");
+    }
+
+    #[test]
+    fn unreadable_facts_never_block() {
+        // dom0's vmlinuz is root-owned; lift-readiness usually runs as the
+        // user. Guessing wrong here would block a boot that was fine.
+        for s in [classify_guest_kernel_staging(None, &[], None, &[]),
+                  classify_guest_kernel_staging(Some("x"), &[], None, &[])] {
+            assert_eq!(s, GuestKernelStaging::Unknown);
+            assert!(!s.is_blocker());
+            assert!(s.advisory().is_none());
+        }
+    }
+}
 
 #[cfg(test)]
 mod grub_family_tests {

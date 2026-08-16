@@ -533,16 +533,40 @@ enum ForkRole {
     Worker,
 }
 
+/// What one pass over the slots found and did — `completed` and
+/// `to_notify` are DELIBERATELY separate sets, not one (Ra XXXIV, ruling
+/// `4da57197`, read against `xen/common/ioreq.c`'s
+/// `wait_on_xen_event_channel` and `xen/include/xen/event.h`'s blocking
+/// condition): a vCPU's wait re-reads the shared page's state up until
+/// it sets `_VPF_blocked_in_xen`; PAST that point nothing re-evaluates
+/// the condition until an event-channel notify arrives. So a slot the
+/// WORKER already completed correctly but died before notifying can
+/// still strand a vCPU that crossed into the blocked state in the
+/// window between the write and the notify. The fix is NOT to re-answer
+/// it — that would violate R4 (exactly-once) and overwrite the worker's
+/// real data with an all-ones sentinel, corruption strictly worse than
+/// the stranding it would "fix". The fix is to notify defensively: a
+/// spurious notify on a vCPU that was never actually blocked just sets
+/// a pending bit nobody is waiting on.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ReapOutcome {
+    /// vcpus this pass actually completed — were `STATE_IOREQ_READY` or
+    /// `STATE_IOREQ_INPROCESS`.
+    completed: Vec<u32>,
+    /// vcpus to notify: every `completed` one, PLUS any vcpu already at
+    /// `STATE_IORESP_READY` (see this struct's own doc for why).
+    /// `STATE_IOREQ_NONE` (nothing ever posted) needs neither.
+    to_notify: Vec<u32>,
+}
+
 /// Walk every slot `0..=max_vcpu_id` via `slot_for` and complete any that
 /// are still `STATE_IOREQ_READY` or `STATE_IOREQ_INPROCESS` with a safe
 /// sentinel, through the exact same `complete_slot` primitive normal
 /// dispatch uses — R3/R4 (never write `STATE_IOREQ_NONE`, exactly once)
 /// hold here too, across whatever boundary put this slot in that state.
-/// A slot already at `STATE_IORESP_READY` (already answered) or
-/// `STATE_IOREQ_NONE` (nothing posted) is left untouched — touching
-/// either would be the double-write R4 exists to prevent, not a missed
-/// case. Returns the vcpu indices actually completed, so the caller
-/// knows which evtchn ports to notify.
+/// A slot already at `STATE_IORESP_READY` is notified but NEVER
+/// re-completed (see [`ReapOutcome`]'s doc); `STATE_IOREQ_NONE` (nothing
+/// posted) needs neither. See [`ReapOutcome`] for what's returned.
 ///
 /// `slot_for` is a closure rather than `&MappedPage` directly — the same
 /// raw-pointer polymorphism `dispatch_one_ioreq_with` already uses —
@@ -553,22 +577,34 @@ fn reap_pending_slots(
     max_vcpu_id: u32,
     slot_for: impl Fn(u32) -> *mut sys::ioreq,
     log: &mut dyn FnMut(&str),
-) -> Vec<u32> {
-    let mut completed = Vec::new();
+) -> ReapOutcome {
+    let mut outcome = ReapOutcome::default();
     for vcpu in 0..=max_vcpu_id {
         let slot = slot_for(vcpu);
         let raw = read_slot(slot);
         let state = ioreq::IoreqState::from_raw(raw.state);
-        if state != ioreq::IoreqState::Ready && state != ioreq::IoreqState::InProcess {
-            continue;
+        match state {
+            ioreq::IoreqState::Ready | ioreq::IoreqState::InProcess => {
+                let decoded = ioreq::decode(raw);
+                let response = crate::safety::sentinel_response(decoded.dir, decoded.size, decoded.data);
+                complete_slot(slot, &decoded, response);
+                log(&format!("reaper: completed vcpu {vcpu}'s outstanding ioreq (was {state:?})"));
+                outcome.completed.push(vcpu);
+                outcome.to_notify.push(vcpu);
+            }
+            ioreq::IoreqState::RespReady => {
+                // Already answered correctly by the worker before it
+                // died — but possibly never notified. Notify
+                // defensively; do NOT re-complete (ReapOutcome's doc).
+                log(&format!(
+                    "reaper: vcpu {vcpu} already IORESP_READY — notifying defensively, not re-completing"
+                ));
+                outcome.to_notify.push(vcpu);
+            }
+            ioreq::IoreqState::None | ioreq::IoreqState::Unknown(_) => {}
         }
-        let decoded = ioreq::decode(raw);
-        let response = crate::safety::sentinel_response(decoded.dir, decoded.size, decoded.data);
-        complete_slot(slot, &decoded, response);
-        log(&format!("reaper: completed vcpu {vcpu}'s outstanding ioreq (was {state:?})"));
-        completed.push(vcpu);
     }
-    completed
+    outcome
 }
 
 /// Fork a reaper/worker pair and, in the reaper, block until the worker
@@ -659,12 +695,12 @@ fn fork_and_reap_with(
     };
     log(&format!("reaper: worker (pid {pid}) exited: {child_exit:?} — reaping any outstanding ioreq"));
 
-    let completed_vcpus = reap_pending_slots(max_vcpu_id, slot_for, log);
-    for &vcpu in &completed_vcpus {
+    let outcome = reap_pending_slots(max_vcpu_id, slot_for, log);
+    for &vcpu in &outcome.to_notify {
         notify(vcpu);
     }
 
-    Ok(ForkRole::Reaper { child_exit, completed_vcpus })
+    Ok(ForkRole::Reaper { child_exit, completed_vcpus: outcome.completed })
 }
 
 /// Production wrapper over [`fork_and_reap_with`]: real slots off `page`,
@@ -1574,9 +1610,10 @@ mod reaper_tests {
 
         let mut log = |_: &str| {};
         let slots = [read_slot.0, write_slot.0];
-        let completed = reap_pending_slots(1, |vcpu| slots[vcpu as usize], &mut log);
+        let outcome = reap_pending_slots(1, |vcpu| slots[vcpu as usize], &mut log);
 
-        assert_eq!(completed, vec![0, 1]);
+        assert_eq!(outcome.completed, vec![0, 1]);
+        assert_eq!(outcome.to_notify, vec![0, 1]);
         assert_eq!(read_slot.read().state(), sys::STATE_IORESP_READY as u8);
         assert_eq!(read_slot.read().data, 0xFFFF_FFFF, "a read's sentinel is all-ones");
         assert_eq!(write_slot.read().state(), sys::STATE_IORESP_READY as u8);
@@ -1594,14 +1631,25 @@ mod reaper_tests {
         unsafe { (*fake.0).set_state(sys::STATE_IOREQ_INPROCESS as u8) };
 
         let mut log = |_: &str| {};
-        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
+        let outcome = reap_pending_slots(0, |_| fake.0, &mut log);
 
-        assert_eq!(completed, vec![0]);
+        assert_eq!(outcome.completed, vec![0]);
+        assert_eq!(outcome.to_notify, vec![0]);
         assert_eq!(fake.read().state(), sys::STATE_IORESP_READY as u8);
     }
 
     #[test]
-    fn a_slot_already_answered_is_left_untouched_r4_holds_across_the_boundary() {
+    fn a_slot_already_answered_is_notified_but_never_re_completed() {
+        // Ra XXXIV, ruling 4da57197: the worker may have completed this
+        // slot correctly and then died BEFORE calling xenevtchn_notify —
+        // read against xen/common/ioreq.c, a vCPU that already crossed
+        // into _VPF_blocked_in_xen will NOT re-evaluate the shared
+        // page's state on its own; only an event-channel notify wakes
+        // it. So this slot needs a DEFENSIVE NOTIFY. It must NOT be
+        // re-completed: R4 is exactly-once, and re-completing would
+        // overwrite the worker's real answer (0x1234) with an all-ones
+        // sentinel — corruption strictly worse than the stranding this
+        // exists to prevent.
         let fake = FakeSlot::new();
         fake.post_request(&sample_decoded(true, 4, 0));
         unsafe {
@@ -1610,23 +1658,26 @@ mod reaper_tests {
         }
 
         let mut log = |_: &str| {};
-        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
+        let outcome = reap_pending_slots(0, |_| fake.0, &mut log);
 
-        assert!(completed.is_empty(), "an already-completed slot must not be touched a second time");
-        assert_eq!(fake.read().data, 0x1234, "untouched means untouched, not merely 'still RespReady'");
+        assert!(outcome.completed.is_empty(), "an already-completed slot must not be re-completed");
+        assert_eq!(outcome.to_notify, vec![0], "but it DOES need a defensive notify");
+        assert_eq!(fake.read().data, 0x1234, "the worker's real answer must survive untouched");
+        assert_eq!(fake.read().state(), sys::STATE_IORESP_READY as u8);
     }
 
     #[test]
-    fn a_none_slot_with_nothing_posted_is_left_untouched() {
+    fn a_none_slot_with_nothing_posted_needs_neither_completion_nor_notify() {
         let fake = FakeSlot::new(); // default: STATE_IOREQ_NONE, data=0
         let mut log = |_: &str| {};
-        let completed = reap_pending_slots(0, |_| fake.0, &mut log);
-        assert!(completed.is_empty());
+        let outcome = reap_pending_slots(0, |_| fake.0, &mut log);
+        assert!(outcome.completed.is_empty());
+        assert!(outcome.to_notify.is_empty());
         assert_eq!(fake.read().state(), sys::STATE_IOREQ_NONE as u8);
     }
 
     #[test]
-    fn one_pass_over_mixed_vcpu_states_completes_exactly_the_ones_needing_it() {
+    fn one_pass_over_mixed_vcpu_states_completes_and_notifies_exactly_right() {
         let ready = FakeSlot::new();
         ready.post_request(&sample_decoded(true, 4, 0));
         let inprocess = FakeSlot::new();
@@ -1639,9 +1690,10 @@ mod reaper_tests {
 
         let slots = [ready.0, inprocess.0, resp_ready.0, none.0];
         let mut log = |_: &str| {};
-        let completed = reap_pending_slots(3, |vcpu| slots[vcpu as usize], &mut log);
+        let outcome = reap_pending_slots(3, |vcpu| slots[vcpu as usize], &mut log);
 
-        assert_eq!(completed, vec![0, 1], "only the READY and INPROCESS vcpus need reaping");
+        assert_eq!(outcome.completed, vec![0, 1], "only READY and INPROCESS get completed");
+        assert_eq!(outcome.to_notify, vec![0, 1, 2], "RESP_READY joins the notify set without being re-completed");
         assert_eq!(ready.read().state(), sys::STATE_IORESP_READY as u8);
         assert_eq!(inprocess.read().state(), sys::STATE_IORESP_READY as u8);
     }

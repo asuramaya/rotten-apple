@@ -12,6 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+pub mod core_class;
 pub mod gpu;
 pub mod host_specs;
 pub mod lift_readiness;

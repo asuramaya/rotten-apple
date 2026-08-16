@@ -60,10 +60,13 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
     // it's always available once cli_binary is. Unconditional
     // enable+restart on every install matches orchestratord's own
     // precedent above (not a new escalation of automatic behavior).
-    match write_key_bridge_systemd_unit(cli_binary, dry_run) {
+    match write_key_bridge_systemd_unit(cli_binary, dry_run)
+        .and_then(|()| write_key_gate_systemd_unit(cli_binary, dry_run))
+    {
         Ok(()) => {
             enable_and_restart_key_bridge(dry_run)?;
             installed.push("key-bridge (systemd unit enabled, restarted)");
+            installed.push("key-gate (holds the greeter until the key is bridged)");
         }
         Err(e) => eprintln!("    [autowire key-bridge] skipped: {e}"),
     }
@@ -277,9 +280,68 @@ WantedBy=multi-user.target
     )
 }
 
+/// The login gate (ruling eb9e6e03). A SEPARATE unit from the watcher on
+/// purpose: the watcher is a `Type=simple` daemon that must never block
+/// anything, and this is a `Type=oneshot` barrier that must block exactly
+/// one thing — the greeter.
+///
+/// `Before=display-manager.service` is the entire point. This machine's
+/// graphical login is hardware-key-only (`/etc/pam.d/gdm-password` is
+/// `pam_u2f` then `pam_deny`, with `@include common-auth` removed), and
+/// under ThinDom0 the key only arrives over usbip from dom0 some seconds
+/// into boot. Without this barrier the greeter can appear first and refuse
+/// the operator with no password to fall back on.
+///
+/// `TimeoutStartSec` must exceed the gate's own `--timeout-secs`, or
+/// systemd kills the gate before it can say why it gave up.
+fn render_key_gate_unit(cli_binary: &Path, user: &str, timeout_secs: u64) -> String {
+    format!(
+        r#"[Unit]
+Description=rotten-apple: hold the login screen until dom0's YubiKey is bridged in
+After=rotten-apple-key-bridge.service network-online.target
+Wants=rotten-apple-key-bridge.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+ExecStart={} key-bridge --gate --timeout-secs {timeout_secs} --user {user}
+TimeoutStartSec={}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target
+"#,
+        cli_binary.display(),
+        timeout_secs + 45,
+    )
+}
+
+fn write_key_gate_systemd_unit(cli_binary: &Path, dry_run: bool) -> Result<(), LiftError> {
+    let user = target_user()
+        .map_err(|e| LiftError::Command { step: "key-gate target user", detail: e })?;
+    let unit = render_key_gate_unit(cli_binary, &user, 45);
+    let path = Path::new("/etc/systemd/system/rotten-apple-key-gate.service");
+    if dry_run {
+        eprintln!("    [autowire key-gate] would write {} ({} bytes, user={user})",
+                  path.display(), unit.len());
+        return Ok(());
+    }
+    std::fs::write(path, unit).map_err(|e|
+        LiftError::Command {
+            step: "install key-gate systemd unit",
+            detail: format!("write {}: {e}", path.display()),
+        })?;
+    eprintln!("    [autowire key-gate] → {} (user={user})", path.display());
+    Ok(())
+}
+
 fn enable_and_restart_key_bridge(dry_run: bool) -> Result<(), LiftError> {
     if dry_run {
         eprintln!("    [autowire key-bridge] would daemon-reload + enable + restart");
+        eprintln!("    [autowire key-gate] would enable (NOT start — it is a boot barrier)");
         return Ok(());
     }
     run("systemctl daemon-reload",  &["daemon-reload"])?;
@@ -287,7 +349,12 @@ fn enable_and_restart_key_bridge(dry_run: bool) -> Result<(), LiftError> {
         "rotten-apple-key-bridge.service"])?;
     run("systemctl restart key-bridge", &["restart",
         "rotten-apple-key-bridge.service"])?;
-    eprintln!("    [autowire key-bridge] enabled + restarted");
+    // The gate is ENABLED but deliberately NOT started: it is a boot
+    // barrier, and starting it mid-session would either no-op or sit out
+    // its whole timeout for nothing. It does its job at the next boot.
+    run("systemctl enable key-gate", &["enable",
+        "rotten-apple-key-gate.service"])?;
+    eprintln!("    [autowire key-bridge] enabled + restarted; key-gate enabled for next boot");
     Ok(())
 }
 

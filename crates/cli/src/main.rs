@@ -98,6 +98,19 @@ enum Commands {
         /// to land beside it without a breaking rename.
         #[arg(long)]
         watch: bool,
+        /// Block until the bridged key is visible, then exit 0 — the unit
+        /// display-manager waits behind, so the greeter never appears
+        /// before the key that is the ONLY way to answer it (ruling
+        /// eb9e6e03). Exits 0 on every path including timeout: a gate that
+        /// can hang boot is worse than the race it closes. Returns
+        /// immediately when no hypervisor is under us, so the same unit on
+        /// the same shared rootfs costs a bare-metal boot nothing.
+        #[arg(long)]
+        gate: bool,
+        /// How long `--gate` waits before giving up and releasing the
+        /// login screen anyway.
+        #[arg(long, default_value_t = 45)]
+        timeout_secs: u64,
         /// The desktop user whose hidraw ACL gets re-applied after every
         /// attach. Baked into the systemd unit at install time — a root
         /// daemon started by systemd has no SUDO_USER to fall back on.
@@ -817,7 +830,8 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::KeyBridge { watch, user } => key_bridge::cmd_key_bridge(watch, user),
+        Commands::KeyBridge { watch, gate, timeout_secs, user } =>
+            key_bridge::cmd_key_bridge(watch, gate, timeout_secs, user),
         Commands::BootMode { target, reboot, font } =>
             cmd_boot_mode(target, reboot, font),
         Commands::Rebuild { source } => cmd_rebuild(source),

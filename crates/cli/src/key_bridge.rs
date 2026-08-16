@@ -26,14 +26,18 @@
 //! are the thin shells that gather those facts for real and act on the
 //! decision. Every error path has its own distinct, testable message.
 
+use std::path::Path;
 use std::process::{Command, ExitCode, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::usbip_yubikey::{guest_sees_yubico, parse_exported_yubico_busids, DOM0_USBIP_HOST};
 
-pub fn cmd_key_bridge(watch: bool, user: String) -> ExitCode {
+pub fn cmd_key_bridge(watch: bool, gate: bool, timeout_secs: u64, user: String) -> ExitCode {
+    if gate {
+        return run_login_gate(&user, Duration::from_secs(timeout_secs));
+    }
     if !watch {
-        eprintln!("key-bridge: nothing to do without --watch (no other mode yet)");
+        eprintln!("key-bridge: nothing to do without --watch or --gate");
         return ExitCode::from(2);
     }
     match classify_modprobe(&run_modprobe_vhci_hcd()) {
@@ -53,6 +57,115 @@ pub fn cmd_key_bridge(watch: bool, user: String) -> ExitCode {
         run_watch_pass(&user);
         std::thread::sleep(Duration::from_secs(3));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Login gate (ruling eb9e6e03)
+//
+// This machine's PAM is HARDWARE-KEY-ONLY at the graphical login:
+// /etc/pam.d/gdm-password is `pam_u2f.so cue` (sufficient) then
+// `pam_deny.so` (requisite), with `@include common-auth` REMOVED — a typed
+// password never reaches a password-checking module. On bare metal that is
+// fine: the YubiKey sits on USB and pam_u2f reads it directly.
+//
+// Under ThinDom0 it is a LOCKOUT waiting to happen. dom0 owns all USB, so
+// the guest has no key until the watcher above usbip-imports it — and the
+// watcher is `Type=simple` (systemd calls it started at exec, not at
+// attach), waits on `network-online.target` (usbip is a NETWORK import from
+// dom0), and is ordered against NOTHING on the display-manager side. So the
+// greeter can appear before the key exists, pam_u2f fails, pam_deny denies,
+// and there is no password to fall back to.
+//
+// This gate is what display-manager.service waits behind. Two properties
+// matter more than speed:
+//
+//   FAIL OPEN. It exits 0 on EVERY path, including timeout. A gate that
+//   can block boot forever is a worse bug than the race it fixes — the
+//   operator must always reach a greeter, even a greeter that cannot yet
+//   authenticate them, because from there they can still reboot and pick
+//   the bare-metal entry.
+//
+//   COST NOTHING ON BARE METAL. dom0's guest and the operator's bare-metal
+//   Ubuntu are ONE filesystem with two boot paths, so this same unit runs
+//   on both. Under no hypervisor there is nothing to wait for and it
+//   returns immediately rather than delaying a normal boot by its timeout.
+
+/// Where the gate stopped, and why. Pure — `message()` is the whole
+/// user-facing surface, so a successor changing the wording changes it in
+/// one place and the tests catch a regression in the reasoning, not just
+/// the prose.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// No hypervisor under us: the key is on real USB or it is not, and
+    /// either way no bridge can change that. Not a failure.
+    NotUnderXen,
+    /// The key is visible in this guest. The greeter may proceed.
+    KeyPresent { waited_ms: u128 },
+    /// Gave up waiting. The greeter proceeds ANYWAY (fail-open) — see the
+    /// module comment above for why that is deliberate.
+    TimedOut { waited_ms: u128 },
+}
+
+impl GateOutcome {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotUnderXen => "key-bridge gate: not running under Xen — \
+                 the YubiKey is on real USB (or absent); nothing to wait for".into(),
+            Self::KeyPresent { waited_ms } =>
+                format!("key-bridge gate: YubiKey visible after {waited_ms} ms — \
+                         releasing the login screen"),
+            Self::TimedOut { waited_ms } => format!(
+                "key-bridge gate: NO YubiKey after {waited_ms} ms — releasing the \
+                 login screen anyway (fail-open). The graphical login is \
+                 hardware-key-only and WILL refuse you. Check dom0's \
+                 usb-key-export.sh and `journalctl -u rotten-apple-key-bridge`; \
+                 to get in now, reboot and choose the bare-metal Ubuntu entry, \
+                 where the key is on real USB."),
+        }
+    }
+}
+
+/// Is a hypervisor under us? Parametrized on the marker directory so the
+/// decision is testable without a hypervisor — `/proc/xen` exists in a Xen
+/// guest (PV, PVH and HVM-with-PV-drivers alike) and nowhere else.
+pub fn under_xen(marker: &Path) -> bool {
+    marker.exists()
+}
+
+/// Block until the bridged key is visible, or `timeout` elapses. Always
+/// exits 0; see the module comment.
+fn run_login_gate(user: &str, timeout: Duration) -> ExitCode {
+    let outcome = if !under_xen(Path::new("/proc/xen")) {
+        GateOutcome::NotUnderXen
+    } else {
+        // Same modprobe as the watcher: the gate may well win the race to
+        // start, and a missing vhci-hcd would make every attach below fail.
+        if let ModprobeOutcome::Failed(msg) = classify_modprobe(&run_modprobe_vhci_hcd()) {
+            eprintln!("key-bridge gate: {msg}");
+        }
+        println!("key-bridge gate: under Xen — waiting up to {}s for dom0 ({DOM0_USBIP_HOST}) \
+                  to hand over the YubiKey", timeout.as_secs());
+        let started = Instant::now();
+        loop {
+            // Drive the SAME pass the watcher runs rather than merely
+            // observing: at this point in boot the watcher may not have had
+            // its first pass yet, and duplicating "attach" logic here is how
+            // two implementations drift apart.
+            run_watch_pass(user);
+            if guest_sees_yubico() {
+                break GateOutcome::KeyPresent { waited_ms: started.elapsed().as_millis() };
+            }
+            if started.elapsed() >= timeout {
+                break GateOutcome::TimedOut { waited_ms: started.elapsed().as_millis() };
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    match outcome {
+        GateOutcome::TimedOut { .. } => eprintln!("{}", outcome.message()),
+        _ => println!("{}", outcome.message()),
+    }
+    ExitCode::SUCCESS
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +346,66 @@ fn grant_hidraw_to_user(user: &str) {
                 .map_err(|err| err.to_string());
             if let Some(msg) = classify_setfacl(&e.path(), &result) {
                 eprintln!("key-bridge: {msg}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn under_xen_is_a_reading_of_the_marker_not_an_assumption() {
+        // /proc/xen exists in a Xen guest and nowhere else. Both arms
+        // matter: the false arm is what keeps this gate free on the
+        // operator's bare-metal boots, since one filesystem serves both.
+        assert!(under_xen(Path::new("/proc")), "an existing dir reads as present");
+        assert!(!under_xen(Path::new("/proc/definitely-not-xen-marker")),
+                "a missing marker must read as bare metal, never as Xen");
+    }
+
+    #[test]
+    fn bare_metal_says_there_is_nothing_to_wait_for() {
+        let m = GateOutcome::NotUnderXen.message();
+        assert!(m.contains("not running under Xen"), "{m}");
+        assert!(m.contains("nothing to wait for"), "{m}");
+    }
+
+    #[test]
+    fn success_reports_how_long_it_actually_waited() {
+        // The duration is the diagnostic: a gate that "worked" after 30s
+        // is telling you the bridge is nearly losing the race, which a
+        // bare "ok" would hide.
+        let m = GateOutcome::KeyPresent { waited_ms: 1234 }.message();
+        assert!(m.contains("1234 ms"), "{m}");
+        assert!(m.contains("releasing the login screen"), "{m}");
+    }
+
+    #[test]
+    fn timeout_names_the_consequence_and_the_way_back_in() {
+        // This message is read by someone who is about to be refused by
+        // their own login screen. It must say so plainly and name the
+        // door that still works, or it is just noise in a journal nobody
+        // can reach.
+        let m = GateOutcome::TimedOut { waited_ms: 45000 }.message();
+        assert!(m.contains("NO YubiKey"), "{m}");
+        assert!(m.contains("fail-open"), "must say the greeter proceeds anyway: {m}");
+        assert!(m.contains("WILL refuse you"), "must not soften the consequence: {m}");
+        assert!(m.contains("bare-metal Ubuntu entry"), "must name the rescue path: {m}");
+        assert!(m.contains("journalctl -u rotten-apple-key-bridge"), "must name where to look: {m}");
+    }
+
+    #[test]
+    fn every_outcome_is_distinguishable() {
+        let all = [
+            GateOutcome::NotUnderXen,
+            GateOutcome::KeyPresent { waited_ms: 1 },
+            GateOutcome::TimedOut { waited_ms: 1 },
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(i == j, a == b, "outcomes must not collide: {a:?} vs {b:?}");
             }
         }
     }

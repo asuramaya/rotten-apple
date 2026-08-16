@@ -90,6 +90,62 @@ pub fn cmd_key_bridge(watch: bool, gate: bool, timeout_secs: u64, user: String) 
 //   on both. Under no hypervisor there is nothing to wait for and it
 //   returns immediately rather than delaying a normal boot by its timeout.
 
+/// What the guest's OWN login stack actually requires, derived by reading
+/// it — never assumed, never hardcoded (operator, 2026-08-16: "ra has to
+/// support whatever configuration the lifted guest already has, it has to
+/// just work and match"). This is the same law as
+/// config-is-derived-machine-state (ruling 2103335a) applied to auth: the
+/// guest's config is the INPUT, and rotten-apple adapts to it.
+///
+/// Derived at RUNTIME, every boot, not once at lift. The operator added
+/// FIDO on 2026-08-05, long after the last lift — a lift-time-only answer
+/// would have been stale exactly when it mattered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginAuthShape {
+    /// A hardware key is MANDATORY: pam_u2f with no password path behind
+    /// it. If the key is missing at the greeter, nobody gets in.
+    HardwareKeyRequired,
+    /// pam_u2f sits alongside a password path — the key is a convenience,
+    /// and its absence is survivable.
+    HardwareKeyOptional,
+    /// No pam_u2f at all. Nothing here depends on the bridge.
+    NoHardwareKey,
+}
+
+/// Classify a `/etc/pam.d/<service>` auth stack. Pure over the file's
+/// text so it is testable without a PAM stack.
+///
+/// Comments are stripped FIRST and that is load-bearing, not tidiness:
+/// this machine's own hardened config carries prose explaining that
+/// `@include common-auth` was removed, and a naive substring search would
+/// read that explanation as the very thing it says is absent.
+pub fn classify_login_auth(pam_text: &str) -> LoginAuthShape {
+    let live: Vec<&str> = pam_text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_u2f = live.iter().any(|l| l.contains("pam_u2f"));
+    // A password path is either the shared stack or pam_unix directly.
+    let has_password = live.iter().any(|l| l.contains("common-auth") || l.contains("pam_unix"));
+    match (has_u2f, has_password) {
+        (true, false) => LoginAuthShape::HardwareKeyRequired,
+        (true, true) => LoginAuthShape::HardwareKeyOptional,
+        (false, _) => LoginAuthShape::NoHardwareKey,
+    }
+}
+
+/// Read the guest's graphical-login PAM stack. Missing file → treat as
+/// "no hardware key": a gate that blocks boot because it could not find a
+/// config file would be the fail-closed behaviour this whole design
+/// rejects.
+fn login_auth_shape(pam_path: &Path) -> LoginAuthShape {
+    match std::fs::read_to_string(pam_path) {
+        Ok(t) => classify_login_auth(&t),
+        Err(_) => LoginAuthShape::NoHardwareKey,
+    }
+}
+
 /// Where the gate stopped, and why. Pure — `message()` is the whole
 /// user-facing surface, so a successor changing the wording changes it in
 /// one place and the tests catch a regression in the reasoning, not just
@@ -99,6 +155,9 @@ pub enum GateOutcome {
     /// No hypervisor under us: the key is on real USB or it is not, and
     /// either way no bridge can change that. Not a failure.
     NotUnderXen,
+    /// Under Xen, but this guest's login does not depend on the key — so
+    /// there is nothing to hold the greeter for.
+    LoginDoesNotNeedKey(LoginAuthShape),
     /// The key is visible in this guest. The greeter may proceed.
     KeyPresent { waited_ms: u128 },
     /// Gave up waiting. The greeter proceeds ANYWAY (fail-open) — see the
@@ -111,6 +170,9 @@ impl GateOutcome {
         match self {
             Self::NotUnderXen => "key-bridge gate: not running under Xen — \
                  the YubiKey is on real USB (or absent); nothing to wait for".into(),
+            Self::LoginDoesNotNeedKey(shape) => format!(
+                "key-bridge gate: this guest's graphical login does not require a \
+                 hardware key ({shape:?}) — releasing the login screen immediately"),
             Self::KeyPresent { waited_ms } =>
                 format!("key-bridge gate: YubiKey visible after {waited_ms} ms — \
                          releasing the login screen"),
@@ -125,6 +187,10 @@ impl GateOutcome {
     }
 }
 
+/// The guest's graphical-login PAM stack — the one whose failure means
+/// "cannot reach my desktop".
+const GDM_PAM_PATH: &str = "/etc/pam.d/gdm-password";
+
 /// Is a hypervisor under us? Parametrized on the marker directory so the
 /// decision is testable without a hypervisor — `/proc/xen` exists in a Xen
 /// guest (PV, PVH and HVM-with-PV-drivers alike) and nowhere else.
@@ -135,8 +201,14 @@ pub fn under_xen(marker: &Path) -> bool {
 /// Block until the bridged key is visible, or `timeout` elapses. Always
 /// exits 0; see the module comment.
 fn run_login_gate(user: &str, timeout: Duration) -> ExitCode {
+    let shape = login_auth_shape(Path::new(GDM_PAM_PATH));
     let outcome = if !under_xen(Path::new("/proc/xen")) {
         GateOutcome::NotUnderXen
+    } else if shape != LoginAuthShape::HardwareKeyRequired {
+        // The guest's own config is the authority. If its login does not
+        // hang on the key, holding the greeter for one would be rotten-apple
+        // imposing a policy the guest never asked for.
+        GateOutcome::LoginDoesNotNeedKey(shape)
     } else {
         // Same modprobe as the watcher: the gate may well win the race to
         // start, and a missing vhci-hcd would make every attach below fail.
@@ -397,9 +469,69 @@ mod gate_tests {
     }
 
     #[test]
+    fn the_operators_real_hardened_stack_reads_as_key_required() {
+        // Verbatim from this machine's /etc/pam.d/gdm-password, 2026-08-16.
+        let real = "\
+auth    requisite       pam_nologin.so
+auth\trequired\tpam_succeed_if.so user != root quiet_success
+auth       sufficient   pam_u2f.so cue
+auth       requisite    pam_deny.so
+auth    optional        pam_gnome_keyring.so
+@include common-account
+";
+        assert_eq!(classify_login_auth(real), LoginAuthShape::HardwareKeyRequired);
+    }
+
+    #[test]
+    fn a_comment_mentioning_common_auth_does_not_fake_a_password_path() {
+        // THE TRAP. This machine's own hardening carries prose explaining
+        // that `@include common-auth` was REMOVED. A naive substring search
+        // reads that explanation as the very thing it says is absent, and
+        // the gate then decides the login is survivable without the key —
+        // silently reintroducing the lockout it exists to prevent.
+        let commented = "\
+# /etc/pam.d/gdm-password has no `@include common-auth`, its auth stack is
+# `pam_u2f.so cue` (sufficient) then `pam_deny.so`, so a typed password
+# never reaches pam_unix.so at all.
+auth       sufficient   pam_u2f.so cue
+auth       requisite    pam_deny.so
+";
+        assert_eq!(classify_login_auth(commented), LoginAuthShape::HardwareKeyRequired,
+                   "commented-out prose must never count as a live password path");
+    }
+
+    #[test]
+    fn a_trailing_comment_on_a_live_line_is_stripped_too() {
+        let inline = "auth sufficient pam_u2f.so cue   # not common-auth, just a note\n\
+                      auth requisite  pam_deny.so\n";
+        assert_eq!(classify_login_auth(inline), LoginAuthShape::HardwareKeyRequired);
+    }
+
+    #[test]
+    fn a_stock_ubuntu_stack_needs_no_gate() {
+        let stock = "auth requisite pam_nologin.so\n@include common-auth\n";
+        assert_eq!(classify_login_auth(stock), LoginAuthShape::NoHardwareKey);
+    }
+
+    #[test]
+    fn key_plus_password_is_optional_not_required() {
+        let both = "auth sufficient pam_u2f.so cue\n@include common-auth\n";
+        assert_eq!(classify_login_auth(both), LoginAuthShape::HardwareKeyOptional);
+    }
+
+    #[test]
+    fn a_missing_pam_file_never_blocks_the_greeter() {
+        // Fail-open all the way down: if we cannot read the guest's config
+        // we must not hold its login screen hostage to our own confusion.
+        assert_eq!(login_auth_shape(Path::new("/etc/pam.d/definitely-not-a-service")),
+                   LoginAuthShape::NoHardwareKey);
+    }
+
+    #[test]
     fn every_outcome_is_distinguishable() {
         let all = [
             GateOutcome::NotUnderXen,
+            GateOutcome::LoginDoesNotNeedKey(LoginAuthShape::NoHardwareKey),
             GateOutcome::KeyPresent { waited_ms: 1 },
             GateOutcome::TimedOut { waited_ms: 1 },
         ];

@@ -75,11 +75,34 @@ const TOUCHPAD: Profile = Profile {
     name: "rotten-apple verdict: VEN_06CB Touchpad replica",
     bustype: 0x0018, vendor: 0x06cb, product: 0xce7e, version: 0x0100,
     props: &[0x00, 0x02],                   // POINTER, BUTTONPAD — NO DIRECT
-    keys:  &[0x110, 0x145, 0x14a, 0x14d, 0x14e, 0x14f, 0x148],
-    abs:   &[(0x00, 0, 1224, 12), (0x01, 0, 704, 12),
-             (0x2f, 0, 4, 0),               // ABS_MT_SLOT
-             (0x35, 0, 1224, 12), (0x36, 0, 704, 12),
-             (0x37, 0, 2, 0), (0x39, 0, 65535, 0)],
+    keys:  &[0x110, 0x145, 0x148, 0x14a, 0x14d, 0x14e, 0x14f],
+    // MEASURED via EVIOCGABS, not estimated (evdev-dump /dev/input/event8).
+    abs:   &[(0x00, 0, 1770, 12), (0x01, 0, 1039, 12),
+             (0x2f, 0, 4, 0),               // ABS_MT_SLOT — 5 contacts
+             (0x35, 0, 1770, 12), (0x36, 0, 1039, 12),
+             (0x37, 0, 2, 0),               // ABS_MT_TOOL_TYPE
+             (0x39, 0, 65535, 0)],          // ABS_MT_TRACKING_ID
+};
+
+/// The operator's REAL touchscreen, also measured (`event4`). A second
+/// control, and a stronger one than the synthetic arm below: this is what
+/// an actual `INPUT_PROP_DIRECT` device looks like in the wild — 10
+/// contacts, touch-major/minor, orientation, tool position, and
+/// `BTN_TOUCH` with no `BTN_TOOL_FINGER`. If our classification story is
+/// right, this must come back a touchscreen without us doing anything
+/// special to it.
+const ELAN_TOUCHSCREEN: Profile = Profile {
+    name: "rotten-apple verdict: ELAN2097 Touchscreen replica",
+    bustype: 0x0018, vendor: 0x04f3, product: 0x2a15, version: 0x0100,
+    props: &[0x01],                         // INPUT_PROP_DIRECT, genuinely
+    keys:  &[0x14a],                        // BTN_TOUCH only — no BTN_TOOL_FINGER
+    abs:   &[(0x00, 0, 3900, 11), (0x01, 0, 2444, 11),
+             (0x2f, 0, 9, 0),               // 10 contacts
+             (0x30, 0, 255, 0), (0x31, 0, 255, 0),   // TOUCH_MAJOR/MINOR
+             (0x34, 0, 1, 0),               // ABS_MT_ORIENTATION
+             (0x35, 0, 3900, 11), (0x36, 0, 2444, 11),
+             (0x39, 0, 65535, 0),
+             (0x3c, 0, 3900, 11), (0x3d, 0, 2444, 11)], // TOOL_X/Y
 };
 
 /// The SAME device with one bit added: INPUT_PROP_DIRECT. This is the
@@ -205,13 +228,20 @@ fn main() -> ExitCode {
 
     let a = run(&TOUCHPAD, true);
     let b = run(&TOUCHPAD_BUT_DIRECT, false);
+    let c = run(&ELAN_TOUCHSCREEN, false);
 
     println!("\n────────────────────────────────────────────────────────");
-    if a && b {
-        println!("PASS. Replaying the measured bits gives a touchpad, and adding");
-        println!("INPUT_PROP_DIRECT alone flips it to a touchscreen — which is");
-        println!("exactly what xen-kbdfront forces today, and exactly what");
-        println!("virtio-input lets us stop doing. Phase D's premise holds.");
+    if a && b && c {
+        println!("PASS, all three arms, on MEASURED values throughout:");
+        println!("  the real touchpad's bits           -> TOUCHPAD");
+        println!("  the same device + INPUT_PROP_DIRECT -> TOUCHSCREEN");
+        println!("  the real touchscreen's bits         -> TOUCHSCREEN");
+        println!();
+        println!("One bit separates arm 1 from arm 2, and it is exactly the bit");
+        println!("xen-kbdfront hardcodes via input_mt_init_slots(.., INPUT_MT_DIRECT).");
+        println!("Arm 3 confirms a genuine DIRECT device classifies the same way");
+        println!("without us doing anything special to it. Phase D's premise holds:");
+        println!("replay the real bits and Linux classifies the real device.");
         ExitCode::SUCCESS
     } else {
         println!("FAIL. Do NOT build Phase D on the assumption that replaying");

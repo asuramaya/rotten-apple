@@ -1,0 +1,65 @@
+# Measured input-device descriptors — Dell Precision 5770, 2026-08-16.
+# Captured on BARE METAL with: sudo evdev-dump /dev/input/event8 event7 event4
+# (under ThinDom0 the presenter EVIOCGRABs these, so bare metal is the
+#  place to read them). This is the ground truth Phase D replays: every
+#  value here is what virtio-input's DEVICE_CFG must hand the guest.
+#
+# event8 touchpad    prop=0x05 POINTER|BUTTONPAD, no DIRECT  -> ID_INPUT_TOUCHPAD=1
+# event7 mouse       legacy REL node; thread 05d3082f proved it never emits,
+#                    because all real finger data goes to event8's MT stream
+# event4 touchscreen prop=0x02 DIRECT                        -> ID_INPUT_TOUCHSCREEN=1
+
+# ---- /dev/input/event8 ----
+name    = "VEN_06CB:00 06CB:CE7E Touchpad"
+bustype = 0x0018
+vendor  = 0x06cb
+product = 0xce7e
+version = 0x0100
+prop    = 0x00000005
+ev      = 0x0000001b
+codes[ev=0x01] (7 set) = 0x110 0x145 0x148 0x14a 0x14d 0x14e 0x14f
+codes[ev=0x03] (7 set) = 0x0 0x1 0x2f 0x35 0x36 0x37 0x39
+codes[ev=0x04] (1 set) = 0x5
+abs[0x00] min=0 max=1770 fuzz=0 flat=0 res=12
+abs[0x01] min=0 max=1039 fuzz=0 flat=0 res=12
+abs[0x2f] min=0 max=4 fuzz=0 flat=0 res=0
+abs[0x35] min=0 max=1770 fuzz=0 flat=0 res=12
+abs[0x36] min=0 max=1039 fuzz=0 flat=0 res=12
+abs[0x37] min=0 max=2 fuzz=0 flat=0 res=0
+abs[0x39] min=0 max=65535 fuzz=0 flat=0 res=0
+
+# ---- /dev/input/event7 ----
+name    = "VEN_06CB:00 06CB:CE7E Mouse"
+bustype = 0x0018
+vendor  = 0x06cb
+product = 0xce7e
+version = 0x0100
+prop    = 0x00000000
+ev      = 0x00000017
+codes[ev=0x01] (2 set) = 0x110 0x111
+codes[ev=0x02] (2 set) = 0x0 0x1
+codes[ev=0x04] (1 set) = 0x4
+
+# ---- /dev/input/event4 ----
+name    = "ELAN2097:00 04F3:2A15"
+bustype = 0x0018
+vendor  = 0x04f3
+product = 0x2a15
+version = 0x0100
+prop    = 0x00000002
+ev      = 0x0000001b
+codes[ev=0x01] (1 set) = 0x14a
+codes[ev=0x03] (11 set) = 0x0 0x1 0x2f 0x30 0x31 0x34 0x35 0x36 0x39 0x3c 0x3d
+codes[ev=0x04] (1 set) = 0x5
+abs[0x00] min=0 max=3900 fuzz=0 flat=0 res=11
+abs[0x01] min=0 max=2444 fuzz=0 flat=0 res=11
+abs[0x2f] min=0 max=9 fuzz=0 flat=0 res=0
+abs[0x30] min=0 max=255 fuzz=0 flat=0 res=0
+abs[0x31] min=0 max=255 fuzz=0 flat=0 res=0
+abs[0x34] min=0 max=1 fuzz=0 flat=0 res=0
+abs[0x35] min=0 max=3900 fuzz=0 flat=0 res=11
+abs[0x36] min=0 max=2444 fuzz=0 flat=0 res=11
+abs[0x39] min=0 max=65535 fuzz=0 flat=0 res=0
+abs[0x3c] min=0 max=3900 fuzz=0 flat=0 res=11
+abs[0x3d] min=0 max=2444 fuzz=0 flat=0 res=11
+

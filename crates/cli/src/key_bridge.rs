@@ -187,9 +187,46 @@ impl GateOutcome {
     }
 }
 
-/// The guest's graphical-login PAM stack — the one whose failure means
-/// "cannot reach my desktop".
-const GDM_PAM_PATH: &str = "/etc/pam.d/gdm-password";
+/// systemd's own pointer at whichever display manager is actually in use.
+/// A symlink, so resolving it names the real unit (`gdm.service`,
+/// `sddm.service`, `lightdm.service`, ...).
+const DISPLAY_MANAGER_LINK: &str = "/etc/systemd/system/display-manager.service";
+
+/// PAM service names to try for a display manager unit, most specific
+/// first. DERIVED from the unit name rather than matched against a table
+/// of distros: the operator's rule is that rotten-apple adapts to the
+/// machine it finds (ruling 66f27c9d), and a hardcoded distro matrix is
+/// exactly what that rule forbids.
+///
+/// The shapes in the wild: GNOME splits auth into `gdm-password`, SDDM
+/// uses a bare `sddm`, LightDM uses `lightdm` for auth and
+/// `lightdm-greeter` for the greeter's own session. Ubuntu also names the
+/// UNIT `gdm3` while the PAM files stay `gdm-*`, so a digit-stripped
+/// variant is tried too — that mismatch is real and would otherwise make
+/// this silently find nothing on the most common distro of all.
+pub fn greeter_pam_candidates(dm_unit: &str) -> Vec<String> {
+    let base = dm_unit.trim_end_matches(".service");
+    let mut names = vec![base.to_string()];
+    let undigited = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    if undigited != base && !undigited.is_empty() {
+        names.push(undigited.to_string());
+    }
+    names.iter()
+        .flat_map(|n| [format!("{n}-password"), n.clone(), format!("{n}-greeter")])
+        .collect()
+}
+
+/// Find the PAM stack the graphical login actually authenticates against.
+/// Parametrized on both paths so the resolution is testable without a
+/// display manager.
+pub fn resolve_greeter_pam(dm_link: &Path, pam_dir: &Path) -> Option<std::path::PathBuf> {
+    let unit = std::fs::read_link(dm_link).ok()?;
+    let unit = unit.file_name()?.to_string_lossy().to_string();
+    greeter_pam_candidates(&unit)
+        .into_iter()
+        .map(|n| pam_dir.join(n))
+        .find(|p| p.exists())
+}
 
 /// Is a hypervisor under us? Parametrized on the marker directory so the
 /// decision is testable without a hypervisor — `/proc/xen` exists in a Xen
@@ -201,7 +238,13 @@ pub fn under_xen(marker: &Path) -> bool {
 /// Block until the bridged key is visible, or `timeout` elapses. Always
 /// exits 0; see the module comment.
 fn run_login_gate(user: &str, timeout: Duration) -> ExitCode {
-    let shape = login_auth_shape(Path::new(GDM_PAM_PATH));
+    let pam = resolve_greeter_pam(Path::new(DISPLAY_MANAGER_LINK), Path::new("/etc/pam.d"));
+    let shape = match &pam {
+        Some(p) => login_auth_shape(p),
+        // No display manager at all (a headless guest), or one we could not
+        // resolve. Nothing graphical to hold, so do not hold anything.
+        None => LoginAuthShape::NoHardwareKey,
+    };
     let outcome = if !under_xen(Path::new("/proc/xen")) {
         GateOutcome::NotUnderXen
     } else if shape != LoginAuthShape::HardwareKeyRequired {
@@ -215,8 +258,10 @@ fn run_login_gate(user: &str, timeout: Duration) -> ExitCode {
         if let ModprobeOutcome::Failed(msg) = classify_modprobe(&run_modprobe_vhci_hcd()) {
             eprintln!("key-bridge gate: {msg}");
         }
-        println!("key-bridge gate: under Xen — waiting up to {}s for dom0 ({DOM0_USBIP_HOST}) \
-                  to hand over the YubiKey", timeout.as_secs());
+        println!("key-bridge gate: {} requires a hardware key; waiting up to {}s for dom0 \
+                  ({DOM0_USBIP_HOST}) to hand over the YubiKey",
+                 pam.as_ref().map_or_else(|| "the login".into(), |p| p.display().to_string()),
+                 timeout.as_secs());
         let started = Instant::now();
         loop {
             // Drive the SAME pass the watcher runs rather than merely
@@ -517,6 +562,61 @@ auth       requisite    pam_deny.so
     fn key_plus_password_is_optional_not_required() {
         let both = "auth sufficient pam_u2f.so cue\n@include common-auth\n";
         assert_eq!(classify_login_auth(both), LoginAuthShape::HardwareKeyOptional);
+    }
+
+    #[test]
+    fn greeter_pam_is_derived_from_the_unit_not_a_distro_table() {
+        // GNOME on Ubuntu: the UNIT is gdm3 but the PAM files are gdm-*.
+        // If the digit-stripped variant is missing from the candidates,
+        // this finds nothing on the single most common distro there is.
+        let c = greeter_pam_candidates("gdm3.service");
+        assert!(c.contains(&"gdm3-password".to_string()), "{c:?}");
+        assert!(c.contains(&"gdm-password".to_string()),
+                "gdm3 unit must still try the gdm-* PAM names: {c:?}");
+
+        // SDDM authenticates against a bare `sddm`.
+        assert!(greeter_pam_candidates("sddm.service").contains(&"sddm".to_string()));
+        // LightDM has both; `lightdm` is the auth stack, `-greeter` the
+        // greeter's own session, so the auth one must be tried first.
+        let l = greeter_pam_candidates("lightdm.service");
+        let auth = l.iter().position(|n| n == "lightdm").unwrap();
+        let greeter = l.iter().position(|n| n == "lightdm-greeter").unwrap();
+        assert!(auth < greeter, "the auth stack must be preferred over the greeter's: {l:?}");
+    }
+
+    #[test]
+    fn resolution_picks_the_first_candidate_that_actually_exists() {
+        let d = std::env::temp_dir().join(format!("ra-pam-test-{}", std::process::id()));
+        let pam = d.join("pam.d");
+        std::fs::create_dir_all(&pam).unwrap();
+        // Only the bare `sddm` exists, as on a real KDE install.
+        std::fs::write(pam.join("sddm"), "auth sufficient pam_u2f.so\nauth requisite pam_deny.so\n").unwrap();
+        let link = d.join("display-manager.service");
+        std::os::unix::fs::symlink("/usr/lib/systemd/system/sddm.service", &link).unwrap();
+
+        let found = resolve_greeter_pam(&link, &pam).expect("must resolve sddm");
+        assert_eq!(found, pam.join("sddm"));
+        assert_eq!(login_auth_shape(&found), LoginAuthShape::HardwareKeyRequired,
+                   "a KDE stranger with a key-only SDDM must get the gate too");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_headless_guest_with_no_display_manager_resolves_to_nothing() {
+        let missing = Path::new("/etc/systemd/system/definitely-no-such-dm.service");
+        assert!(resolve_greeter_pam(missing, Path::new("/etc/pam.d")).is_none());
+    }
+
+    #[test]
+    fn this_machine_resolves_to_its_real_greeter_stack() {
+        // Live check: whatever display manager is installed here, the
+        // resolution must find a PAM file that exists. Skips cleanly on a
+        // machine with no display manager rather than failing.
+        let link = Path::new(DISPLAY_MANAGER_LINK);
+        if !link.exists() { return; }
+        let found = resolve_greeter_pam(link, Path::new("/etc/pam.d"));
+        assert!(found.is_some(), "a display manager is installed but no PAM stack resolved");
+        println!("\n  live greeter PAM: {:?} -> {:?}\n", found, found.as_deref().map(login_auth_shape));
     }
 
     #[test]

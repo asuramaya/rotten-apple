@@ -1479,10 +1479,10 @@ fn parent_disk_for(dev: &Path) -> Result<PathBuf> {
             out.status, dev.display(),
             String::from_utf8_lossy(&out.stderr))));
     }
-    parse_lsblk_for_disk(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| ThinDom0Error::PreFlight(format!(
-            "no row of TYPE=disk in lsblk output for {} — exotic layout?",
-            dev.display())))
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_lsblk_for_disk(&text)
+        .ok_or_else(|| ThinDom0Error::PreFlight(
+            describe_stack_refusal(&text, dev, "disk")))
 }
 
 /// Walk the same dependency chain as [`parent_disk_for`], but stop one
@@ -1509,28 +1509,79 @@ fn parent_partition_for(dev: &Path) -> Result<PathBuf> {
             out.status, dev.display(),
             String::from_utf8_lossy(&out.stderr))));
     }
-    parse_lsblk_for_partition(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| ThinDom0Error::PreFlight(format!(
-            "no row of TYPE=part in lsblk output for {} — the root device \
-             sits directly on a disk with no partition table? Partition \
-             passthrough needs a partition to hand the guest.",
-            dev.display())))
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_lsblk_for_partition(&text)
+        .ok_or_else(|| ThinDom0Error::PreFlight(
+            describe_stack_refusal(&text, dev, "part")))
 }
 
-/// Pure parser for `lsblk --inverse -no PATH,TYPE <dev>`: first TYPE=part
-/// row. Sibling of [`parse_lsblk_for_disk`]; the two rows live in the same
-/// output (…crypt, lvm, disk, part on this laptop), so we parse whichever
-/// level the caller wants.
+/// Pure parser for `lsblk --inverse -no PATH,TYPE <dev>`: the TYPE=part
+/// row, and only if there is EXACTLY ONE. Sibling of
+/// [`parse_lsblk_for_disk`]; the rows live in the same output (…crypt,
+/// lvm, disk, part on this laptop), so we parse whichever level the caller
+/// wants.
 fn parse_lsblk_for_partition(stdout: &str) -> Option<PathBuf> {
+    let parts = lsblk_rows_of_type(stdout, "part");
+    match parts.len() {
+        1 => parts.into_iter().next(),
+        _ => None,
+    }
+}
+
+/// All distinct rows of a given TYPE, in order.
+///
+/// WHY THE CALLER DEMANDS EXACTLY ONE. `--inverse` walks a device stack
+/// downward, and on every layout we have actually seen it bottoms out in a
+/// single partition on a single disk:
+///
+///   LV -> crypt -> disk -> part    (this laptop: LVM on LUKS)
+///   disk -> part                   (a plain install; resolves to itself)
+///
+/// A root on mdadm RAID, multi-device btrfs, or an LVM group spanning
+/// several PVs bottoms out in SEVERAL partitions on SEVERAL disks. The old
+/// code returned the first row it saw. That does not fail — it SUCCEEDS,
+/// and hands the guest one member of an array as though it were the whole
+/// root. The guest then mounts a fragment, or writes to half a mirror while
+/// the host holds the other half. There is no good outcome down that path
+/// and there was no error message, which is the entire reason this now
+/// refuses. Detecting it costs one `len()`.
+fn lsblk_rows_of_type(stdout: &str, want: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
     for line in stdout.lines() {
         let mut cols = line.split_whitespace();
-        let path = cols.next()?;
-        let kind = cols.next()?;
-        if kind == "part" {
-            return Some(PathBuf::from(path));
+        let (Some(path), Some(kind)) = (cols.next(), cols.next()) else { continue };
+        if kind == want {
+            let p = PathBuf::from(path);
+            if !out.contains(&p) { out.push(p); }
         }
     }
-    None
+    out
+}
+
+/// Why a device stack could not be resolved to a single partition or disk.
+/// Pure, so the message a stranger reads on their first lift is itself
+/// under test rather than assembled at the point of failure.
+fn describe_stack_refusal(stdout: &str, dev: &Path, want: &str) -> String {
+    let rows = lsblk_rows_of_type(stdout, want);
+    if rows.is_empty() {
+        format!(
+            "no row of TYPE={want} in lsblk output for {} — the root device \
+             sits directly on a disk with no partition table, or on storage \
+             lsblk cannot walk (ZFS is the usual case). Partition passthrough \
+             needs a single {want} to hand the guest.",
+            dev.display())
+    } else {
+        format!(
+            "root resolves to {} separate {want}s ({}) — this looks like RAID, \
+             multi-device btrfs, or an LVM group spanning several disks. \
+             rotten-apple hands the guest a SINGLE {want} and has never been \
+             exercised against a multi-device root, so it is refusing rather \
+             than passing through one member of the set and letting the guest \
+             mount a fragment. This is a missing feature, not a broken \
+             machine — say so if you need it.",
+            rows.len(),
+            rows.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))
+    }
 }
 
 /// Partition number of a partition device node, for `efibootmgr -p`.
@@ -1559,15 +1610,14 @@ fn partition_number_of(dev: &Path) -> Option<u32> {
 /// Each row is two whitespace-separated columns. Pick the first row
 /// whose TYPE column is exactly "disk".
 fn parse_lsblk_for_disk(stdout: &str) -> Option<PathBuf> {
-    for line in stdout.lines() {
-        let mut cols = line.split_whitespace();
-        let path = cols.next()?;
-        let kind = cols.next()?;
-        if kind == "disk" {
-            return Some(PathBuf::from(path));
-        }
+    // Same "exactly one" rule as [`parse_lsblk_for_partition`], and for the
+    // same reason: several disks under one root means a multi-device array,
+    // and picking the first is a silent wrong answer.
+    let disks = lsblk_rows_of_type(stdout, "disk");
+    match disks.len() {
+        1 => disks.into_iter().next(),
+        _ => None,
     }
-    None
 }
 
 /// Resolve a canonical block-device path (e.g. `/dev/nvme1n1`) to a
@@ -1831,6 +1881,99 @@ impl std::fmt::Display for ThinDom0Plan {
 
 // ---------------------------------------------------------------------------
 // Tests
+
+#[cfg(test)]
+mod stranger_disk_layout_tests {
+    //! The lift is meant to take a STRANGER from stock Ubuntu into
+    //! rotten-apple on the first try (operator, 2026-08-16). These pin the
+    //! layouts a stranger might actually arrive with — not just the one
+    //! this laptop happens to have.
+    use super::*;
+
+    /// This laptop, verbatim from `lsblk --inverse -no PATH,TYPE
+    /// /dev/mapper/ubuntu--vg-ubuntu--lv`, 2026-08-16. LVM on LUKS.
+    const LVM_ON_LUKS: &str = "\
+/dev/mapper/dm_crypt-0            crypt
+/dev/mapper/ubuntu--vg-ubuntu--lv lvm
+/dev/nvme0n1                      disk
+/dev/nvme0n1p3                    part
+";
+    /// A plain install with no LVM and no LUKS, verbatim from this machine
+    /// for /dev/nvme0n1p2. Resolves to itself.
+    const PLAIN_PARTITION: &str = "\
+/dev/nvme0n1   disk
+/dev/nvme0n1p2 part
+";
+    /// A two-disk mdadm mirror. The layout that used to SUCCEED wrongly.
+    const RAID1_MIRROR: &str = "\
+/dev/md0        raid1
+/dev/nvme0n1    disk
+/dev/nvme0n1p3  part
+/dev/nvme1n1    disk
+/dev/nvme1n1p3  part
+";
+
+    #[test]
+    fn this_laptops_lvm_on_luks_still_resolves() {
+        assert_eq!(parse_lsblk_for_partition(LVM_ON_LUKS),
+                   Some(PathBuf::from("/dev/nvme0n1p3")));
+        assert_eq!(parse_lsblk_for_disk(LVM_ON_LUKS),
+                   Some(PathBuf::from("/dev/nvme0n1")));
+    }
+
+    #[test]
+    fn a_plain_partition_root_resolves_to_itself() {
+        // The single most likely stranger layout: no LVM, no LUKS.
+        assert_eq!(parse_lsblk_for_partition(PLAIN_PARTITION),
+                   Some(PathBuf::from("/dev/nvme0n1p2")));
+        assert_eq!(parse_lsblk_for_disk(PLAIN_PARTITION),
+                   Some(PathBuf::from("/dev/nvme0n1")));
+    }
+
+    #[test]
+    fn a_multi_device_root_refuses_instead_of_picking_one() {
+        // THE BUG THIS EXISTS TO KILL. The old code returned
+        // /dev/nvme0n1p3 here and lift carried on, handing the guest one
+        // half of a mirror as though it were the whole root.
+        assert_eq!(parse_lsblk_for_partition(RAID1_MIRROR), None);
+        assert_eq!(parse_lsblk_for_disk(RAID1_MIRROR), None);
+    }
+
+    #[test]
+    fn the_refusal_names_what_it_found_and_says_it_is_a_missing_feature() {
+        let m = describe_stack_refusal(RAID1_MIRROR, Path::new("/dev/md0"), "part");
+        assert!(m.contains("2 separate parts"), "{m}");
+        assert!(m.contains("/dev/nvme0n1p3") && m.contains("/dev/nvme1n1p3"),
+                "must name the actual devices so the reader can see the array: {m}");
+        assert!(m.contains("RAID"), "{m}");
+        assert!(m.contains("missing feature"),
+                "a stranger must not read this as their machine being broken: {m}");
+    }
+
+    #[test]
+    fn an_unwalkable_root_says_so_and_names_zfs() {
+        // ZFS roots produce no part/disk rows at all. The old message
+        // guessed "no partition table?"; naming ZFS is the actionable half.
+        let m = describe_stack_refusal("", Path::new("/dev/zroot/ROOT"), "part");
+        assert!(m.contains("ZFS"), "{m}");
+        assert!(m.contains("no partition table"), "{m}");
+    }
+
+    #[test]
+    fn duplicate_rows_do_not_read_as_multiple_devices() {
+        // lsblk can repeat a device when several children lead to it (a
+        // VG with two LVs, say). Deduplication is what keeps that from
+        // being misread as an array and refused.
+        let dup = "/dev/nvme0n1 disk\n/dev/nvme0n1p3 part\n/dev/nvme0n1p3 part\n";
+        assert_eq!(parse_lsblk_for_partition(dup), Some(PathBuf::from("/dev/nvme0n1p3")));
+    }
+
+    #[test]
+    fn malformed_rows_are_skipped_not_fatal() {
+        let ragged = "\n/dev/nvme0n1\n/dev/nvme0n1p3 part\n";
+        assert_eq!(parse_lsblk_for_partition(ragged), Some(PathBuf::from("/dev/nvme0n1p3")));
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -187,9 +187,19 @@ impl Detection {
         // cannot complete, and saying "untested" invites someone to spend a
         // multi-minute image build and a package download to discover it.
         //
-        // If BIOS support is ever wanted it needs a different home for the
-        // state volume — a design change, not a matter of testing. Until
-        // then this refuses honestly and says why.
+        // BIOS SUPPORT IS NOW SETTLED AS OUT OF SCOPE, so this is no longer
+        // an interim placeholder awaiting a design. Operator, 2026-08-17,
+        // verbatim: "forget about bios we can call for requiring uefi boot."
+        // Thread 2a80c1d9 (which had it IN charter and named the state-volume
+        // relocation it would require) is closed WONT-DO. UEFI is a DECLARED
+        // REQUIREMENT of rotten-apple, and this blocker is the place it is
+        // enforced — keep it a refusal, and do not soften it back toward
+        // "untested" on the theory that someone might want to try.
+        //
+        // The ruling also removes a collision worth remembering: relocating
+        // dom0's state volume off the ESP would have fought task #9, which
+        // seals that same volume as LUKS2 to the physical TPM. Dropping BIOS
+        // lets the ESP home stand and leaves #9 a single-variable change.
         if !self.is_uefi {
             self.blockers.push(
                 "legacy BIOS boot detected, and this lift requires UEFI: dom0's \

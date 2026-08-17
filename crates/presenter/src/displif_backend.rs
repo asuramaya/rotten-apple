@@ -1208,11 +1208,36 @@ pub fn serve(
                         ring.push_response(&make_resp(id, OP_FB_ATTACH, 0, None));
                         produced = true;
                         if !known {
+                            // The instruction is DE-INDEPENDENT on purpose.
+                            // It used to read `systemctl restart gdm3`,
+                            // which is correct only on GNOME/Ubuntu: a KDE
+                            // guest runs sddm, XFCE lightdm, sway greetd.
+                            // The one moment anyone reads this line is the
+                            // moment their screen is blank, and a wrong
+                            // SPECIFIC instruction is worse than a correct
+                            // general one — it sends someone already blind
+                            // to a unit that does not exist on their box.
+                            //
+                            // `display-manager.service` is the alias every
+                            // distro links to its real DM, and systemd
+                            // resolves it for start/stop/restart. (Only
+                            // `mask` refuses to act through that symlink,
+                            // which is why boot_mode masks the CANONICAL
+                            // unit instead — same alias, different verb,
+                            // different requirement.)
+                            //
+                            // The presenter runs in dom0 and cannot ask the
+                            // GUEST's systemd what its DM is, so deriving a
+                            // concrete name here is not available. The alias
+                            // is what makes one sentence correct everywhere.
                             log(&format!(
                                 "FB_ATTACH fb={fb_cookie:#x} references a dbuf from \
                                  before this presenter started — cannot paint it. \
-                                 Restart the guest's compositor (systemctl restart \
-                                 gdm3) to rebuild its buffers."));
+                                 Rebuild the guest's buffers by restarting its \
+                                 desktop session: inside the guest, run \
+                                 `systemctl restart display-manager.service` \
+                                 (that alias resolves to whichever DM it runs — \
+                                 gdm, sddm, lightdm, greetd)."));
                         } else {
                             log(&format!(
                                 "FB_ATTACH fb={fb_cookie:#x} dbuf={dbuf_cookie:#x} \

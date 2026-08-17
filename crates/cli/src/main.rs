@@ -1059,15 +1059,38 @@ fn cmd_recover() -> ExitCode {
         eprintln!("          {e} — continuing anyway");
         had_error = true;
     }
+    // THIS IS THE RECOVERY PATH, which makes it the worst place in the tree
+    // for a hardcoded list of display-manager names: whoever runs it is
+    // already locked out of their desktop. It carried its own copy of the
+    // same six names TWICE, missing greetd/xdm/nodm/slim/wdm — so on a sway
+    // or Regolith host `recover` unmasked nothing relevant and started
+    // nothing, while reporting each step as attempted.
+    //
+    // It now defers to boot_mode, which owns the list and DERIVES the
+    // canonical unit from systemd. One definition, two consumers — the same
+    // reason devmodel grew a lib.rs.
     eprintln!("    [2/3] unmask display managers (best-effort)");
-    for dm in ["gdm3.service", "gdm.service", "lightdm.service",
-               "sddm.service", "lxdm.service", "display-manager.service"] {
+    // The derived unit first: it is the one that actually matters, and on a
+    // host running something outside the belt it is the ONLY one that will
+    // match.
+    if let boot_mode::DisplayManager::Found(canonical) = boot_mode::detect_display_manager() {
+        eprintln!("          systemd names this host's DM: {canonical}");
+        let _ = std::process::Command::new("systemctl")
+            .args(["unmask", canonical.as_str()]).output();
+    }
+    for dm in boot_mode::KNOWN_DMS {
         let _ = std::process::Command::new("systemctl")
             .args(["unmask", dm]).output();
     }
     eprintln!("    [3/3] start a graphical session");
-    let started = ["gdm3.service", "gdm.service", "lightdm.service",
-                   "sddm.service", "lxdm.service"].iter().find(|dm| {
+    // `display-manager.service` is tried FIRST here, unlike when masking.
+    // systemd resolves the alias for start/stop/restart — only `mask`
+    // refuses to act through the symlink — so on any distro that links it,
+    // this starts the right thing without us having to name it.
+    let start_order: Vec<&str> = std::iter::once("display-manager.service")
+        .chain(boot_mode::KNOWN_DMS.iter().copied())
+        .collect();
+    let started = start_order.iter().find(|dm| {
         std::process::Command::new("systemctl")
             .args(["start", dm]).status()
             .map(|s| s.success()).unwrap_or(false)

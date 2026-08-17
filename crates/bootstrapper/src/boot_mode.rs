@@ -73,7 +73,7 @@ const STATE_PATH: &str = "/var/lib/rotten-apple/boot-mode-state.toml";
 /// `greetd`, `xdm`, `nodm`, `slim` and `wdm` are all in Ubuntu's own
 /// archive and were all missing; `greetd` is the standard choice for
 /// Wayland/sway/Regolith.
-const KNOWN_DMS: &[&str] = &[
+pub const KNOWN_DMS: &[&str] = &[
     "gdm3.service",
     "gdm.service",
     "lightdm.service",
@@ -343,7 +343,7 @@ pub enum DisplayManager {
 /// 2. Only if systemd has no `display-manager.service`, fall back to
 ///    probing `KNOWN_DMS` — a host can have a DM installed but not linked
 ///    as the default.
-fn detect_display_manager() -> DisplayManager {
+pub fn detect_display_manager() -> DisplayManager {
     // Step 1 — systemd's own answer, alias-resolved.
     match Command::new("systemctl")
         .args(["show", "-p", "Id", "--value", "display-manager.service"])

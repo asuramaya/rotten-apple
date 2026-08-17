@@ -11,11 +11,7 @@
 //! the pure ioreq/conf1 decode (`ioreq.rs`) are exactly what stage 2
 //! ("PCI config space + MSI-X") builds on next.
 
-mod ioreq;
-mod pciconfig;
-mod probe;
-mod safety;
-mod sys;
+use rotten_apple_devmodel::probe;
 
 use std::io::Write as _;
 

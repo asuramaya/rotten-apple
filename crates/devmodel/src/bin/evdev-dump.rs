@@ -13,8 +13,7 @@
 //! Opens read-only and never grabs — safe to run against the touchpad the
 //! operator is currently using.
 
-#[path = "../evdev.rs"]
-mod evdev;
+use rotten_apple_devmodel::evdev;
 
 use std::path::Path;
 use std::process::ExitCode;

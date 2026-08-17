@@ -11,8 +11,50 @@ description = "Seed of rotten-apple's own Xen device model (ruling ac261499): th
 name = "rotten-apple-devmodel-probe"
 path = "src/main.rs"
 
+# The T2 harness is a SEPARATE binary and only exists under the feature.
+# It must never be built into the dom0 image (see [features] below).
+[[bin]]
+name = "rotten-apple-devmodel-t2"
+path = "src/bin/t2-vhost-user-input.rs"
+required-features = ["t2-harness"]
+
 [dependencies]
 libc = "0.2"
 
+# rust-vmm, T2-harness only. Every one is OPTIONAL and off by default —
+# see the `t2-harness` feature note.
+vhost = { version = "0.17", optional = true, features = ["vhost-user-backend"] }
+vhost-user-backend = { version = "0.23", optional = true }
+virtio-bindings = { version = "0.2", optional = true }
+virtio-queue = { version = "0.18", optional = true }
+vm-memory = { version = "0.18", optional = true, features = ["backend-mmap"] }
+vmm-sys-util = { version = "0.15", optional = true }
+
+
 [build-dependencies]
 bindgen = "0.71"
+
+[features]
+default = []
+
+# THE T2 HARNESS — drives our device model from a real Linux `virtio_input.ko`
+# through QEMU's `vhost-user-input-pci`, with no Xen and no reboot.
+#
+# It is feature-gated for a SIZE reason, not a tidiness one: the production
+# probe binary ships inside ThinDom0's ~170 MB initramfs on a dom0 held to
+# 1 GB / 1 core (ruling on dom0 sizing), and the rust-vmm stack is worth
+# megabytes we do not have and do not need there. Under Xen the transport is
+# ioreq, not vhost-user — this whole dependency tree is scaffolding for the
+# desk, and scaffolding that cannot be left up by accident is the only kind
+# that reliably comes down (ruling `ac261499`, learned from the QEMU-in-dom0
+# proposal).
+#
+# Build it explicitly: `cargo build -p rotten-apple-devmodel --features t2-harness`
+t2-harness = [
+    "dep:vhost",
+    "dep:vhost-user-backend",
+    "dep:virtio-bindings",
+    "dep:virtio-queue",
+    "dep:vm-memory",
+    "dep:vmm-sys-util",
+]

@@ -319,6 +319,12 @@ fn pci_class_label(class_hex: &str) -> String {
 /// paid for once.)
 pub const ESP_MIB_NEEDED: u64 = 350;
 
+/// The arithmetic above, enforced at COMPILE time rather than by a test:
+/// 183 MiB resident + a 143 MiB initrd rewritten in place ≈ 326. If the
+/// shipped initrd grows past what this covers, the build fails here — which
+/// is where it should be noticed, not on a stranger's half-lifted machine.
+const _: () = assert!(ESP_MIB_NEEDED >= 326);
+
 /// Whether the ESP can hold a dom0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EspSpace {
@@ -649,13 +655,10 @@ mod esp_space_tests {
         assert!(classify_esp_space(Some(ESP_MIB_NEEDED - 1), 0, ESP_MIB_NEEDED).is_blocker());
     }
 
-    #[test]
-    fn the_requirement_covers_what_we_actually_ship() {
-        // 183 MiB resident + a 143 MiB initrd rewritten in place = ~326.
-        // If the shipped initrd grows past this, the constant is wrong and
-        // this test is where that gets noticed.
-        assert!(ESP_MIB_NEEDED >= 326, "must cover resident + largest-file rewrite");
-    }
+    // NOTE: "does ESP_MIB_NEEDED still cover what we ship" is enforced by a
+    // `const _: () = assert!(...)` beside the constant itself, so it fails
+    // the BUILD rather than a test run. A compile-time fact belongs at
+    // compile time.
 }
 
 #[cfg(test)]

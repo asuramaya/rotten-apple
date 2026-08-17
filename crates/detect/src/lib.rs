@@ -191,10 +191,45 @@ impl Detection {
                  BIOS install does not have. This is a structural requirement, \
                  not an untested path.".into());
         }
+        // THE OLD TEXT WAS FACTUALLY FALSE IN BOTH HALVES, and it was the
+        // sentence an operator would trust. It read: "Secure Boot is enabled;
+        // Xen on Ubuntu is signed but MOK enrollment may be required on first
+        // boot."
+        //
+        //   * "Xen on Ubuntu is signed" — measured false. `sbverify --list`
+        //     on Ubuntu's own /boot/xen-4.20-amd64.efi reports "No signature
+        //     table present". Same tool, same ESP: shimx64.efi reports
+        //     "signature 1" (Microsoft UEFI CA) and grubx64.efi reports
+        //     "signature 1" (Canonical). Ubuntu signs its shim chain and does
+        //     NOT sign xen.efi.
+        //   * "MOK enrollment may be required" — cannot help. Enrolling a MOK
+        //     key makes firmware trust binaries SIGNED BY that key. An
+        //     unsigned binary has no signature for any key to validate, so
+        //     enrolling keys forever changes nothing. The remedy named did
+        //     not address the failure it half-anticipated.
+        //
+        // Deliberately a WARNING and not a blocker, and the reason is
+        // evidence rather than caution: this machine has a recorded
+        // successful ThinDom0 boot with an unsigned xen.efi, so whether a
+        // given firmware+GRUB combination actually refuses it is NOT
+        // established. Blocking would refuse a configuration that may work.
+        // The warning states what is measured and lets the operator judge.
         if matches!(self.secure_boot, SecureBoot::Enabled) {
             self.warnings.push(
-                "Secure Boot is enabled; Xen on Ubuntu is signed but MOK \
-                 enrollment may be required on first boot".into());
+                "Secure Boot is ENABLED and Ubuntu's xen.efi is NOT signed \
+                 (verify with `sbverify --list /boot/xen-*.efi` — it reports \
+                 \"No signature table present\", while shimx64.efi and \
+                 grubx64.efi on the same ESP report a signature). MOK \
+                 enrollment does NOT fix this: enrolling a key makes firmware \
+                 trust binaries signed by it, and an unsigned binary has no \
+                 signature to validate. If your ThinDom0 entry has booted \
+                 before on this firmware, that combination evidently permits \
+                 it and you can ignore this. Otherwise the entry will be \
+                 refused, and the three real remedies are: sign xen.efi \
+                 yourself with an enrolled MOK key (`sbsign`), chain the boot \
+                 through the signed shim instead of loading xen.efi directly, \
+                 or turn Secure Boot off. Keep the bare-metal entry visible \
+                 either way.".into());
         }
         if self.mem_total_kb > 0 && self.mem_total_kb < 16 * 1024 * 1024 {
             self.warnings.push(format!(

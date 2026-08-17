@@ -70,6 +70,65 @@ use vm_memory::{Bytes, GuestAddressSpace};
 pub const EVENTQ: u16 = 0;
 pub const STATUSQ: u16 = 1;
 
+/// The `device_event` index the motion timer is registered under, and it
+/// MUST be 3 — not 2, which is the first number anyone reaches for.
+///
+/// Verified from `vhost-user-backend` 0.23.0 source, twice over:
+///   * `event_loop.rs::register_listener` refuses `data <= num_queues()`,
+///     and `num_queues()` is 2, so `data == 2` returns EINVAL;
+///   * `event_loop.rs::handle_event` dispatches
+///     `device_event as usize == num_queues()` as the EXIT EVENT, so a
+///     timer at 2 would either be refused at registration or read as
+///     "shut down" at fire time.
+///
+/// Neither failure would say "wrong index" — one is a bare EINVAL, the
+/// other a clean shutdown. Hence the doc rather than a bare constant.
+pub const MOTION_TIMER: u16 = 3;
+
+/// THE REFERENCE MOTION SEQUENCE — one finger down and moving, a second
+/// contact, then a lift. Multitouch is the entire reason this project left
+/// kbdif, so the sequence that proves the queues has to exercise it.
+///
+/// **Deliberately ONE definition, shared by the unit tests and by the live
+/// `--arm motion` injection.** If the harness injected a sequence that
+/// merely resembled the unit-tested one, a passing arm would prove
+/// something about a sequence nobody had unit-tested — the same
+/// share-a-definition-not-a-value lesson as `pciconfig::DEVICE_FEATURES`.
+///
+/// Coordinates sit inside the measured Precision-5770 ranges (X 0..1770,
+/// Y 0..1039) so a guest that clamps or rejects out-of-range values cannot
+/// quietly alter what it reports back and make a real bug look like a
+/// rounding difference.
+pub fn reference_motion_sequence() -> Vec<VirtioInputEvent> {
+    // Linux input-event-codes.h.
+    const EV_SYN: u16 = 0x00;
+    const EV_KEY: u16 = 0x01;
+    const EV_ABS: u16 = 0x03;
+    const SYN_REPORT: u16 = 0x00;
+    const BTN_TOUCH: u16 = 0x14A;
+    const ABS_MT_SLOT: u16 = 0x2F;
+    const ABS_MT_TRACKING_ID: u16 = 0x39;
+    const ABS_MT_POSITION_X: u16 = 0x35;
+    const ABS_MT_POSITION_Y: u16 = 0x36;
+    vec![
+        VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 100),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 885),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 519),
+        VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 1),
+        VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 1),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 101),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 1200),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 700),
+        VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
+        VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
+        VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 0),
+        VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
+    ]
+}
+
 /// Our vhost-user backend: the device-behaviour half of the model,
 /// reachable over a socket instead of over ioreqs.
 pub struct InputBackend {
@@ -100,6 +159,36 @@ pub struct InputBackend {
     /// `pop_front` AFTER a successful write, so a failed placement leaves
     /// the event exactly where it was rather than losing or reordering it.
     pending: VecDeque<VirtioInputEvent>,
+    /// Events to queue when the motion timer fires, and the timer that
+    /// fires it — the `--arm motion` injection hook.
+    ///
+    /// **WHY A TIMER AND NOT THE KICK.** Injecting on the first eventq
+    /// kick was the obvious design and it is WRONG, which I established by
+    /// measurement (decision `1375f605`): the probe kick is the only kick
+    /// that exists before userspace does, the whole batch drains inside the
+    /// probe window, and Linux's input core DISCARDS events when no
+    /// process has the evdev node open. The device delivered all 60 events
+    /// correctly and the guest saw none of them.
+    ///
+    /// So the timer is ARMED on the first kick — the honest signal that
+    /// the driver is up — and FIRES later, after `/init` has had time to
+    /// open the node. Anchoring the delay to the kick rather than to daemon
+    /// start matters: daemon start happens before QEMU even boots, so a
+    /// fixed delay from there is a race against boot time.
+    motion: Option<MotionInjection>,
+}
+
+/// The armed motion injection. Harness-only; nothing in the production
+/// device path constructs one.
+struct MotionInjection {
+    /// A timerfd, owned by the harness binary and registered with the
+    /// daemon's epoll under [`MOTION_TIMER`].
+    timer_fd: std::os::fd::RawFd,
+    delay_ms: u64,
+    events: Vec<VirtioInputEvent>,
+    /// Set once the timer has actually been armed, so the first kick arms
+    /// it and later kicks do not keep pushing the deadline away.
+    armed: bool,
 }
 
 impl Default for InputBackend {
@@ -127,6 +216,53 @@ impl InputBackend {
             event_idx: false,
             config,
             pending: VecDeque::new(),
+            motion: None,
+        }
+    }
+
+    /// Arm the motion injection. Harness-only: nothing in the production
+    /// device path calls this, because a real device gets its events from
+    /// real hardware. `timer_fd` must be registered with the daemon's
+    /// epoll under [`MOTION_TIMER`] by the caller — see the t2 binary.
+    pub fn arm_motion(
+        &mut self,
+        timer_fd: std::os::fd::RawFd,
+        delay_ms: u64,
+        events: Vec<VirtioInputEvent>,
+    ) {
+        self.motion = Some(MotionInjection { timer_fd, delay_ms, events, armed: false });
+    }
+
+    /// Start the one-shot timer. Called on the first eventq kick.
+    ///
+    /// A failure here is reported and then IGNORED rather than propagated:
+    /// the timer is a test fixture, and tearing down a working device
+    /// because a harness clock could not be set would turn a harness
+    /// problem into a device failure — the same confusion this whole arm
+    /// exists to prevent.
+    fn arm_timer_now(&mut self) {
+        let Some(m) = self.motion.as_mut() else { return };
+        if m.armed {
+            return;
+        }
+        m.armed = true;
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 }, // one-shot
+            it_value: libc::timespec {
+                tv_sec: (m.delay_ms / 1000) as libc::time_t,
+                tv_nsec: ((m.delay_ms % 1000) * 1_000_000) as libc::c_long,
+            },
+        };
+        // SAFETY: `timer_fd` is a live timerfd owned by the caller for the
+        // daemon's lifetime, and `spec` is a fully initialized itimerspec.
+        let rc = unsafe { libc::timerfd_settime(m.timer_fd, 0, &spec, std::ptr::null_mut()) };
+        if rc != 0 {
+            eprintln!(
+                "motion: could not arm the timer: {} — the arm will report zero events",
+                std::io::Error::last_os_error(),
+            );
+        } else if std::env::var_os("RA_T2_TRACE").is_some() {
+            eprintln!("trace: motion timer armed for {}ms from the first kick", m.delay_ms);
         }
     }
 
@@ -407,7 +543,25 @@ impl VhostUserBackendMut for InputBackend {
                 let vring = vrings.get(EVENTQ as usize).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "eventq kicked but no vring 0")
                 })?;
-                if self.flush_eventq(vring) > 0 {
+                // The driver is demonstrably up: it posted buffers. That is
+                // the signal to START the clock, not to inject.
+                self.arm_timer_now();
+                let placed = self.flush_eventq(vring);
+                // RA_T2_TRACE exists because "the guest saw no events" has at
+                // least three causes that look identical from outside: no kick
+                // ever arrived, the kick arrived but placement failed, or
+                // placement succeeded and the GUEST discarded them (evdev
+                // drops events when no process has the node open). Without
+                // this line the motion arm can only say "zero", which is the
+                // one answer that does not localize anything.
+                if std::env::var_os("RA_T2_TRACE").is_some() {
+                    eprintln!(
+                        "trace: eventq kick — placed={placed} pending={} mem={}",
+                        self.pending.len(),
+                        self.mem.is_some(),
+                    );
+                }
+                if placed > 0 {
                     vring.signal_used_queue()?;
                 }
                 Ok(())
@@ -417,6 +571,44 @@ impl VhostUserBackendMut for InputBackend {
                     io::Error::new(io::ErrorKind::InvalidInput, "statusq kicked but no vring 1")
                 })?;
                 if self.drain_statusq(vring) > 0 {
+                    vring.signal_used_queue()?;
+                }
+                Ok(())
+            }
+            MOTION_TIMER => {
+                // A timerfd is LEVEL-triggered: without this read the epoll
+                // loop would spin on a permanently-ready fd. Draining it is
+                // not optional bookkeeping.
+                let mut buf = [0u8; 8];
+                // SAFETY: reading 8 bytes from a timerfd into an 8-byte
+                // stack buffer; the fd is owned by the harness binary for
+                // the daemon's lifetime.
+                let n = unsafe {
+                    libc::read(
+                        self.motion.as_ref().map_or(-1, |m| m.timer_fd),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                let queued = match self.motion.take() {
+                    Some(m) => {
+                        let count = m.events.len();
+                        self.queue_events(&m.events);
+                        count
+                    }
+                    None => 0,
+                };
+                let vring = vrings.get(EVENTQ as usize).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "motion timer fired with no eventq")
+                })?;
+                let placed = self.flush_eventq(vring);
+                if std::env::var_os("RA_T2_TRACE").is_some() {
+                    eprintln!(
+                        "trace: MOTION TIMER FIRED (read={n}) — queued={queued} placed={placed} pending={}",
+                        self.pending.len(),
+                    );
+                }
+                if placed > 0 {
                     vring.signal_used_queue()?;
                 }
                 Ok(())
@@ -737,16 +929,10 @@ mod eventq_tests {
     const BUF_BASE: u64 = 0x1_0000;
     const BUF_STRIDE: u64 = 0x40;
 
-    // Linux input-event-codes.h, the subset this sequence uses.
-    const EV_SYN: u16 = 0x00;
+    // Only what the assertions below name directly; the sequence itself
+    // comes from `reference_motion_sequence()` and carries its own codes.
     const EV_KEY: u16 = 0x01;
-    const EV_ABS: u16 = 0x03;
-    const SYN_REPORT: u16 = 0x00;
     const BTN_TOUCH: u16 = 0x14A;
-    const ABS_MT_SLOT: u16 = 0x2F;
-    const ABS_MT_TRACKING_ID: u16 = 0x39;
-    const ABS_MT_POSITION_X: u16 = 0x35;
-    const ABS_MT_POSITION_Y: u16 = 0x36;
 
     struct Harness {
         mem: GuestMemoryAtomic<GuestMemoryMmap>,
@@ -840,26 +1026,10 @@ mod eventq_tests {
         }
     }
 
-    /// One finger down and moving, a second contact, then a lift — the
-    /// sequence multitouch exists for, and the reason we left kbdif.
+    /// THE SAME sequence the live `--arm motion` arm injects — imported,
+    /// not re-declared, so the arm can never drift from what is tested.
     fn mt_sequence() -> Vec<VirtioInputEvent> {
-        vec![
-            VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 100),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 885),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 519),
-            VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 1),
-            VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 1),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 101),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 1200),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 700),
-            VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
-            VirtioInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
-            VirtioInputEvent::new(EV_KEY, BTN_TOUCH, 0),
-            VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
-        ]
+        reference_motion_sequence()
     }
 
     fn triples(seq: &[VirtioInputEvent]) -> Vec<(u16, u16, i32)> {

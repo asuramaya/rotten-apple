@@ -25,14 +25,46 @@ use rotten_apple_devmodel::vhostuser;
 use std::process::ExitCode;
 
 use vhost_user_backend::VhostUserDaemon;
+use vmm_sys_util::epoll::EventSet;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
 struct Args {
     socket: String,
+    /// Repeats of `reference_motion_sequence()` to inject the first time
+    /// the guest driver kicks the eventq. 0 = inject nothing, which is the
+    /// production shape and the `--arm ours` shape.
+    ///
+    /// A repeat count above 1 exists to STARVE the queue on purpose: the
+    /// Linux driver posts a fixed number of eventq buffers, so a long
+    /// enough sequence guarantees events that find no buffer and must wait.
+    /// That is the `pending-never-dropped` invariant under real pressure
+    /// rather than synthetic pressure.
+    inject_motion: u32,
+    /// Print the reference sequence as `type code value` lines and exit —
+    /// no socket, no daemon.
+    ///
+    /// This exists so the motion arm's EXPECTED list is generated from the
+    /// same Rust definition the backend injects, instead of being retyped
+    /// into the shell script. A harness whose expectations are a hand copy
+    /// of the thing under test can pass while both are wrong together.
+    dump_motion_sequence: bool,
+    /// Milliseconds after the driver's FIRST eventq kick before the motion
+    /// events are pushed.
+    ///
+    /// Deliberately generous (seconds, not milliseconds) and deliberately
+    /// anchored to the kick rather than to daemon start. The race being
+    /// lost on purpose: `/init` must have `/dev/input/eventN` OPEN before
+    /// the timer fires, because Linux's input core discards events with no
+    /// open evdev client. Daemon start is before QEMU boots, so a delay
+    /// measured from there is a race against boot time.
+    inject_delay_ms: u64,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut socket: Option<String> = None;
+    let mut inject_motion: u32 = 0;
+    let mut dump_motion_sequence = false;
+    let mut inject_delay_ms: u64 = 2500;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -41,10 +73,53 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 socket = Some(v.clone());
                 i += 2;
             }
-            other => return Err(format!("unrecognized argument: {other:?} (usage: --socket PATH)")),
+            "--dump-motion-sequence" => {
+                dump_motion_sequence = true;
+                i += 1;
+            }
+            "--repeat" => {
+                let v = args.get(i + 1).ok_or("--repeat needs a count")?;
+                inject_motion = v.parse().map_err(|_| format!("--repeat: not a number: {v:?}"))?;
+                i += 2;
+            }
+            "--inject-delay-ms" => {
+                let v = args.get(i + 1).ok_or("--inject-delay-ms needs a value")?;
+                inject_delay_ms = v
+                    .parse()
+                    .map_err(|_| format!("--inject-delay-ms: not a number: {v:?}"))?;
+                i += 2;
+            }
+            "--inject-motion" => {
+                let v = args.get(i + 1).ok_or("--inject-motion needs a repeat count")?;
+                inject_motion = v
+                    .parse()
+                    .map_err(|_| format!("--inject-motion: not a number: {v:?}"))?;
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument: {other:?} (usage: --socket PATH [--inject-motion N] \
+                     | --dump-motion-sequence [--repeat N])"
+                ));
+            }
         }
     }
-    Ok(Args { socket: socket.ok_or_else(|| "missing required --socket PATH".to_string())? })
+    // --dump-motion-sequence never opens a socket, so requiring one would
+    // be a lie about what the mode needs.
+    if dump_motion_sequence {
+        return Ok(Args {
+            socket: String::new(),
+            inject_motion: inject_motion.max(1),
+            dump_motion_sequence,
+            inject_delay_ms,
+        });
+    }
+    Ok(Args {
+        socket: socket.ok_or_else(|| "missing required --socket PATH".to_string())?,
+        inject_motion,
+        dump_motion_sequence,
+        inject_delay_ms,
+    })
 }
 
 fn main() -> ExitCode {
@@ -72,7 +147,51 @@ fn main() -> ExitCode {
     // caught it.
     let mem = GuestMemoryAtomic::new(GuestMemoryMmap::default());
 
+    if args.dump_motion_sequence {
+        let one = vhostuser::reference_motion_sequence();
+        for _ in 0..args.inject_motion {
+            for e in &one {
+                println!("{} {} {}", e.kind, e.code, e.value_i32());
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let backend = vhostuser::shared();
+
+    // The motion timerfd. Created HERE and not in the backend because the
+    // registration API lives on the daemon (`get_epoll_handlers`), so the
+    // injection POLICY belongs to this harness binary and only the
+    // MECHANISM belongs to the backend.
+    let mut timer_fd: i32 = -1;
+    if args.inject_motion > 0 {
+        let one = vhostuser::reference_motion_sequence();
+        let mut seq = Vec::with_capacity(one.len() * args.inject_motion as usize);
+        for _ in 0..args.inject_motion {
+            seq.extend_from_slice(&one);
+        }
+        // SAFETY: a plain timerfd_create with no borrowed arguments.
+        timer_fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK) };
+        if timer_fd < 0 {
+            eprintln!(
+                "rotten-apple-devmodel-t2: timerfd_create: {}",
+                std::io::Error::last_os_error()
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "rotten-apple-devmodel-t2: will inject {} events ({} x {}) {}ms after the first eventq kick",
+            seq.len(),
+            args.inject_motion,
+            one.len(),
+            args.inject_delay_ms,
+        );
+        // The lock cannot be contended here: the daemon has not started.
+        backend
+            .write()
+            .expect("fresh backend lock")
+            .arm_motion(timer_fd, args.inject_delay_ms, seq);
+    }
     let mut daemon = match VhostUserDaemon::new(
         "rotten-apple-devmodel-t2".to_string(),
         backend,
@@ -84,6 +203,34 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Register the timerfd with the daemon's epoll BEFORE serve() blocks.
+    // Index MUST be 3: `register_listener` refuses `data <= num_queues()`
+    // (== 2), and 2 is itself dispatched as the exit event — see
+    // `vhostuser::MOTION_TIMER`.
+    if timer_fd >= 0 {
+        let handlers = daemon.get_epoll_handlers();
+        match handlers.first() {
+            Some(h) => {
+                if let Err(e) = h.register_listener(
+                    timer_fd,
+                    EventSet::IN,
+                    u64::from(vhostuser::MOTION_TIMER),
+                ) {
+                    eprintln!("rotten-apple-devmodel-t2: register_listener: {e}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!(
+                    "rotten-apple-devmodel-t2: motion timer registered at device_event={}",
+                    vhostuser::MOTION_TIMER,
+                );
+            }
+            None => {
+                eprintln!("rotten-apple-devmodel-t2: no epoll handler to register the timer on");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     eprintln!("rotten-apple-devmodel-t2: listening on {}", args.socket);
     match daemon.serve(&args.socket) {

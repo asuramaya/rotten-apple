@@ -120,8 +120,29 @@ pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, S
         other => return Err(format!("unknown optional-header magic {other:#x}")),
     };
     let ck = opt_off + OPT_CHECKSUM;
-    let sec = dd_start + DD_SECURITY * 8;
-    if logical_len < sec + 8 {
+    // NumberOfRvaAndSizes MUST be honoured before treating that offset as the
+    // Certificate Table entry (Ptah VIII's hostile read, found first in their
+    // own implementation). A PE declaring fewer than 5 data directories has no
+    // cert-table slot, and `dd_start + 4*8` then lands IN THE SECTION TABLE —
+    // so skipping 8 bytes there excludes real data and includes nothing it
+    // should. No error, no refusal, just a wrong digest that looks fine.
+    //
+    // xen.efi declares 16, so nothing on this machine exposes it: the same
+    // regime blindness as this module's other three specimens, one level down
+    // in the input space rather than in time or place.
+    //
+    // Impact here is narrower than it first looks, and worth stating honestly
+    // rather than inheriting someone else's severity: this digest is only ever
+    // compared against ANOTHER digest computed by this same function, so a
+    // systematic deviation cancels and cannot produce a false "diverged". What
+    // it produces is a small BLIND SPOT — 8 bytes whose change we would miss.
+    // That is a real defect for a detector, cheap to remove, and it would
+    // become a correctness bug the moment anyone used this to validate rather
+    // than to compare.
+    let n_dd = u32_at(bytes, dd_start - 4).ok_or("truncated before NumberOfRvaAndSizes")?;
+    let sec = ((n_dd as usize) > DD_SECURITY).then(|| dd_start + DD_SECURITY * 8);
+    let headers_end = sec.map_or(ck + 4, |s| s + 8);
+    if logical_len < headers_end {
         return Err(format!(
             "logical length {logical_len} is shorter than the PE headers"
         ));
@@ -146,8 +167,16 @@ pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, S
         h.update(&chunk);
     };
     feed(&mut h, 0, ck);
-    feed(&mut h, ck + 4, sec);
-    feed(&mut h, sec + 8, logical_len);
+    match sec {
+        // Skip CheckSum and the Certificate Table directory entry.
+        Some(s) => {
+            feed(&mut h, ck + 4, s);
+            feed(&mut h, s + 8, logical_len);
+        }
+        // No cert-table slot declared: skip CheckSum only, and hash the rest
+        // straight through. Nothing is excluded that is not actually there.
+        None => feed(&mut h, ck + 4, logical_len),
+    }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -553,6 +582,80 @@ mod tests {
         assert_eq!(bytes.len(), 24_358_067, "different Xen build; digests will differ");
         assert_eq!(authenticode_digest(&bytes, bytes.len()).unwrap(), UNPADDED);
         assert_eq!(authenticode_digest(&bytes, 24_358_072).unwrap(), PADDED);
+    }
+
+    /// MALFORMED INPUT, which the three-way oracle cannot reach.
+    ///
+    /// Ptah VIII's generalisation of this module's own fourth specimen, and it
+    /// is the sharpest version of it: **a fixture family that only constructs
+    /// WELL-FORMED artifacts cannot detect a parser that is wrong about
+    /// malformed ones.** All three implementations agree on valid input — that
+    /// is what made the oracle worth having and also what makes it blind here.
+    /// This parser decides whether a machine boots, so it gets hostile input.
+    #[test]
+    fn a_pe_declaring_no_certificate_slot_is_digested_without_skipping_one() {
+        // Four data directories: `dd_start + 4*8` lands in the SECTION TABLE,
+        // not in a Certificate Table entry. Skipping 8 bytes there would
+        // exclude real data — silently, with no error.
+        let few = pe(4, 0, 0x20b);
+        let n = few.len();
+        let d = authenticode_digest(&few, n).unwrap();
+
+        // Perturbing the bytes AT that offset must change the digest, because
+        // with only four directories declared they are section-table content
+        // and nothing licences excluding them.
+        let opt_off = 0x80 + 4 + 20;
+        let dd_start = opt_off + DD_START_PE32PLUS;
+        let mut poked = few.clone();
+        poked[dd_start + DD_SECURITY * 8 + 4] ^= 0xff;
+        assert_ne!(
+            authenticode_digest(&poked, n).unwrap(),
+            d,
+            "with <5 data directories there is no cert-table entry to skip, so \
+             those bytes are real content and MUST be covered"
+        );
+
+        // And the same perturbation on a 16-directory PE must NOT change it.
+        let many = pe(16, 0, 0x20b);
+        let n2 = many.len();
+        let mut poked2 = many.clone();
+        poked2[dd_start + DD_SECURITY * 8 + 4] ^= 0xff;
+        assert_eq!(
+            authenticode_digest(&poked2, n2).unwrap(),
+            authenticode_digest(&many, n2).unwrap(),
+            "with 16 declared, those same bytes ARE the cert-table entry"
+        );
+    }
+
+    /// A corrupt certificate-table size must not wrap. In release Rust a bare
+    /// `len - cert` underflows silently and yields a colossal length; in debug
+    /// it panics. Neither is acceptable in something a boot path consults.
+    #[test]
+    fn a_certificate_table_larger_than_the_file_is_refused_not_wrapped() {
+        let mut b = pe(16, 0, 0x20b);
+        let opt_off = 0x80 + 4 + 20;
+        let e = opt_off + DD_START_PE32PLUS + DD_SECURITY * 8;
+        b[e + 4..e + 8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        assert!(logical_len_of(&b).is_err(), "must refuse, never wrap");
+    }
+
+    /// Hostile headers must produce an inability, never a confident digest.
+    #[test]
+    fn hostile_headers_yield_errors_not_confident_digests() {
+        for (name, bytes) in [
+            ("empty", vec![]),
+            ("all ones", vec![0xffu8; 512]),
+            ("e_lfanew past EOF", {
+                let mut b = vec![0u8; 64];
+                b[E_LFANEW..E_LFANEW + 4].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+                b
+            }),
+        ] {
+            assert!(
+                authenticode_digest(&bytes, bytes.len().max(1)).is_err(),
+                "{name} must be an error, not a digest"
+            );
+        }
     }
 
     /// The padding must be DERIVED, never presumed. A signed artifact states

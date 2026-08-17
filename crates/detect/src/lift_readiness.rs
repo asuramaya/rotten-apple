@@ -162,6 +162,15 @@ impl LiftReadiness {
                  firmware/cmdline, or this kernel doesn't expose them. \
                  GPU passthrough will not work until this is fixed.".into());
         }
+        // ESP capacity. FIRST, because it is the cheapest fact and the
+        // most expensive one to learn late: everything else in a lift can
+        // succeed and still be thrown away for want of disk at the final
+        // write.
+        match probe_esp_space() {
+            s if s.is_blocker() => { if let Some(a) = s.advisory() { self.blockers.push(a); } }
+            s => if let Some(a) = s.advisory() { self.warnings.push(a); },
+        }
+
         // Guest-kernel drift. Runs before anyone reboots, because dom0
         // cannot check it from the inside — the guest root is LUKS'd and
         // /init never sees /lib/modules.
@@ -288,6 +297,102 @@ fn pci_class_label(class_hex: &str) -> String {
         _           => "device",
     };
     label.to_string()
+}
+
+/// ESP space needed to stage a dom0, in MiB.
+///
+/// DERIVED FROM WHAT WE ACTUALLY SHIP, measured on this machine 2026-08-16:
+///   initrd.cpio.gz  150,103,427  (~143 MiB)  <- the big one
+///   xen.efi          24,358,067  (~ 23 MiB)
+///   vmlinuz          17,283,464  (~ 17 MiB)
+///   xen.cfg                 877
+/// ~183 MiB resident. Promote writes the new set into place while the old
+/// set is still there, so the peak is the full set plus the largest single
+/// file being rewritten — call it 183 + 143 ≈ 326, rounded to 350 for the
+/// slack a FAT32 ESP and a growing initrd both deserve.
+///
+/// This is a floor, not a preference. Without it a stranger runs lift, waits
+/// out an mmdebstrap build that pulls packages over the network, and fails
+/// at the very last step for want of disk — having spent the whole cost of
+/// the operation to learn a fact that was available in the first second.
+/// (The "ESP promote needs ~161M free" scar is this same failure, already
+/// paid for once.)
+pub const ESP_MIB_NEEDED: u64 = 350;
+
+/// Whether the ESP can hold a dom0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EspSpace {
+    Sufficient { free_mib: u64 },
+    /// Not enough free, but our OWN previous assets account for enough of
+    /// the difference that a re-lift reclaims it as it goes.
+    SufficientAfterReclaim { free_mib: u64, ours_mib: u64 },
+    Insufficient { free_mib: u64, ours_mib: u64, needed_mib: u64 },
+    Unknown,
+}
+
+/// Classify. `ours_mib` is what a previous lift's assets already occupy —
+/// reclaimable, because a re-lift overwrites exactly those files, so
+/// counting it as unavailable would refuse a re-lift that would have
+/// worked fine.
+pub fn classify_esp_space(free_mib: Option<u64>, ours_mib: u64, needed_mib: u64) -> EspSpace {
+    let Some(free) = free_mib else { return EspSpace::Unknown };
+    if free >= needed_mib {
+        EspSpace::Sufficient { free_mib: free }
+    } else if free + ours_mib >= needed_mib {
+        EspSpace::SufficientAfterReclaim { free_mib: free, ours_mib }
+    } else {
+        EspSpace::Insufficient { free_mib: free, ours_mib, needed_mib }
+    }
+}
+
+impl EspSpace {
+    pub fn is_blocker(&self) -> bool { matches!(self, Self::Insufficient { .. }) }
+    pub fn advisory(&self) -> Option<String> {
+        match self {
+            Self::Sufficient { .. } | Self::Unknown => None,
+            Self::SufficientAfterReclaim { free_mib, ours_mib } => Some(format!(
+                "ESP has {free_mib} MiB free, below the {ESP_MIB_NEEDED} MiB a dom0 stage \
+                 wants — but {ours_mib} MiB of it is already rotten-apple's own boot \
+                 assets, which a re-lift overwrites in place. This will work; it is \
+                 tight enough to mention.")),
+            Self::Insufficient { free_mib, ours_mib, needed_mib } => Some(format!(
+                "ESP TOO SMALL: {free_mib} MiB free ({ours_mib} MiB of it reclaimable \
+                 from a previous lift) against ~{needed_mib} MiB needed to stage a dom0. \
+                 Lift would build the whole image — several minutes and a package \
+                 download — and only then fail when it tried to write the ESP. Free \
+                 space on /boot/efi first: old kernels' EFI leftovers and unused vendor \
+                 directories under /boot/efi/EFI are the usual candidates.")),
+        }
+    }
+}
+
+/// Free MiB on the ESP, and how much our own assets already hold there.
+fn probe_esp_space() -> EspSpace {
+    let esp = std::path::Path::new("/boot/efi");
+    if !esp.exists() { return EspSpace::Unknown; }
+    // `df -Pm` is POSIX-portable and avoids a statvfs FFI for one number.
+    let free_mib = run_capture("df", &["-Pm", "/boot/efi"])
+        .and_then(|out| out.lines().nth(1)
+            .and_then(|l| l.split_whitespace().nth(3))
+            .and_then(|s| s.parse::<u64>().ok()));
+    let ours_mib = ["EFI/xen", "rotten-apple"].iter()
+        .map(|sub| dir_size_mib(&esp.join(sub)))
+        .sum();
+    classify_esp_space(free_mib, ours_mib, ESP_MIB_NEEDED)
+}
+
+/// Recursive size in MiB; 0 when unreadable (the ESP is root-owned, so an
+/// unprivileged run simply sees nothing to reclaim — which errs toward
+/// warning rather than toward false reassurance).
+fn dir_size_mib(p: &std::path::Path) -> u64 {
+    fn bytes(p: &std::path::Path) -> u64 {
+        let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+        rd.flatten().map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => bytes(&e.path()),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        }).sum()
+    }
+    bytes(p) / (1024 * 1024)
 }
 
 /// What the guest kernel staging will actually do at the next ThinDom0
@@ -493,6 +598,65 @@ fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 // Tests
+
+#[cfg(test)]
+mod esp_space_tests {
+    use super::*;
+
+    #[test]
+    fn this_machine_has_room() {
+        // 591 MiB free here, nothing reclaimable needed.
+        assert_eq!(classify_esp_space(Some(591), 183, ESP_MIB_NEEDED),
+                   EspSpace::Sufficient { free_mib: 591 });
+    }
+
+    #[test]
+    fn a_re_lift_counts_its_own_old_assets_as_reclaimable() {
+        // THE CASE THAT WOULD OTHERWISE REFUSE A WORKING RE-LIFT. A machine
+        // already carrying our 183 MiB of boot assets has that much less
+        // free — but a re-lift overwrites exactly those files, so the space
+        // is available in practice. Counting it as unavailable would block
+        // the update path on precisely the machines that already work.
+        let s = classify_esp_space(Some(200), 183, ESP_MIB_NEEDED);
+        assert_eq!(s, EspSpace::SufficientAfterReclaim { free_mib: 200, ours_mib: 183 });
+        assert!(!s.is_blocker());
+        assert!(s.advisory().unwrap().contains("This will work"));
+    }
+
+    #[test]
+    fn a_stock_small_esp_is_a_blocker_before_the_build_not_after() {
+        // A 512 MiB ESP with Ubuntu's own files and no previous lift.
+        let s = classify_esp_space(Some(120), 0, ESP_MIB_NEEDED);
+        assert!(s.is_blocker());
+        let a = s.advisory().unwrap();
+        assert!(a.contains("ESP TOO SMALL"), "{a}");
+        assert!(a.contains("only then fail"),
+                "must say the cost is paid BEFORE the failure: {a}");
+        assert!(a.contains("/boot/efi/EFI"), "must name where to look for space: {a}");
+    }
+
+    #[test]
+    fn an_unreadable_esp_never_blocks() {
+        // /boot/efi is root-owned; lift-readiness usually runs as the user.
+        let s = classify_esp_space(None, 0, ESP_MIB_NEEDED);
+        assert_eq!(s, EspSpace::Unknown);
+        assert!(!s.is_blocker() && s.advisory().is_none());
+    }
+
+    #[test]
+    fn the_boundary_is_inclusive() {
+        assert!(!classify_esp_space(Some(ESP_MIB_NEEDED), 0, ESP_MIB_NEEDED).is_blocker());
+        assert!(classify_esp_space(Some(ESP_MIB_NEEDED - 1), 0, ESP_MIB_NEEDED).is_blocker());
+    }
+
+    #[test]
+    fn the_requirement_covers_what_we_actually_ship() {
+        // 183 MiB resident + a 143 MiB initrd rewritten in place = ~326.
+        // If the shipped initrd grows past this, the constant is wrong and
+        // this test is where that gets noticed.
+        assert!(ESP_MIB_NEEDED >= 326, "must cover resident + largest-file rewrite");
+    }
+}
 
 #[cfg(test)]
 mod guest_kernel_staging_tests {

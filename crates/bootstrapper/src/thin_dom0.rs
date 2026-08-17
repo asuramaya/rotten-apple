@@ -507,27 +507,28 @@ impl ThinDom0Plan {
     /// Bare-metal Ubuntu stays the GRUB default — user can always
     /// boot back to stock by picking it.
     pub fn execute(&self) -> Result<()> {
-        // Running from inside an existing Xen domain (the v0.0.1 lift)
-        // is a RE-LIFT: install-thindom0 patches the host's GRUB to
-        // add a ThinDom0 entry alongside the FatDom0 entry. Everything
-        // works except E-core pinning — /sys inside a domain reports
-        // dom0's vcpus, not bare-metal physical CPUs, so dom0_pinned_cpu
-        // is None and /init skips the pin. User can fix post-reboot
-        // with `xl vcpu-pin Domain-0 0 <N>` from cockpit.
-        let xen_relift = !self.dry_run && is_running_under_xen();
-        if xen_relift {
-            eprintln!("==> rotten-apple ThinDom0 install: RE-LIFT from inside Xen");
-            eprintln!("    The new ThinDom0 GRUB entry will land alongside the");
-            eprintln!("    existing FatDom0 entry (which stays as a fallback).");
-            eprintln!("    dom0 E-core pin is SKIPPED — /sys/devices/cpu_atom/cpus");
-            eprintln!("    inside a domain reports vcpus, not bare-metal CPUs.");
-            eprintln!("    After ThinDom0 boots, pin dom0 manually:");
-            eprintln!("      xl vcpu-pin Domain-0 0 <e-core-cpu-index>");
-            eprintln!();
-        } else {
-            eprintln!("==> rotten-apple ThinDom0 install: {}",
-                      if self.dry_run { "DRY RUN" } else { "EXECUTE" });
+        // WHERE ARE WE? The three answers behave differently and the old
+        // code collapsed them to a bool, which hid a silent no-op (see
+        // `xen_role_from`). The text this replaced described the RETIRED
+        // v0.0.1 FatDom0 architecture — it promised the new entry would
+        // land "alongside the existing FatDom0 entry (which stays as a
+        // fallback)", and that entry has not existed since the ThinDom0
+        // pivot. Documentation-by-code, teaching a shape that is gone.
+        let role = xen_role_from(
+            Path::new("/proc/xen"),
+            std::fs::read_to_string("/proc/xen/capabilities").ok().as_deref(),
+            std::fs::read_to_string("/sys/hypervisor/type").ok().as_deref(),
+        );
+        if role == XenRole::DomU && !self.dry_run {
+            return Err(ThinDom0Error::PreFlight(domu_lift_refusal()));
         }
+        eprintln!("==> rotten-apple ThinDom0 install: {}{}",
+                  if self.dry_run { "DRY RUN" } else { "EXECUTE" },
+                  match role {
+                      XenRole::BareMetal => "",
+                      XenRole::Dom0 => " (from dom0)",
+                      XenRole::DomU => " (from a guest — DRY RUN only)",
+                  });
         eprintln!("    user root:        {}", self.user_root_device.display());
         eprintln!("    parent disk:      {} (handed to user-desktop guest)",
                   self.user_root_disk.display());
@@ -909,10 +910,81 @@ fn collect_user_ssh_keys() -> String {
 /// won't have an accurate dom0 pin until the user re-runs it from
 /// bare-metal Ubuntu.
 fn is_running_under_xen() -> bool {
-    std::path::Path::new("/proc/xen").exists()
-        || std::fs::read_to_string("/sys/hypervisor/type")
-            .map(|s| s.trim() == "xen")
-            .unwrap_or(false)
+    !matches!(xen_role_from(
+        std::path::Path::new("/proc/xen"),
+        std::fs::read_to_string("/proc/xen/capabilities").ok().as_deref(),
+        std::fs::read_to_string("/sys/hypervisor/type").ok().as_deref(),
+    ), XenRole::BareMetal)
+}
+
+/// Where `lift` is running. The three cases behave differently enough that
+/// collapsing them to a bool (which `is_running_under_xen` was) hides a
+/// real bug — see [`xen_role_from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XenRole {
+    /// No hypervisor. The normal lift, first-time or update.
+    BareMetal,
+    /// The privileged domain. Under ThinDom0 this is a RAM-rooted busybox
+    /// with no apt and no cargo, so lift does not run here in practice —
+    /// but it is a distinct answer, not "some kind of guest".
+    Dom0,
+    /// An unprivileged domain. Under ThinDom0 this is the operator's own
+    /// desktop, and it is where an "update" would most naturally be typed.
+    DomU,
+}
+
+/// Classify by the same evidence Xen itself publishes: `/proc/xen` exists
+/// in any Xen domain, and `/proc/xen/capabilities` contains `control_d`
+/// only in the privileged one.
+///
+/// WHY THIS IS NOT A BOOL. Lift writes the EFI chainload entry to the ESP,
+/// and under ThinDom0 the ESP belongs to dom0 — the guest is handed its
+/// root and boot partitions and nothing else. So in a domU there is no
+/// `/boot/efi` to find, `esp_device` comes back `None`, and lift SILENTLY
+/// degrades to "BIOS-style multiboot2 entries only", writing a GRUB config
+/// into the guest's own `/boot` — a partition that does not drive this
+/// machine's boot at all — and reporting success. Nothing fails. The next
+/// reboot simply ignores everything that was just written.
+///
+/// That is the worst available outcome: an update that reports success and
+/// changes nothing. Hence a named role and a refusal, not a bool.
+pub fn xen_role_from(
+    proc_xen: &std::path::Path,
+    capabilities: Option<&str>,
+    hypervisor_type: Option<&str>,
+) -> XenRole {
+    let in_xen = proc_xen.exists()
+        || hypervisor_type.map(|s| s.trim() == "xen").unwrap_or(false);
+    if !in_xen {
+        return XenRole::BareMetal;
+    }
+    match capabilities {
+        Some(c) if c.split_whitespace().any(|t| t == "control_d") => XenRole::Dom0,
+        // No capabilities file readable but we ARE in Xen: an unprivileged
+        // domain cannot read one, so DomU is the safe reading. Guessing
+        // Dom0 here would re-enable the silent-no-op path.
+        _ => XenRole::DomU,
+    }
+}
+
+/// The message a domU gets instead of a silent no-op. Pure so the wording
+/// is under test — this is the text that has to stop someone from
+/// believing their update landed.
+pub fn domu_lift_refusal() -> String {
+    "refusing to lift from inside an unprivileged Xen domain.\n\n\
+     You are running in the guest. Under ThinDom0 the ESP belongs to dom0 — \
+     this domain was handed its root and boot partitions and nothing else — \
+     so there is no /boot/efi here to write the Xen chainload entry to. \
+     Lifting anyway would write a GRUB config into THIS domain's /boot, \
+     which does not drive the machine's boot, and would report success \
+     while changing nothing about what boots next.\n\n\
+     To update rotten-apple from inside the guest, use the build-from-inside \
+     path, which pushes signed assets to dom0 over the existing channel:\n\
+     \x20   build-dom0\n\
+     \x20   rotten-apple seal -n 4\n\n\
+     To re-lift from scratch, reboot and choose the bare-metal Ubuntu entry, \
+     then run lift there."
+        .to_string()
 }
 
 /// Pull the framebuffer GPU's PCI BDF out of the host's GPU
@@ -1881,6 +1953,71 @@ impl std::fmt::Display for ThinDom0Plan {
 
 // ---------------------------------------------------------------------------
 // Tests
+
+#[cfg(test)]
+mod lift_context_tests {
+    //! "Lift should work on xen or bare metal, first time lift or update"
+    //! (operator, 2026-08-16). These pin WHERE lift thinks it is, because
+    //! the wrong answer there is a silent no-op rather than a failure.
+    use super::*;
+
+    fn p(s: &str) -> std::path::PathBuf { std::path::PathBuf::from(s) }
+
+    #[test]
+    fn bare_metal_is_bare_metal() {
+        assert_eq!(xen_role_from(&p("/definitely/no/proc/xen"), None, None),
+                   XenRole::BareMetal);
+        // A non-xen hypervisor string must not read as Xen.
+        assert_eq!(xen_role_from(&p("/definitely/no/proc/xen"), None, Some("kvm")),
+                   XenRole::BareMetal);
+    }
+
+    #[test]
+    fn dom0_is_recognised_by_control_d() {
+        assert_eq!(xen_role_from(&p("/proc"), Some("control_d\n"), Some("xen")),
+                   XenRole::Dom0);
+        assert_eq!(xen_role_from(&p("/proc"), Some("control_d"), None), XenRole::Dom0);
+    }
+
+    #[test]
+    fn a_guest_is_a_guest_and_an_unreadable_capabilities_file_is_too() {
+        // THE LOAD-BEARING CASE. An unprivileged domain often cannot read
+        // /proc/xen/capabilities at all. Reading that absence as Dom0
+        // would re-enable the silent-no-op this whole change exists to
+        // kill, so absence must mean DomU.
+        assert_eq!(xen_role_from(&p("/proc"), None, Some("xen")), XenRole::DomU);
+        assert_eq!(xen_role_from(&p("/proc"), Some(""), Some("xen")), XenRole::DomU);
+        assert_eq!(xen_role_from(&p("/proc"), Some("some_other_cap"), Some("xen")),
+                   XenRole::DomU);
+    }
+
+    #[test]
+    fn control_d_must_be_a_whole_token_not_a_substring() {
+        assert_eq!(xen_role_from(&p("/proc"), Some("not_control_domain"), Some("xen")),
+                   XenRole::DomU, "substring matching would misclassify a guest as dom0");
+    }
+
+    #[test]
+    fn the_refusal_explains_the_silent_failure_and_names_the_real_path() {
+        // Someone reading this believes their update landed. The message
+        // has to break that belief and hand them the command that works.
+        let m = domu_lift_refusal();
+        assert!(m.contains("ESP belongs to dom0"), "{m}");
+        assert!(m.contains("report success while changing nothing"),
+                "must name the actual failure mode, not just refuse: {m}");
+        assert!(m.contains("build-dom0") && m.contains("seal"),
+                "must name the working path: {m}");
+        assert!(m.contains("bare-metal Ubuntu entry"),
+                "must name the re-lift route too: {m}");
+    }
+
+    #[test]
+    fn is_running_under_xen_still_agrees_with_the_role() {
+        // The old bool is still used for the E-core pin decision; it must
+        // not drift from the new classifier.
+        assert!(!matches!(xen_role_from(&p("/nope"), None, None), XenRole::Dom0 | XenRole::DomU));
+    }
+}
 
 #[cfg(test)]
 mod stranger_disk_layout_tests {

@@ -344,13 +344,17 @@ pub const BAR0_DEVICE_CFG_OFFSET: u64 = 0x3000;
 pub const BAR0_MSIX_TABLE_OFFSET: u64 = 0x4000;
 pub const BAR0_MSIX_PBA_OFFSET: u64 = 0x5000;
 
-/// Config-change vector + event-queue vector — the standard minimum
-/// shape for a virtio device with one queue (virtio-input has exactly
-/// one, per the spec). Phase B declares the table at this size for
-/// capability-layout correctness; nothing generates real interrupts on
-/// either vector yet (no vring — that's a later phase, per the scope
-/// fence), so which vector ends up meaning what is not yet load-bearing.
-pub const MSIX_VECTOR_COUNT: usize = 2;
+/// Config-change vector + one vector per virtqueue — virtio-input (spec
+/// 5.8) declares exactly two: eventq (device->driver, index 0) and
+/// statusq (driver->device, index 1, LED/force-feedback). Widened from
+/// the Phase B/C1 placeholder of 2 (config + one queue) together with
+/// [`NUM_QUEUES`] in the same commit, per Ra XXXIV's own confirmation of
+/// this seat's earlier flag (msg 4812/1180) — the two counts are
+/// coupled, so changing one without the other would be a half-correct
+/// device. Nothing generates real interrupts on any vector yet (no vring
+/// walk — that's later stage(s) of the T2 build), so which vector ends
+/// up meaning what is not yet load-bearing.
+pub const MSIX_VECTOR_COUNT: usize = 3;
 
 const CAP_LIST_START: u8 = 0x40;
 
@@ -555,13 +559,14 @@ pub const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
 pub const VIRTIO_STATUS_DEVICE_NEEDS_RESET: u8 = 64;
 pub const VIRTIO_STATUS_FAILED: u8 = 128;
 
-/// The number of virtqueues `virtio_input_function` declares — one,
-/// matching `MSIX_VECTOR_COUNT`'s existing "config vector + one queue
-/// vector" shape from Phase B. virtio-input's real 5.8 spec actually
-/// defines two (eventq, statusq); widening this is Phase D's problem,
-/// not this phase's — COMMON_CFG's own machinery below already works
-/// for any `num_queues`, so it costs nothing to leave narrow today.
-pub const NUM_QUEUES: u16 = 1;
+/// The number of virtqueues `virtio_input_function` declares — TWO
+/// (virtio spec 5.8): index 0 is eventq (device->driver), index 1 is
+/// statusq (driver->device, LED/force-feedback). Widened from Phase
+/// B/C1's placeholder of 1, together with [`MSIX_VECTOR_COUNT`] in the
+/// same commit — see that constant's own doc for why they're coupled.
+/// COMMON_CFG's machinery already worked for any `num_queues`; this is
+/// purely a shape change, no new register logic needed.
+pub const NUM_QUEUES: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueueState {

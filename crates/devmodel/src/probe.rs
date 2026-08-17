@@ -2004,6 +2004,25 @@ mod phase_b_tests {
     }
 
     #[test]
+    fn t1_num_queues_and_msix_vector_count_are_widened_together_eventq_plus_statusq() {
+        // NUM_QUEUES and MSIX_VECTOR_COUNT moved 1->2 and 2->3 in one
+        // commit (virtio-input spec 5.8: eventq + statusq) -- discovered
+        // through the same two surfaces a real driver reads, never this
+        // crate's own constants directly.
+        let mut bus = TestBus::new();
+        bus.enable_memory_space(); // R10 gate -- forgetting this bit Phase B's own MSI-X tests twice already
+        assert_eq!(bus.common_cfg_read(0x12, 2), 2, "num_queues must report both eventq and statusq");
+
+        let chain = bus.walk_capabilities();
+        let (_, msix_ptr) = *chain.iter().find(|(id, _)| *id == 0x11).expect("no MSI-X cap found");
+        // Message Control's low 11 bits are Table Size - 1 (standard PCI
+        // MSI-X capability, spec-fixed layout — same field this crate's
+        // own build_capability_list() writes).
+        let message_control = bus.config_read(0, 1, 0, msix_ptr + 2, 2);
+        assert_eq!(message_control & 0x07FF, 2, "table size - 1 must be 2 -- three vectors: config, eventq, statusq");
+    }
+
+    #[test]
     fn t1_msix_mask_raise_unmask_matches_r11_exactly() {
         let mut bus = TestBus::new();
         bus.enable_memory_space();
@@ -2199,7 +2218,7 @@ mod phase_b_tests {
     fn t1_queue_select_beyond_num_queues_reads_back_safely() {
         let mut bus = TestBus::new();
         bus.enable_memory_space();
-        bus.common_cfg_write(0x16, 2, 5); // NUM_QUEUES is 1 -- this is out of range
+        bus.common_cfg_write(0x16, 2, 5); // NUM_QUEUES is 2 (indices 0,1 valid) -- 5 is out of range
         assert_eq!(bus.common_cfg_read(0x16, 2), 5, "queue_select itself just stores whatever was written");
         assert_eq!(bus.common_cfg_read(0x18, 2), 0, "queue_size for a nonexistent queue reads 0 (\"queue not available\"), not garbage");
         assert_eq!(bus.common_cfg_read(0x1A, 2), u64::from(pciconfig::VIRTIO_MSI_NO_VECTOR), "queue_msix_vector degrades to NO_VECTOR");

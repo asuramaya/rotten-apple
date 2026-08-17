@@ -1793,8 +1793,28 @@ mod phase_b_tests {
     }
 
     impl TestBus {
+        /// Comes up with Memory Space Enable ALREADY SET — the state every
+        /// real driver actually observes, and the structural fix for a
+        /// footgun that bit this crate three times (Ra XXIV, msg 4910;
+        /// ruling `60bc15db`'s shape: at the read site, "decode disabled"
+        /// and "register genuinely reads all-ones" are indistinguishable,
+        /// so a forgotten precondition returns a plausible number instead
+        /// of announcing itself).
+        ///
+        /// This is not merely the cheapest of the three fixes Ra offered —
+        /// it is the FAITHFUL one. Linux's PCI core enables decode in
+        /// `pci_enable_device()` before any driver's `probe()` runs, so a
+        /// function with decode still off is a state no driver is ever
+        /// handed. Defaulting to it modelled a fiction. The two tests that
+        /// genuinely want decode off (BAR sizing, R10) clear the bit
+        /// themselves, in the same explicit dance the kernel does — which
+        /// is the point: the unrealistic state is now the one you have to
+        /// ask for, out loud, at the site that depends on it.
         fn new() -> Self {
-            Self { fake: FakeSlot::new(), latch: 0, devices: Devices::new(BAR0_BASE as u32) }
+            let mut bus =
+                Self { fake: FakeSlot::new(), latch: 0, devices: Devices::new(BAR0_BASE as u32) };
+            bus.enable_memory_space();
+            bus
         }
 
         fn dispatch(&mut self, decoded: DecodedIoreq) {
@@ -2010,7 +2030,6 @@ mod phase_b_tests {
         // through the same two surfaces a real driver reads, never this
         // crate's own constants directly.
         let mut bus = TestBus::new();
-        bus.enable_memory_space(); // R10 gate -- forgetting this bit Phase B's own MSI-X tests twice already
         assert_eq!(bus.common_cfg_read(0x12, 2), 2, "num_queues must report both eventq and statusq");
 
         let chain = bus.walk_capabilities();
@@ -2025,7 +2044,6 @@ mod phase_b_tests {
     #[test]
     fn t1_msix_mask_raise_unmask_matches_r11_exactly() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         // Find the MSI-X cap and its table/PBA offsets FROM THE CHAIN,
         // like a real driver would (drivers/pci/msi/msi.c reads table_
         // offset_bir/pba_offset_bir out of the capability itself) —
@@ -2056,7 +2074,6 @@ mod phase_b_tests {
     #[test]
     fn t1_msix_reset_zeroes_table_and_pba_then_remasks_every_vector() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         let chain = bus.walk_capabilities();
         let (_, msix_ptr) = *chain.iter().find(|(id, _)| *id == 0x11).unwrap();
         let table_offset_bir = bus.config_read(0, 1, 0, msix_ptr + 4, 4) as u32;
@@ -2073,7 +2090,21 @@ mod phase_b_tests {
     }
 
     #[test]
+    fn t1_test_bus_is_born_decode_enabled_so_a_forgotten_precondition_is_impossible() {
+        // The structural half of Ra XXIV msg 4910's fix, asserted rather
+        // than merely relied upon: if someone later reverts `new()` to the
+        // old decode-disabled birth state, THIS test names exactly what
+        // broke, instead of eleven MMIO tests each failing with a
+        // plausible-looking 0xFFFF_FFFF that reads like a real bus answer.
+        let mut bus = TestBus::new();
+        let command = bus.config_read(0, 1, 0, 0x04, 2);
+        assert_eq!(command & 0b10, 0b10, "Memory Space Enable must already be set at birth");
+    }
+
+    #[test]
     fn t1_decode_enable_gates_mmio_immediately_r10() {
+        // Deliberately clears the bit `TestBus::new()` now sets — the
+        // unrealistic state, asked for out loud, exactly where it matters.
         let mut bus = TestBus::new();
         let command = bus.config_read(0, 1, 0, 0x04, 2);
         bus.config_write(0, 1, 0, 0x04, 2, command & !0b10); // clear Memory Space Enable
@@ -2097,7 +2128,6 @@ mod phase_b_tests {
     #[test]
     fn t1_feature_negotiation_offers_only_version_1() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         bus.common_cfg_write(0x00, 4, 0); // device_feature_select = 0
         assert_eq!(bus.common_cfg_read(0x04, 4), 0, "bits 0-31 must offer nothing");
         bus.common_cfg_write(0x00, 4, 1); // device_feature_select = 1
@@ -2109,7 +2139,6 @@ mod phase_b_tests {
     #[test]
     fn t1_full_virtio_init_handshake_then_reset_restores_birth_state_byte_for_byte() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
 
         let mut status: u64 = 0;
         status |= u64::from(pciconfig::VIRTIO_STATUS_ACKNOWLEDGE);
@@ -2188,7 +2217,6 @@ mod phase_b_tests {
     #[test]
     fn t1_virtio_refuses_features_ok_if_driver_accepted_an_unoffered_bit() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         bus.common_cfg_write(0x08, 4, 1); // driver_feature_select = 1
         // Accept bit 0 (VERSION_1, legitimately offered) AND bit 8
         // (global bit 40, VIRTIO_F_RING_RESET -- never offered, per the
@@ -2205,7 +2233,6 @@ mod phase_b_tests {
     #[test]
     fn t1_config_generation_is_stable_under_common_cfg_activity() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         let before = bus.common_cfg_read(0x15, 1);
         bus.common_cfg_write(0x14, 1, u64::from(pciconfig::VIRTIO_STATUS_ACKNOWLEDGE));
         bus.common_cfg_write(0x16, 2, 0);
@@ -2217,7 +2244,6 @@ mod phase_b_tests {
     #[test]
     fn t1_queue_select_beyond_num_queues_reads_back_safely() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         bus.common_cfg_write(0x16, 2, 5); // NUM_QUEUES is 2 (indices 0,1 valid) -- 5 is out of range
         assert_eq!(bus.common_cfg_read(0x16, 2), 5, "queue_select itself just stores whatever was written");
         assert_eq!(bus.common_cfg_read(0x18, 2), 0, "queue_size for a nonexistent queue reads 0 (\"queue not available\"), not garbage");
@@ -2231,7 +2257,6 @@ mod phase_b_tests {
     #[test]
     fn t1_isr_cfg_read_to_clear() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         bus.devices.raise_input_isr(0b11);
         assert_eq!(bus.isr_cfg_read(1), 0b11, "ISR status must reflect what was raised");
         assert_eq!(bus.isr_cfg_read(1), 0, "reading it must have cleared it (read-to-clear, spec 4.1.4.5)");
@@ -2240,7 +2265,6 @@ mod phase_b_tests {
     #[test]
     fn t1_notify_cfg_records_the_kicked_queue() {
         let mut bus = TestBus::new();
-        bus.enable_memory_space();
         assert_eq!(bus.devices.input_last_notified_queue(), None, "nothing kicked yet");
         bus.notify_cfg_write(0); // the spec: the VALUE written is the queue's own index
         assert_eq!(bus.devices.input_last_notified_queue(), Some(0), "NOTIFY_CFG must record which queue was kicked");

@@ -568,6 +568,25 @@ pub const VIRTIO_STATUS_FAILED: u8 = 128;
 /// purely a shape change, no new register logic needed.
 pub const NUM_QUEUES: u16 = 2;
 
+/// WHAT THIS DEVICE IS, as one 64-bit feature word — the single source
+/// both transports read (Ra XXXVI's `lib.rs`, answering the stage (a)
+/// escalation). Bit 32 is VIRTIO_F_VERSION_1 and it is the ONLY bit we
+/// offer; `CommonCfg::device_feature_word` slices it for COMMON_CFG's
+/// two 32-bit halves, and `vhostuser::InputBackend::features` hands the
+/// same word to the vhost-user frontend.
+///
+/// Deliberately NOT offered: VIRTIO_F_RING_RESET (Ra XXXII msg 1180
+/// point 2 — optional, real risk to commit to before queues exist) and
+/// VIRTIO_RING_F_EVENT_IDX.
+///
+/// Anything a driver may accept must appear HERE, and nowhere else. Two
+/// transports offering different features are not two doors onto one
+/// device — they are two devices, and only one of them is the one we
+/// ship. Note that vhost-user's `VHOST_USER_F_PROTOCOL_FEATURES` is
+/// deliberately absent: it is a TRANSPORT bit with no meaning over PCI,
+/// so `vhostuser` adds it to this word rather than it living here.
+pub const DEVICE_FEATURES: u64 = 1 << 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueueState {
     size: u16,
@@ -694,15 +713,21 @@ impl CommonCfg {
     /// optional, real risk to commit to before queues exist). Bits 0-31
     /// (select=0) offer nothing at all.
     fn device_feature_word(&self) -> u32 {
-        if self.device_feature_select == 1 { 1 } else { 0 }
+        match self.device_feature_select {
+            0 => DEVICE_FEATURES as u32,
+            1 => (DEVICE_FEATURES >> 32) as u32,
+            // The spec defines no word beyond 1; answer 0 rather than
+            // wrapping back to a word we do offer.
+            _ => 0,
+        }
     }
 
     /// Only bits we actually offered may end up ACCEPTED — anything else
     /// in `driver_feature` is a driver bug (Ra XXXII msg 1180 point 2,
     /// the spec's own FEATURES_OK validation requirement).
     fn accepted_features_are_a_subset_of_offered(&self) -> bool {
-        let offered_low: u32 = 0;
-        let offered_high: u32 = 1; // bit 0 = VIRTIO_F_VERSION_1, nothing else
+        let offered_low = DEVICE_FEATURES as u32;
+        let offered_high = (DEVICE_FEATURES >> 32) as u32;
         (self.driver_feature[0] & !offered_low) == 0 && (self.driver_feature[1] & !offered_high) == 0
     }
 

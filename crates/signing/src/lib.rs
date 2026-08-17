@@ -31,6 +31,15 @@
 //! [`testkit`] provides software-emulated sk credentials for tests across
 //! the workspace — never a production signing path.
 
+/// Authenticode (Secure Boot) signature presence + provenance drift for the
+/// hypervisor on the ESP. A DIFFERENT jurisdiction from the SSHSIG machinery
+/// in the rest of this crate — SSHSIG answers "is this signature acceptable on
+/// OUR artifacts", Authenticode answers "will firmware execute this binary",
+/// and `sk-ssh-ed25519` cannot produce the latter (Vajra confirmed no shared
+/// machinery exists). It lives here because it obeys the same law: ONE
+/// pure-Rust verifier that runs identically on the build box and inside
+/// dropbear-only dom0. No key material and no code path is shared.
+pub mod authenticode;
 pub mod enroll;
 pub mod sign;
 pub mod sshsig;

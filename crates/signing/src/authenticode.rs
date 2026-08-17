@@ -69,6 +69,99 @@ const DD_START_PE32: usize = 96;
 /// Optional-header size before the data directories, PE32+ (`0x20b`).
 const DD_START_PE32PLUS: usize = 112;
 
+/// Offset of `CheckSum` within the optional header — 64 for BOTH PE32 and
+/// PE32+, since every field before it is the same width in the two layouts.
+const OPT_CHECKSUM: usize = 64;
+
+/// The Authenticode PE digest: the hash firmware and shim actually compute.
+///
+/// This is the DETECTOR for "is the ESP artifact a signed copy of exactly
+/// this package binary", and it is strictly better than comparing a recorded
+/// hash, because it derives the answer from the two files themselves. Ptah
+/// VIII's argument (decision `50360d70`), which was right and which I took
+/// only after reproducing the number independently: a provenance FILE makes
+/// correctness depend on two files moving in lockstep, and silent divergence
+/// between an artifact and its metadata is the very failure being fixed. A
+/// provenance record can be updated without re-signing, or the artifact
+/// re-signed without updating the record, and neither is detectable from the
+/// pair. **The hash is the detector; provenance is only the explainer.**
+///
+/// Per the Authenticode spec the digest deliberately excludes the two fields
+/// that signing itself rewrites:
+///   * `CheckSum` (4 bytes at optional-header offset 64), and
+///   * the Certificate Table data-directory entry (8 bytes),
+/// and it stops before the certificate table itself.
+///
+/// ## The trap, and why `logical_len` is a parameter rather than derived here
+///
+/// Those exclusions make the digest look signing-invariant. **It is not**,
+/// for exactly one reason: `sbsign` pads the file to 8-byte alignment BEFORE
+/// digesting. Digest the unpadded package binary and you get a different
+/// number — which would read as "diverged" for every correctly-signed
+/// artifact in existence.
+///
+/// So the caller supplies the logical length, and the RIGHT way to obtain it
+/// is from the signed artifact itself: `len(artifact) - cert_table_size`.
+/// **Do not hardcode 8-byte alignment.** Hardcoding it would reproduce this
+/// module's own original defect — a false positive that fires forever if a
+/// future `sbsign` pads differently — and the assumption is unnecessary when
+/// the artifact states the answer.
+pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, String> {
+    let pe_off =
+        u32_at(bytes, E_LFANEW).ok_or("truncated before the PE header pointer")? as usize;
+    if bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+        return Err("no PE signature at e_lfanew (not a PE binary?)".into());
+    }
+    let opt_off = pe_off + 4 + 20;
+    let magic = u16_at(bytes, opt_off).ok_or("truncated before the optional header")?;
+    let dd_start = match magic {
+        0x10b => opt_off + DD_START_PE32,
+        0x20b => opt_off + DD_START_PE32PLUS,
+        other => return Err(format!("unknown optional-header magic {other:#x}")),
+    };
+    let ck = opt_off + OPT_CHECKSUM;
+    let sec = dd_start + DD_SECURITY * 8;
+    if logical_len < sec + 8 {
+        return Err(format!(
+            "logical length {logical_len} is shorter than the PE headers"
+        ));
+    }
+    // NOTE: bytes BEYOND logical_len are deliberately ignored rather than
+    // refused. For a signed artifact the excess IS the certificate table, and
+    // excluding it is the entire point. An earlier revision errored here
+    // instead — which broke the primary path for every signed artifact while
+    // passing every test, because until something is signed
+    // `logical_len == bytes.len()` and the branch is unreachable. That is the
+    // SAME pre-signing/post-signing blindness this module was built to fix,
+    // caught here only because `sign_like_sbsign` simulates the post-signing
+    // world. Judging a source that is too long belongs to the CALLER, which
+    // knows which file is which; see `provenance_state`.
+
+    let mut h = Sha256::new();
+    // The padding sbsign added is NUL, so a short source is digested as if it
+    // already carried it — that is the whole point of the parameter.
+    let byte_at = |i: usize| -> u8 { bytes.get(i).copied().unwrap_or(0) };
+    let feed = |h: &mut Sha256, from: usize, to: usize| {
+        let chunk: Vec<u8> = (from..to).map(byte_at).collect();
+        h.update(&chunk);
+    };
+    feed(&mut h, 0, ck);
+    feed(&mut h, ck + 4, sec);
+    feed(&mut h, sec + 8, logical_len);
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The logical (pre-signature, padded) length of a signed artifact: the whole
+/// file minus its certificate table. Authenticode places the certificate
+/// table last, which is what makes this exact rather than an estimate.
+pub fn logical_len_of(bytes: &[u8]) -> Result<usize, String> {
+    let cert = certificate_table_size(bytes)? as usize;
+    bytes
+        .len()
+        .checked_sub(cert)
+        .ok_or_else(|| "certificate table larger than the file".to_string())
+}
+
 /// Does this PE binary carry a signature?
 ///
 /// Exactly one variant ([`Self::Unreadable`]) means "I could not look". The
@@ -164,39 +257,52 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Has the package binary moved since we signed what sits on the ESP?
+/// Is the ESP artifact a signed copy of exactly the current package binary?
 ///
-/// **Deliberately NOT a byte comparison of the two files**, and this is the
-/// whole point of the type. Signing rewrites the binary — `sbsign` appends a
-/// Certificate Table and updates the checksum — so a signed ESP copy can
-/// never be byte-identical to the unsigned package copy it came from. A
-/// comparison-based check would report divergence permanently, starting the
-/// instant the first sign succeeded.
+/// **Answered by comparing Authenticode digests, NOT by comparing bytes and
+/// NOT by trusting a recorded hash.** Three designs were considered and two
+/// were wrong:
 ///
-/// It would also have TESTED CLEAN before then, because until something is
-/// signed both files are identical. Correct in the pre-failure world, wrong
-/// in the post-failure world, and only the pre-failure world is available to
-/// test against. That is why this records provenance at sign time instead:
-/// the recorded source hash answers the question actually being asked, and it
-/// keeps answering it after the artifact is renamed (the shim chain loads our
-/// signed hypervisor as `grubx64.efi`, where byte comparison dies twice).
+/// 1. **Byte comparison** (both peers' first specification) — dead. Signing
+///    rewrites the binary, so a signed artifact can never be byte-identical
+///    to its unsigned source. It would report divergence permanently from the
+///    first successful sign, AND would have tested clean until then, because
+///    until something is signed both files are identical. Correct in the
+///    pre-failure world, wrong in the post-failure world, and only the
+///    pre-failure world is available to test against.
+///
+/// 2. **A recorded source hash beside the artifact** (this module's own first
+///    design) — weaker, and wrong in a subtler way that Ptah VIII named
+///    (decision `50360d70`): it makes correctness depend on TWO FILES MOVING
+///    IN LOCKSTEP, and silent divergence between an artifact and its metadata
+///    is the very failure being fixed. A record can be updated without
+///    re-signing, or the artifact re-signed without updating the record, and
+///    **neither is detectable from the pair.** The cure reintroduced its own
+///    disease one level up.
+///
+/// 3. **Authenticode digest of both files** — what this is. The answer is
+///    derived from the two binaries themselves, so there is no metadata to
+///    fall out of step. See [`authenticode_digest`] for the padding trap that
+///    makes this non-obvious.
+///
+/// [`ProvenanceRecord`] survives, demoted from detector to **explainer**: a
+/// bare digest mismatch says "diverged" without saying from what, to what,
+/// and the human sentence wants the package version. Record it; never let the
+/// gate read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenance {
-    /// The current package binary hashes to what we recorded at sign time.
+    /// The artifact's Authenticode digest equals the current package
+    /// binary's, padded to the artifact's own logical length. The ESP holds a
+    /// signed copy of exactly this binary.
     Current,
     /// The package has moved on. The ESP copy still boots; the next reseal
     /// copies this new binary over the signed one and the entry stops
     /// booting. Invisible while it accumulates, detonates on a routine act.
-    Diverged { recorded: String, current: String },
+    Diverged { artifact: String, source: String },
     /// No package binary to compare against. **A finding**: something removed
     /// the hypervisor package from a machine whose ESP artifact came from it.
     SourceMissing,
-    /// The artifact has no provenance record beside it — signed by something
-    /// that did not record what it signed. **A finding**, not an inability:
-    /// on a machine where the lift is the only writer, its absence means the
-    /// writer predates this record or skipped it.
-    NoRecord,
-    /// A genuine inability: unreadable record or unreadable source. The ONLY
+    /// A genuine inability: either file unreadable or unparseable. The ONLY
     /// variant that means "I could not look".
     Unreadable(String),
 }
@@ -226,6 +332,9 @@ impl ProvenanceRecord {
     /// Filename suffix for the record beside an artifact: `xen.efi` gets
     /// `xen.efi.provenance`. Kept next to the artifact so it travels with it
     /// through the rename into `grubx64.efi`.
+    ///
+    /// EXPLAINER ONLY. Its absence is not a finding about drift, because
+    /// [`provenance_state`] never consults it — see that type's docs.
     pub const SUFFIX: &'static str = ".provenance";
 
     pub fn render(&self) -> String {
@@ -266,30 +375,52 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Compare the recorded provenance beside `artifact` against `source`.
+/// Is `artifact` a signed copy of exactly `source`?
+///
+/// Reads no metadata. The logical length is taken from the ARTIFACT
+/// (`len - cert_table_size`), which is what makes the comparison
+/// assumption-free: `sbsign`'s alignment padding is discovered rather than
+/// presumed, so a future `sbsign` that pads differently cannot turn every
+/// correctly-signed artifact into a false "diverged".
 pub fn provenance_state(artifact: &Path, source: &Path) -> Provenance {
-    let record_path = artifact
-        .with_file_name(format!(
-            "{}{}",
-            artifact.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            ProvenanceRecord::SUFFIX
-        ));
-    let text = match fs::read_to_string(&record_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Provenance::NoRecord,
-        Err(e) => return Provenance::Unreadable(format!("{record_path:?}: {e}")),
+    let a_bytes = match fs::read(artifact) {
+        Ok(b) => b,
+        Err(e) => return Provenance::Unreadable(format!("{artifact:?}: {e}")),
     };
-    let record = match ProvenanceRecord::parse(&text) {
-        Ok(r) => r,
-        Err(why) => return Provenance::Unreadable(format!("{record_path:?}: {why}")),
+    let s_bytes = match fs::read(source) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Provenance::SourceMissing
+        }
+        Err(e) => return Provenance::Unreadable(format!("{source:?}: {e}")),
     };
-    if !source.exists() {
-        return Provenance::SourceMissing;
+    let logical = match logical_len_of(&a_bytes) {
+        Ok(n) => n,
+        Err(why) => return Provenance::Unreadable(format!("{artifact:?}: {why}")),
+    };
+    let a_digest = match authenticode_digest(&a_bytes, logical) {
+        Ok(d) => d,
+        Err(why) => return Provenance::Unreadable(format!("{artifact:?}: {why}")),
+    };
+    // A source LONGER than the artifact's logical length cannot be what was
+    // signed, and this must be judged HERE rather than left to the digest:
+    // the digest ignores bytes past `logical`, so a longer source would
+    // otherwise hash its truncated prefix and could match, reporting Current
+    // for a binary that is demonstrably not the one signed.
+    if s_bytes.len() > logical {
+        return Provenance::Diverged {
+            artifact: a_digest,
+            source: format!("(package is {} bytes, too long to be it)", s_bytes.len()),
+        };
     }
-    match sha256_file(source) {
-        Ok(current) if current == record.source_sha256 => Provenance::Current,
-        Ok(current) => Provenance::Diverged { recorded: record.source_sha256, current },
-        Err(why) => Provenance::Unreadable(why),
+    let s_digest = match authenticode_digest(&s_bytes, logical) {
+        Ok(d) => d,
+        Err(why) => return Provenance::Unreadable(format!("{source:?}: {why}")),
+    };
+    if a_digest == s_digest {
+        Provenance::Current
+    } else {
+        Provenance::Diverged { artifact: a_digest, source: s_digest }
     }
 }
 
@@ -392,6 +523,86 @@ mod tests {
         assert!(!SignatureState::Unreadable("x".into()).is_signed());
     }
 
+    /// THE THREE-WAY ORACLE, and the reason the digest design was adopted
+    /// over this module's own first one.
+    ///
+    /// Ptah VIII measured these two values with an independent Python
+    /// implementation and cross-checked the signed one against the number
+    /// `sbverify` itself prints in its "got:" line on a tampered image. This
+    /// asserts OUR implementation reproduces both — so three implementations
+    /// agree, one of them being sbsigntool.
+    ///
+    /// The pair matters more than either value. `PADDED` is the correct
+    /// answer; `UNPADDED` is the trap — the Authenticode digest already
+    /// excludes CheckSum and the cert-table directory entry, so it LOOKS
+    /// signing-invariant, and it is not, purely because sbsign pads to
+    /// alignment before digesting. Pinning the wrong answer too means a
+    /// future refactor that silently drops the padding fails loudly here
+    /// instead of reporting every signed artifact as diverged.
+    #[test]
+    fn reproduces_sbsigntools_own_authenticode_digest() {
+        const UNPADDED: &str =
+            "f978faeaf9321374c4e5768ced48aa6041290e496f7bf20072442a18724d828d";
+        const PADDED: &str =
+            "151ea753e0cdc562ce549062024c4b8f326cc8caf60ad69856d0355af9b5d737";
+        let pkg = Path::new("/boot/xen-4.20-amd64.efi");
+        if !pkg.exists() {
+            return; // honest on another machine
+        }
+        let bytes = fs::read(pkg).unwrap();
+        assert_eq!(bytes.len(), 24_358_067, "different Xen build; digests will differ");
+        assert_eq!(authenticode_digest(&bytes, bytes.len()).unwrap(), UNPADDED);
+        assert_eq!(authenticode_digest(&bytes, 24_358_072).unwrap(), PADDED);
+    }
+
+    /// The padding must be DERIVED, never presumed. A signed artifact states
+    /// its own logical length, so an sbsign that padded to 16 bytes instead
+    /// of 8 must still verify — hardcoding the alignment would reproduce this
+    /// module's original defect, a false positive that fires forever.
+    #[test]
+    fn the_logical_length_comes_from_the_artifact_not_an_assumption() {
+        let mut signed = pe(16, 0x40, 0x20b);
+        signed.extend_from_slice(&[0u8; 0x40]); // the "certificate table"
+        assert_eq!(logical_len_of(&signed).unwrap(), signed.len() - 0x40);
+
+        // Same headers, no cert table: logical length is the whole file.
+        let unsigned = pe(16, 0, 0x20b);
+        assert_eq!(logical_len_of(&unsigned).unwrap(), unsigned.len());
+    }
+
+    /// Digesting must ignore precisely the two fields signing rewrites, and
+    /// nothing else. Perturb CheckSum and the cert-table directory entry:
+    /// digest unchanged. Perturb a payload byte: digest changes.
+    #[test]
+    fn the_digest_ignores_only_what_signing_rewrites() {
+        let base = pe(16, 0, 0x20b);
+        let n = base.len();
+        let d0 = authenticode_digest(&base, n).unwrap();
+
+        let opt_off = 0x80 + 4 + 20;
+        let mut ck = base.clone();
+        ck[opt_off + OPT_CHECKSUM] ^= 0xff;
+        assert_eq!(authenticode_digest(&ck, n).unwrap(), d0, "CheckSum must be excluded");
+
+        let dd_start = opt_off + DD_START_PE32PLUS;
+        let mut sec = base.clone();
+        sec[dd_start + DD_SECURITY * 8 + 4] ^= 0xff;
+        assert_eq!(
+            authenticode_digest(&sec, n).unwrap(),
+            d0,
+            "the cert-table directory entry must be excluded"
+        );
+
+        let mut payload = base.clone();
+        let last = payload.len() - 1;
+        payload[last] ^= 0xff;
+        assert_ne!(
+            authenticode_digest(&payload, n).unwrap(),
+            d0,
+            "a payload byte MUST change the digest -- otherwise this detects nothing"
+        );
+    }
+
     /// THE GUARD. Exactly one variant of each enum may mean "I could not
     /// look". If someone adds a variant, this fails until they classify it —
     /// which is the whole discipline: an absence on a lifted machine is a
@@ -413,9 +624,8 @@ mod tests {
 
         let prov = [
             Provenance::Current,
-            Provenance::Diverged { recorded: String::new(), current: String::new() },
+            Provenance::Diverged { artifact: String::new(), source: String::new() },
             Provenance::SourceMissing,
-            Provenance::NoRecord,
             Provenance::Unreadable(String::new()),
         ];
         assert_eq!(prov.iter().filter(|p| !p.is_finding()).count(), 1);
@@ -435,66 +645,97 @@ mod tests {
         assert!(ProvenanceRecord::parse("# just a comment\nsource_path=/x\n").is_err());
     }
 
-    /// THE REGRESSION THAT MOTIVATED THE WHOLE TYPE: signing changes the
-    /// bytes, so a byte comparison would report divergence forever. Recorded
-    /// provenance must survive the artifact being signed AND renamed.
+    /// What `sbsign` does, reduced to the two parts that matter here: pad to
+    /// 8-byte alignment, then append a certificate table and record its size.
+    /// `extra` perturbs the payload, to build an artifact that is NOT a signed
+    /// copy of the source.
+    fn sign_like_sbsign(source: &[u8], cert: usize, extra: u8) -> Vec<u8> {
+        let mut b = source.to_vec();
+        if extra != 0 {
+            *b.last_mut().unwrap() ^= extra;
+        }
+        while b.len() % 8 != 0 {
+            b.push(0);
+        }
+        let opt_off = 0x80 + 4 + 20;
+        let dd_start = opt_off + DD_START_PE32PLUS;
+        let e = dd_start + DD_SECURITY * 8;
+        let at = b.len() as u32;
+        b[e..e + 4].copy_from_slice(&at.to_le_bytes());
+        b[e + 4..e + 8].copy_from_slice(&(cert as u32).to_le_bytes());
+        b.extend(std::iter::repeat(0xab).take(cert));
+        b
+    }
+
+    /// THE REGRESSION THAT MOTIVATED THE WHOLE MODULE, now proved against the
+    /// digest detector rather than a recorded hash: signing changes the bytes
+    /// AND the artifact gets renamed, and the verdict must survive both with
+    /// no metadata whatsoever.
     #[test]
-    fn provenance_survives_signing_and_renaming_the_artifact() {
+    fn the_digest_detector_survives_signing_and_renaming_with_no_metadata() {
         let d = tempfile::tempdir().unwrap();
-        let source = write(&d.path(), "xen-4.20-amd64.efi", &pe(16, 0, 0x20b));
-        let recorded = sha256_file(&source).unwrap();
+        // A source whose length is deliberately NOT 8-aligned, so the padding
+        // path is actually exercised.
+        let mut src_bytes = pe(16, 0, 0x20b);
+        src_bytes.push(0x5a);
+        let source = write(&d.path(), "xen-4.20-amd64.efi", &src_bytes);
+        let artifact = write(
+            &d.path(),
+            "grubx64.efi",
+            &sign_like_sbsign(&src_bytes, 0x40, 0),
+        );
 
-        // The artifact as the shim chain will actually have it: signed (so a
-        // different Certificate Table size, hence different bytes) and
-        // renamed to the name shim looks for.
-        let artifact = write(&d.path(), "grubx64.efi", &pe(16, 0x800, 0x20b));
-        fs::write(
-            d.path().join("grubx64.efi.provenance"),
-            ProvenanceRecord {
-                source_sha256: recorded,
-                source_path: source.display().to_string(),
-            }
-            .render(),
-        )
-        .unwrap();
-
+        assert_ne!(src_bytes.len() % 8, 0, "the padding path must be exercised");
         assert_ne!(
             fs::read(&artifact).unwrap(),
             fs::read(&source).unwrap(),
             "a signed artifact must differ from its source -- if these were \
-             equal the byte comparison would look fine and this test would \
+             equal a byte comparison would look fine and this test would \
              prove nothing"
         );
         assert!(signature_state(&artifact).is_signed());
+        // No .provenance file exists anywhere in this test, on purpose.
         assert_eq!(provenance_state(&artifact, &source), Provenance::Current);
     }
 
     #[test]
     fn a_moved_package_reads_as_diverged() {
         let d = tempfile::tempdir().unwrap();
-        let source = write(&d.path(), "xen.efi", &pe(16, 0, 0x20b));
-        let artifact = write(&d.path(), "grubx64.efi", &pe(16, 0x800, 0x20b));
-        fs::write(
-            d.path().join("grubx64.efi.provenance"),
-            ProvenanceRecord {
-                source_sha256: "0".repeat(64),
-                source_path: source.display().to_string(),
-            }
-            .render(),
-        )
-        .unwrap();
+        let src_bytes = pe(16, 0, 0x20b);
+        let source = write(&d.path(), "xen.efi", &src_bytes);
+        // Signed from a DIFFERENT payload than the source now holds.
+        let artifact = write(
+            &d.path(),
+            "grubx64.efi",
+            &sign_like_sbsign(&src_bytes, 0x40, 0xff),
+        );
         assert!(matches!(
             provenance_state(&artifact, &source),
             Provenance::Diverged { .. }
         ));
     }
 
+    /// A missing provenance record must NOT change the verdict, because the
+    /// detector never reads one. This is the whole reason the recorded-hash
+    /// design was replaced: it made correctness depend on two files moving in
+    /// lockstep, which is the failure being fixed.
     #[test]
-    fn no_record_beside_the_artifact_is_its_own_state() {
+    fn a_missing_provenance_record_does_not_affect_the_verdict() {
         let d = tempfile::tempdir().unwrap();
-        let source = write(&d.path(), "xen.efi", &pe(16, 0, 0x20b));
-        let artifact = write(&d.path(), "grubx64.efi", &pe(16, 0x800, 0x20b));
-        assert_eq!(provenance_state(&artifact, &source), Provenance::NoRecord);
+        let src_bytes = pe(16, 0, 0x20b);
+        let source = write(&d.path(), "xen.efi", &src_bytes);
+        let artifact = write(
+            &d.path(),
+            "grubx64.efi",
+            &sign_like_sbsign(&src_bytes, 0x40, 0),
+        );
+        assert_eq!(provenance_state(&artifact, &source), Provenance::Current);
+
+        // And a CORRUPT record must not either -- an explainer that lies
+        // cannot be allowed to change an answer it does not participate in.
+        fs::write(d.path().join("grubx64.efi.provenance"), "source_sha256=lies\n")
+            .unwrap();
+        assert_eq!(provenance_state(&artifact, &source), Provenance::Current);
     }
 
     #[test]

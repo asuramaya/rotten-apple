@@ -32,8 +32,28 @@
 use std::path::{Path, PathBuf};
 
 use crate::authenticode::{
-    provenance_state, signature_state, Provenance, SignatureState,
+    provenance_state, signature_state, Provenance, ProvenanceRecord, SignatureState,
 };
+
+/// The provenance record's human-facing half, if one is there.
+///
+/// EXPLAINER ONLY, and the distinction is load-bearing: the verdict above is
+/// decided entirely by Authenticode digests, so a missing or corrupt record
+/// changes the WORDS and never the ANSWER. That is why an absent record is
+/// not reported as a finding — under the digest detector, drift is still
+/// perfectly detectable without it. An earlier revision of this file DID
+/// report it as a finding ("drift cannot be detected for it at all"), which
+/// was true of the recorded-hash design and became false the moment the
+/// detector stopped reading it.
+fn provenance_note(artifact: &Path) -> Option<String> {
+    let name = artifact.file_name()?.to_str()?;
+    let text = std::fs::read_to_string(
+        artifact.with_file_name(format!("{name}{}", ProvenanceRecord::SUFFIX)),
+    )
+    .ok()?;
+    let rec = ProvenanceRecord::parse(&text).ok()?;
+    (!rec.source_path.is_empty()).then_some(rec.source_path)
+}
 
 /// Where the lift writes the hypervisor today.
 pub const ESP_ARTIFACT_NATIVE: &str = "EFI/xen/xen.efi";
@@ -174,23 +194,27 @@ pub fn check(esp_mount: &Path, boot_dir: &Path) -> BootCheck {
         None => Provenance::SourceMissing,
     };
     out.lines.push(match &prov {
-        Provenance::Current => "CURRENT: the package hypervisor still hashes \
-             to what was recorded when this artifact was signed. A reseal \
-             would copy an identical binary."
+        Provenance::Current => "CURRENT: the ESP artifact and the package \
+             hypervisor have the same Authenticode digest, so the ESP holds a \
+             copy of this exact binary. A reseal would copy an identical one."
             .to_string(),
-        Provenance::Diverged { recorded, current } => {
+        Provenance::Diverged { artifact: a, source: s } => {
             out.severity = out.severity.max(Severity::Warn);
             format!(
-                "DIVERGED — THIS IS THE QUIET ONE. The package hypervisor has \
-                 moved since this artifact was signed (recorded {}…, now \
-                 {}…). What boots today is FINE and keeps booting; the \
-                 machine is simply running an older hypervisor than anyone \
-                 thinks. The damage lands at THE NEXT LIFT OR RESEAL, when \
-                 the new unsigned binary is copied over the signed one and \
-                 the entry stops booting. Re-sign as part of the next seal, \
-                 or hold the Xen package.",
-                &recorded[..recorded.len().min(12)],
-                &current[..current.len().min(12)],
+                "DIVERGED — THIS IS THE QUIET ONE. The ESP artifact is not a \
+                 signed copy of the current package hypervisor (artifact {}…, \
+                 package {}…). What boots today is FINE and keeps booting; \
+                 the machine is simply running an older hypervisor than \
+                 anyone thinks. The damage lands at THE NEXT LIFT OR RESEAL, \
+                 when the new unsigned binary is copied over the signed one \
+                 and the entry stops booting. Re-sign as part of the next \
+                 seal, or hold the Xen package.{}",
+                &a[..a.len().min(12)],
+                &s[..s.len().min(12)],
+                match provenance_note(&artifact) {
+                    Some(n) => format!(" Recorded as built from: {n}."),
+                    None => String::new(),
+                }
             )
         }
         Provenance::SourceMissing => {
@@ -200,17 +224,6 @@ pub fn check(esp_mount: &Path, boot_dir: &Path) -> BootCheck {
                  not an inability: nothing can be resealed from a source that \
                  is not there.",
                 boot_dir.display()
-            )
-        }
-        Provenance::NoRecord => {
-            out.severity = out.severity.max(Severity::Warn);
-            format!(
-                "NO PROVENANCE RECORD beside {}: it was written by something \
-                 that did not record what it was made from, so drift cannot \
-                 be detected for it at all. Expected for any artifact \
-                 predating this check — re-seal to establish one. A finding, \
-                 not an inability.",
-                artifact.display()
             )
         }
         Provenance::Unreadable(why) => {
@@ -229,6 +242,33 @@ mod tests {
     use super::*;
     use crate::authenticode::{sha256_file, ProvenanceRecord};
     use std::fs;
+
+    /// What `sbsign` does to `source`: pad to 8-byte alignment, append a
+    /// certificate table, record its size. `perturb` makes the result NOT a
+    /// signed copy of `source`.
+    ///
+    /// Fixtures must build the artifact FROM the source rather than declaring
+    /// a signature size out of thin air — an earlier revision of these tests
+    /// wrote `pe(0x800)` with no certificate bytes behind it, so the artifact
+    /// claimed 2KB of signature it did not have and its logical length came
+    /// out nonsensical. The check correctly reported "could not look" and the
+    /// tests were wrong, not the code.
+    fn signed_from(source: &[u8], perturb: bool) -> Vec<u8> {
+        let mut b = source.to_vec();
+        if perturb {
+            *b.last_mut().unwrap() ^= 0xff;
+        }
+        while b.len() % 8 != 0 {
+            b.push(0);
+        }
+        let dd_start = 0x80 + 4 + 20 + 112;
+        let e = dd_start + 4 * 8;
+        let at = b.len() as u32;
+        b[e..e + 4].copy_from_slice(&at.to_le_bytes());
+        b[e + 4..e + 8].copy_from_slice(&0x40u32.to_le_bytes());
+        b.extend(std::iter::repeat(0xab).take(0x40));
+        b
+    }
 
     /// A PE32+ whose Certificate Table size is `cert`.
     fn pe(cert: u32) -> Vec<u8> {
@@ -295,8 +335,11 @@ mod tests {
     fn signed_but_diverged_is_a_warning_not_a_green_light() {
         let h = host();
         let artifact = h.esp.join(ESP_ARTIFACT_NATIVE);
-        fs::write(&artifact, pe(0x800)).unwrap();
-        fs::write(h.boot.join("xen-4.20-amd64.efi"), pe(0)).unwrap();
+        let src = pe(0);
+        fs::write(&artifact, signed_from(&src, true)).unwrap();
+        fs::write(h.boot.join("xen-4.20-amd64.efi"), &src).unwrap();
+        // The record is the EXPLAINER; it names the package for the sentence
+        // and takes no part in the verdict.
         fs::write(
             artifact.with_file_name("xen.efi.provenance"),
             ProvenanceRecord {
@@ -315,6 +358,24 @@ mod tests {
             "signature-only would have said Ok here -- that is the bug"
         );
         assert!(v.lines.iter().any(|l| l.contains("NEXT LIFT OR RESEAL")));
+        assert!(
+            v.lines.iter().any(|l| l.contains("Recorded as built from")),
+            "the explainer should reach the sentence when it exists"
+        );
+    }
+
+    /// The verdict must be identical with the explainer absent — otherwise the
+    /// detector is secretly reading metadata again.
+    #[test]
+    fn the_verdict_is_the_same_with_no_provenance_record_at_all() {
+        let h = host();
+        let src = pe(0);
+        fs::write(h.esp.join(ESP_ARTIFACT_NATIVE), signed_from(&src, true)).unwrap();
+        fs::write(h.boot.join("xen-4.20-amd64.efi"), &src).unwrap();
+        let v = check(&h.esp, &h.boot);
+        assert!(matches!(v.provenance, Some(Provenance::Diverged { .. })));
+        assert_eq!(v.severity, Severity::Warn);
+        assert!(!v.lines.iter().any(|l| l.contains("Recorded as built from")));
     }
 
     #[test]
@@ -322,17 +383,9 @@ mod tests {
         let h = host();
         let artifact = h.esp.join(ESP_ARTIFACT_NATIVE);
         let source = h.boot.join("xen-4.20-amd64.efi");
-        fs::write(&artifact, pe(0x800)).unwrap();
-        fs::write(&source, pe(0)).unwrap();
-        fs::write(
-            artifact.with_file_name("xen.efi.provenance"),
-            ProvenanceRecord {
-                source_sha256: sha256_file(&source).unwrap(),
-                source_path: source.display().to_string(),
-            }
-            .render(),
-        )
-        .unwrap();
+        let src = pe(0);
+        fs::write(&artifact, signed_from(&src, false)).unwrap();
+        fs::write(&source, &src).unwrap();
         assert_eq!(check(&h.esp, &h.boot).severity, Severity::Ok);
     }
 
@@ -342,9 +395,10 @@ mod tests {
     fn the_shim_layout_is_found_and_preferred_over_the_native_one() {
         let h = host();
         fs::create_dir_all(h.esp.join("EFI/rotten-apple")).unwrap();
-        fs::write(h.esp.join(ESP_ARTIFACT_SHIM), pe(0x800)).unwrap();
-        fs::write(h.esp.join(ESP_ARTIFACT_NATIVE), pe(0)).unwrap();
-        fs::write(h.boot.join("xen-4.20-amd64.efi"), pe(0)).unwrap();
+        let src = pe(0);
+        fs::write(h.esp.join(ESP_ARTIFACT_SHIM), signed_from(&src, false)).unwrap();
+        fs::write(h.esp.join(ESP_ARTIFACT_NATIVE), &src).unwrap();
+        fs::write(h.boot.join("xen-4.20-amd64.efi"), &src).unwrap();
         let v = check(&h.esp, &h.boot);
         assert_eq!(v.artifact, Some(h.esp.join(ESP_ARTIFACT_SHIM)));
         assert_eq!(v.signature, Some(SignatureState::Signed));
@@ -367,7 +421,7 @@ mod tests {
     #[test]
     fn no_package_hypervisor_is_a_finding_not_an_inability() {
         let h = host();
-        fs::write(h.esp.join(ESP_ARTIFACT_NATIVE), pe(0x800)).unwrap();
+        fs::write(h.esp.join(ESP_ARTIFACT_NATIVE), signed_from(&pe(0), false)).unwrap();
         let v = check(&h.esp, &h.boot);
         assert!(matches!(v.provenance, Some(Provenance::SourceMissing)));
         assert_eq!(v.severity, Severity::Warn);

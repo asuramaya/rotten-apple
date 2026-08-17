@@ -62,12 +62,28 @@ const STATE_PATH: &str = "/var/lib/rotten-apple/boot-mode-state.toml";
 /// that symlink with the /dev/null mask-link. Masking the concrete unit
 /// achieves the same effect and works cleanly. The alias stays in the
 /// list as a final fallback for distros where it's a regular unit.
+/// A BELT, not the mechanism. `detect_display_manager` asks systemd for the
+/// canonical unit first, which is what actually covers unknown display
+/// managers; this list only matters when a host has a DM installed that is
+/// not linked as `display-manager.service`.
+///
+/// It is still worth widening, because an exact-name allowlist of things
+/// that ship in variants is one of the two recurring defect shapes in this
+/// codebase (the other being an `Option` where a precondition was meant).
+/// `greetd`, `xdm`, `nodm`, `slim` and `wdm` are all in Ubuntu's own
+/// archive and were all missing; `greetd` is the standard choice for
+/// Wayland/sway/Regolith.
 const KNOWN_DMS: &[&str] = &[
     "gdm3.service",
     "gdm.service",
     "lightdm.service",
     "sddm.service",
     "lxdm.service",
+    "greetd.service",
+    "xdm.service",
+    "nodm.service",
+    "slim.service",
+    "wdm.service",
     "display-manager.service",
 ];
 
@@ -213,9 +229,29 @@ fn current_boot_mode_at(override_path: &Path) -> BootMode {
 /// Returns the name we masked (or None if none of them exist). Dry-run
 /// prints what it would do without invoking systemctl.
 fn mask_display_manager(dry_run: bool) -> Result<Option<String>> {
-    let Some(name) = detect_display_manager() else {
-        eprintln!("    [boot-mode] no known display manager found — nothing to mask");
-        return Ok(None);
+    let name = match detect_display_manager() {
+        DisplayManager::Found(name) => name,
+        DisplayManager::None => {
+            eprintln!(
+                "    [boot-mode] systemd reports no display manager on this host — nothing to mask"
+            );
+            return Ok(None);
+        }
+        // REFUSE rather than proceed. Reporting success here is what made
+        // this a silent failure: enable_cockpit_boot would print SUCCESS,
+        // and on the next boot the display manager would start anyway and
+        // fight the cockpit for tty1. A precondition we could not verify
+        // stops the operation; it does not get assumed away.
+        DisplayManager::Undetermined(why) => {
+            return Err(LiftError::Command {
+                step: "boot-mode mask DM",
+                detail: format!(
+                    "could not determine this host's display manager, so refusing to \
+                     claim it was masked: {why}. Masking nothing here would let the \
+                     display manager start on the next boot and contend for tty1."
+                ),
+            });
+        }
     };
     if dry_run {
         eprintln!("    [boot-mode] would: systemctl mask {name}");
@@ -254,17 +290,110 @@ fn unmask_display_manager(name: &str, dry_run: bool) {
     }
 }
 
-/// Probe systemctl for each DM name; first one that returns a clean
-/// `cat` exit is the one we'll mask. `cat` is cheap and doesn't require
-/// the unit to be active or enabled.
-fn detect_display_manager() -> Option<String> {
-    for name in KNOWN_DMS {
-        let out = Command::new("systemctl").args(["cat", name]).output().ok()?;
-        if out.status.success() {
-            return Some((*name).to_string());
+/// What we learned when we went looking for this host's display manager.
+///
+/// The three arms exist because the old signature — `Option<String>` —
+/// could not tell "this host has no display manager" apart from "we could
+/// not ask systemctl", and the caller printed the first while meaning
+/// either. That is ruling `60bc15db`'s shape: a failure to determine,
+/// rendered as a determination. Here the difference is a variant the
+/// caller must handle, so the confusion is unrepresentable rather than
+/// merely discouraged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayManager {
+    /// The unit to mask — systemd's CANONICAL name wherever systemd would
+    /// tell us, never an alias. See `detect_display_manager`.
+    Found(String),
+    /// systemd answered, and this host genuinely has no display manager
+    /// (a server install, or a desktop started some other way).
+    None,
+    /// We could NOT find out. Never collapse this into `None`: masking
+    /// nothing because we failed to ask means the display manager starts
+    /// on the next boot and fights the cockpit for tty1.
+    Undetermined(String),
+}
+
+/// Identify this host's display manager by DERIVING it, rather than
+/// guessing from a list of names we happen to know.
+///
+/// Step 1 is the one that kills the class:
+///
+/// 1. **Ask systemd for the canonical unit** behind
+///    `display-manager.service`. That works for display managers nobody
+///    here has heard of, which is the whole point — `KNOWN_DMS` below was
+///    missing `greetd`, `xdm`, `nodm`, `slim` and `wdm`, every one of them
+///    in Ubuntu's own archive, and `greetd` is the standard choice for
+///    Wayland/sway/Regolith, i.e. precisely the stranger we claim to
+///    support.
+///
+///    It must be `systemctl show -p Id`, NOT a `readlink`. Measured on
+///    this host: `display-manager.service` is a symlink to
+///    `gdm3.service`, which is ITSELF a symlink to `gdm.service`. So
+///    `readlink` yields the alias `gdm3.service`, and `readlink -f` yields
+///    `gdm.service` only by accident of filesystem layout, whereas
+///    `systemctl show -p Id` reports `gdm.service` because systemd is the
+///    thing that actually resolves aliases. Masking an alias is not
+///    reliably the same act as masking the unit systemd schedules.
+///
+///    (`key_bridge.rs` reads the same symlink and is CORRECT to: it wants
+///    candidate PAM file names, where trying several is right. "Try
+///    several" is wrong here, because guessing wrong fails silently to
+///    stop the desktop.)
+///
+/// 2. Only if systemd has no `display-manager.service`, fall back to
+///    probing `KNOWN_DMS` — a host can have a DM installed but not linked
+///    as the default.
+fn detect_display_manager() -> DisplayManager {
+    // Step 1 — systemd's own answer, alias-resolved.
+    match Command::new("systemctl")
+        .args(["show", "-p", "Id", "--value", "display-manager.service"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            // systemd prints an empty Id for a unit it does not know, and
+            // echoes the queried name when nothing resolves it.
+            if !id.is_empty() && id != "display-manager.service" {
+                return DisplayManager::Found(id);
+            }
+        }
+        Ok(_) => { /* no display-manager.service here — try the belt */ }
+        Err(e) => {
+            // Could not run systemctl at all. Do NOT fall through: if
+            // systemctl cannot be spawned, the probe below cannot work
+            // either, and answering "no display manager" would be a
+            // fabrication rather than a finding.
+            return DisplayManager::Undetermined(format!("spawn systemctl show: {e}"));
         }
     }
-    None
+
+    // Step 2 — the belt. Concrete names first: `systemctl mask` refuses to
+    // overwrite the `display-manager.service` symlink with its /dev/null
+    // mask-link, so masking the concrete unit is what actually works. The
+    // alias stays last, for distros where it is a regular unit.
+    let mut spawn_failures = Vec::new();
+    for name in KNOWN_DMS {
+        match Command::new("systemctl").args(["cat", name]).output() {
+            Ok(out) if out.status.success() => return DisplayManager::Found((*name).to_string()),
+            // Unit does not exist here. That IS an answer — keep looking.
+            Ok(_) => {}
+            // A spawn failure is not an answer about this unit. The `?`
+            // that used to be on this line abandoned every remaining
+            // candidate AND reported the host as having no display
+            // manager at all.
+            Err(e) => spawn_failures.push(format!("{name}: {e}")),
+        }
+    }
+
+    if !spawn_failures.is_empty() {
+        return DisplayManager::Undetermined(format!(
+            "systemctl could not be run for {} of {} candidates: {}",
+            spawn_failures.len(),
+            KNOWN_DMS.len(),
+            spawn_failures.join("; "),
+        ));
+    }
+    DisplayManager::None
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +673,44 @@ mod tests {
         // these labels — keep them pinned.
         assert_eq!(BootMode::Desktop.label(), "Desktop");
         assert_eq!(BootMode::Cockpit.label(), "Cockpit");
+    }
+
+    /// The belt must keep covering the display managers Ubuntu actually
+    /// ships. This is a regression guard, not decoration: the list stood at
+    /// six entries and was missing five real ones, so `enable_cockpit_boot`
+    /// reported SUCCESS on a greetd host while leaving the display manager
+    /// free to start and contend for tty1 on the next boot.
+    #[test]
+    fn known_dms_covers_the_display_managers_ubuntu_actually_ships() {
+        for dm in ["greetd", "xdm", "nodm", "slim", "wdm"] {
+            assert!(
+                KNOWN_DMS.contains(&format!("{dm}.service").as_str()),
+                "{dm}.service is in Ubuntu's archive and must stay in the belt; \
+                 greetd in particular is the standard choice for Wayland/sway/Regolith"
+            );
+        }
+        // The alias must remain LAST: `systemctl mask` refuses to overwrite
+        // the display-manager.service symlink, so concrete units have to be
+        // tried first or masking silently does nothing.
+        assert_eq!(
+            KNOWN_DMS.last(),
+            Some(&"display-manager.service"),
+            "the alias is a final fallback, never a first choice"
+        );
+    }
+
+    /// `Undetermined` must not be spellable as `None`. If someone ever
+    /// collapses these two arms back into an `Option`, this test is the
+    /// thing that objects — the whole defect was that "we could not ask"
+    /// and "there is nothing there" rendered identically to the caller.
+    #[test]
+    fn a_failure_to_determine_is_not_a_determination() {
+        let undetermined = DisplayManager::Undetermined("systemctl missing".into());
+        assert_ne!(undetermined, DisplayManager::None);
+        assert!(
+            !matches!(undetermined, DisplayManager::Found(_)),
+            "an undetermined probe must never present as a found unit"
+        );
     }
 
     #[test]

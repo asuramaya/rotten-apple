@@ -141,6 +141,26 @@ enum Commands {
     /// Lift-specific probes: partition layout, LUKS, IOMMU groups, GRUB.
     LiftReadiness,
 
+    /// Will the hypervisor on the ESP still boot, and is it still the one we
+    /// signed? Read-only, no root, runs identically here and inside dom0.
+    ///
+    /// Answers TWO questions, because a signature-only check reports green
+    /// while the machine runs a stale hypervisor with a reseal primed to
+    /// break it: (1) is the ESP artifact signed, (2) has the package binary
+    /// moved since that artifact was signed.
+    ///
+    /// Exit codes keep findings and inabilities apart: 0 clean, 1 a finding
+    /// about the machine, 2 something we could not establish. A caller must
+    /// never read 2 as "fine" or as "broken".
+    CheckBoot {
+        /// ESP mount point (default: /boot/efi).
+        #[arg(long, value_name = "PATH")]
+        esp: Option<PathBuf>,
+        /// Where the hypervisor package lives (default: /boot).
+        #[arg(long, value_name = "PATH")]
+        boot: Option<PathBuf>,
+    },
+
     /// Print what `lift` WOULD do on this host, without touching anything.
     /// Reads /proc/self/mountinfo, /dev/disk/by-uuid, and the host's
     /// running kernel to fill in the install plan, then renders it.
@@ -632,6 +652,7 @@ fn main() -> ExitCode {
         Commands::NodeInfo { key_path, node_id_path, full_pubkey } =>
             cmd_node_info(key_path, node_id_path, full_pubkey),
         Commands::LiftReadiness => cmd_lift_readiness(),
+        Commands::CheckBoot { esp, boot } => cmd_check_boot(esp, boot),
         Commands::PlanLift => cmd_plan_lift(),
         Commands::Lift { execute, grub_only, emit_init } => match emit_init {
             Some(path) => cmd_emit_init(&path),
@@ -1250,6 +1271,50 @@ fn cmd_node_info(
         println!("  # pubkey  = \"<re-run with --full-pubkey to print>\"");
     }
     ExitCode::SUCCESS
+}
+
+/// The on-demand boot-signature verdict.
+///
+/// The FIRST surface for this measurement, and deliberately a command rather
+/// than a nag or an apt hook (Alfred's shape, msg 5138): a command needs no
+/// authorization, ships in the repo half we already own, and cannot suffer
+/// alert fatigue because it only speaks when asked. Its one honest gap — it
+/// cannot catch the case where nobody thinks to ask before a reseal — is what
+/// the seal-path refusal and the apt hook are for. Those are now improvements
+/// on a working instrument rather than preconditions for having one.
+fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
+    use rotten_apple_signing::bootcheck::{check, Severity};
+
+    let esp = esp.unwrap_or_else(|| PathBuf::from("/boot/efi"));
+    let boot = boot.unwrap_or_else(|| PathBuf::from("/boot"));
+    let v = check(&esp, &boot);
+
+    println!(
+        "rotten-apple v{} — boot signature + drift\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for line in &v.lines {
+        println!("  {line}\n");
+    }
+    println!(
+        "verdict: {}",
+        match v.severity {
+            Severity::Ok => "OK — signed, and still the binary it was signed from.",
+            Severity::Unknown =>
+                "COULD NOT ESTABLISH — read the lines above. This is NOT \
+                 'fine' and NOT 'broken'.",
+            Severity::Warn => "FINDING — boots today, needs attention before the next reseal.",
+            Severity::Refuse => "FINDING — this will not boot under Secure Boot.",
+        }
+    );
+    match v.severity {
+        Severity::Ok => ExitCode::SUCCESS,
+        // Findings and inabilities get DIFFERENT codes on purpose: a caller
+        // that cannot tell them apart will eventually treat one as the other,
+        // which is the whole defect this check exists to avoid.
+        Severity::Warn | Severity::Refuse => ExitCode::from(1),
+        Severity::Unknown => ExitCode::from(2),
+    }
 }
 
 fn cmd_lift_readiness() -> ExitCode {

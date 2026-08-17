@@ -40,6 +40,11 @@
 /// pure-Rust verifier that runs identically on the build box and inside
 /// dropbear-only dom0. No key material and no code path is shared.
 pub mod authenticode;
+/// The reportable verdict over [`authenticode`]'s two measurements — an
+/// ON-DEMAND check that needs no authorization and cannot suffer alert
+/// fatigue, built before any nag or apt hook precisely because those need
+/// permission and a surface and this needs neither.
+pub mod bootcheck;
 pub mod enroll;
 pub mod sign;
 pub mod sshsig;

@@ -208,11 +208,13 @@ impl Detection {
         //     "signature 1" (Microsoft UEFI CA) and grubx64.efi reports
         //     "signature 1" (Canonical). Ubuntu signs its shim chain and does
         //     NOT sign xen.efi.
-        //   * "MOK enrollment may be required" — cannot help. Enrolling a MOK
-        //     key makes firmware trust binaries SIGNED BY that key. An
+        //   * "MOK enrollment may be required" — cannot help BY ITSELF. An
         //     unsigned binary has no signature for any key to validate, so
-        //     enrolling keys forever changes nothing. The remedy named did
-        //     not address the failure it half-anticipated.
+        //     enrolling keys forever changes nothing while the binary stays
+        //     unsigned. The remedy named did not address the failure it
+        //     half-anticipated. (This bullet ALSO once said enrollment "makes
+        //     FIRMWARE trust" such binaries. It does not — MOK is shim's
+        //     store; see 2e61b6e3 and the remedy comment further down.)
         //
         // Deliberately a WARNING and not a blocker, and the reason is
         // evidence rather than caution: this machine has a recorded
@@ -257,29 +259,50 @@ impl Detection {
         //
         // BOTH HALVES ARE REQUIRED and both are measurable before any build:
         // Secure Boot enabled AND the hypervisor we would install carrying no
-        // signature table. Secure Boot alone must NOT block — a signed
-        // xen.efi, or an entry chained through the signed shim, is fine.
+        // signature table. Secure Boot alone must NOT block — a SIGNED
+        // xen.efi whose key firmware or shim trusts is fine.
         // `xen_efi_signed == Unknown` must not block either: that is our own
         // inability to check (no sbverify, no /boot/xen-*.efi), and refusing
         // on it would refuse hosts that are fine. The warning below still
         // fires in that case.
+        //
+        // THE REMEDY TEXT BELOW WAS WRONG ONCE AND THE ERROR IS INSTRUCTIVE.
+        // It listed THREE remedies, the third being "sign it" standalone, and
+        // it explained MOK by saying enrollment "makes FIRMWARE trust binaries
+        // signed by it". Both came from the same missing fact, found by Ptah
+        // (decision 2e61b6e3): MOK IS SHIM'S TRUST STORE, NOT THE FIRMWARE'S.
+        // Firmware consults `db` alone. Two consequences, and each kills one
+        // of the old standalone remedies:
+        //   * signing + MOK, loaded DIRECTLY by firmware  -> refused (no db entry)
+        //   * chaining an UNSIGNED xen.efi through shim    -> refused (shim
+        //     validates its own second stage; this shim carries MokList,
+        //     MokListX, MokListTrusted and eight embedded Canonical certs,
+        //     which is that trust store)
+        // So "chain through shim" and "MOK-sign it" are two halves of ONE
+        // remedy and were never independent. The conclusion held; the stated
+        // reason was false, which is the failure mode where a reader who
+        // trusts the reason picks a remedy that cannot work.
         if matches!(self.secure_boot, SecureBoot::Enabled) && self.xen_efi_signed == Tri::No {
             self.blockers.push(
                 "SECURE BOOT IS ON AND THE HYPERVISOR IS UNSIGNED: `sbverify \
                  --list` reports no signature table on /boot/xen-*.efi, so \
-                 firmware will refuse the ThinDom0 boot entry. Lifting would \
-                 build the whole image and write the ESP, and the entry still \
-                 would not boot. Ubuntu signs its shim chain but does NOT sign \
-                 xen.efi, and MOK enrollment cannot help — enrolling a key \
-                 makes firmware trust binaries SIGNED BY it, and an unsigned \
-                 binary has no signature to validate. Fix it one of three \
-                 ways, cheapest first: chain the entry through the signed \
-                 shim/GRUB instead of loading xen.efi directly; turn Secure \
-                 Boot off; or generate a key pair, `mokutil --import` it \
-                 (reboot plus an interactive password at the firmware's \
-                 MokManager screen), `sbsign` the binary, and re-sign after \
-                 EVERY Xen package update, because apt replaces it unsigned \
-                 and the lift copies it verbatim.".into());
+                 the ThinDom0 boot entry will be refused. Lifting would build \
+                 the whole image and write the ESP, and the entry still would \
+                 not boot. Ubuntu signs its shim chain but does NOT sign \
+                 xen.efi. THERE ARE EXACTLY TWO REMEDIES, and signing is not \
+                 one of them by itself: (1) turn Secure Boot off for that \
+                 boot; or (2) sign xen.efi with our own key AND enroll that \
+                 key with `mokutil --import` AND load it through Ubuntu's \
+                 signed shim — all three together, because MOK IS SHIM'S \
+                 TRUST STORE AND NOT THE FIRMWARE'S. Firmware verifies only \
+                 against `db` and knows nothing about MOK, so a MOK-signed \
+                 xen.efi that firmware loads DIRECTLY is still refused; and \
+                 shim validates whatever it loads as its second stage, so \
+                 chaining an UNSIGNED xen.efi through shim is refused too. \
+                 Remedy 2 costs a reboot with an interactive password at \
+                 MokManager, and a re-sign after EVERY Xen package update, \
+                 because apt replaces the binary unsigned and the lift copies \
+                 it verbatim.".into());
         }
         // Only when the blocker did NOT already say all this. A blocker
         // followed by a near-duplicate warning ending "you can ignore this"
@@ -297,10 +320,12 @@ impl Detection {
                       will be refused",
             };
             self.warnings.push(format!(
-                "Secure Boot is ENABLED, {signed}. Note that MOK enrollment does \
-                 not rescue an unsigned binary: enrolling a key makes firmware \
-                 trust things SIGNED BY it, and an unsigned binary has no \
-                 signature to validate. Keep the bare-metal entry visible."));
+                "Secure Boot is ENABLED, {signed}. Note that MOK enrollment alone \
+                 does not rescue an unsigned binary, and not for the reason it \
+                 looks like: MOK is SHIM'S trust store, not the firmware's. \
+                 Firmware verifies against `db` only, so signing plus MOK \
+                 enrollment only helps when shim is the thing that loads \
+                 xen.efi. Keep the bare-metal entry visible."));
         }
         if self.mem_total_kb > 0 && self.mem_total_kb < 16 * 1024 * 1024 {
             self.warnings.push(format!(

@@ -214,6 +214,25 @@ impl Detection {
         // given firmware+GRUB combination actually refuses it is NOT
         // established. Blocking would refuse a configuration that may work.
         // The warning states what is measured and lets the operator judge.
+        //
+        // THE REMEDY ORDER IS DELIBERATE AND WAS INITIALLY WRONG. Local
+        // signing was first, on the reasoning that this operator "already has
+        // MOK keys enrolled, so the machinery is there". Measured: there is
+        // exactly ONE enrolled MOK certificate and it is
+        // "CN=Canonical Ltd. Master Certificate Authority", self-signed
+        // (Issuer == Subject) — whose private key the operator obviously does
+        // not hold, so it can sign nothing. /var/lib/shim-signed/mok is
+        // EMPTY; /root/mok, /etc/ssl/mok and /var/lib/dkms do not exist.
+        // There is no local key pair on this machine at all.
+        //
+        // What made it look otherwise is worth keeping, because it is a clean
+        // conflation: nvidia's proprietary modules DO load under Secure Boot
+        // here with no local key, because `modinfo nvidia` reports
+        // "signer: Canonical Ltd. Kernel Module Signing" across four
+        // linux-modules-nvidia-* packages. So the evidence read as "this
+        // operator signs things locally" was actually "Canonical signs things
+        // for this operator". ENROLLED-KEY PRESENCE IS NOT SIGNING
+        // CAPABILITY.
         if matches!(self.secure_boot, SecureBoot::Enabled) {
             self.warnings.push(
                 "Secure Boot is ENABLED and Ubuntu's xen.efi is NOT signed \
@@ -225,11 +244,17 @@ impl Detection {
                  signature to validate. If your ThinDom0 entry has booted \
                  before on this firmware, that combination evidently permits \
                  it and you can ignore this. Otherwise the entry will be \
-                 refused, and the three real remedies are: sign xen.efi \
-                 yourself with an enrolled MOK key (`sbsign`), chain the boot \
-                 through the signed shim instead of loading xen.efi directly, \
-                 or turn Secure Boot off. Keep the bare-metal entry visible \
-                 either way.".into());
+                 refused, and the remedies in order of real cost are: (1) \
+                 chain the boot through the signed shim/GRUB instead of \
+                 loading xen.efi directly; (2) turn Secure Boot off for that \
+                 boot; (3) sign xen.efi yourself — which is LAST because it \
+                 needs a key pair you do not have yet, a `mokutil --import` \
+                 followed by a reboot and an interactive password at the \
+                 firmware's MokManager screen (so you must be physically \
+                 present), and then a re-sign after EVERY Xen package update, \
+                 because apt replaces /boot/xen-*.efi unsigned and the lift \
+                 copies it verbatim. Keep the bare-metal entry visible either \
+                 way.".into());
         }
         if self.mem_total_kb > 0 && self.mem_total_kb < 16 * 1024 * 1024 {
             self.warnings.push(format!(

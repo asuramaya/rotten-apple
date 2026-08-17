@@ -34,6 +34,53 @@ pub enum SecureBoot {
     Unknown,
 }
 
+/// A three-state probe result, because **`bool` is where this bug lives.**
+///
+/// This file already contained the proof, in `read_secure_boot`: same author,
+/// same helper, same failure mode — and it was correct, purely because its
+/// return type had a third state. A failed `mokutil` yields
+/// `SecureBoot::Unknown`, never `Disabled`, so a Secure-Boot-ON machine can
+/// never read as OFF and get built an image that cannot boot.
+///
+/// Its `bool`-returning neighbours in the same file were not correct, and not
+/// through carelessness: `-> bool` gives the author nowhere to put "I could
+/// not tell", so the `else` arm has to lie. Two of them did — a failed
+/// `lsmod` said "no NVIDIA driver", a failed `dpkg -l` said "Xen is not
+/// installed" (ruling `60bc15db`'s shape).
+///
+/// So the fix is the type, not the discipline. Reach for this whenever a
+/// probe can fail to answer, and never let `No` mean both "no" and "no idea".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tri {
+    Yes,
+    No,
+    /// We could not find out. NEVER treat this as `No`.
+    Unknown,
+}
+
+impl Tri {
+    /// True only when we affirmatively established the fact. `Unknown` is
+    /// deliberately not truthy — a caller that wants to act on uncertainty
+    /// has to say so out loud with `is_unknown`.
+    pub fn is_yes(self) -> bool {
+        self == Tri::Yes
+    }
+
+    pub fn is_unknown(self) -> bool {
+        self == Tri::Unknown
+    }
+}
+
+impl std::fmt::Display for Tri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Tri::Yes => "yes",
+            Tri::No => "no",
+            Tri::Unknown => "unknown",
+        })
+    }
+}
+
 impl std::fmt::Display for SecureBoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -57,8 +104,15 @@ pub struct Detection {
     pub has_intel_iommu: bool,
     pub has_amd_iommu: bool,
     pub iommu_in_cmdline: bool,
-    pub nvidia_proprietary: bool,
-    pub xen_already_installed: bool,
+    /// Is an NVIDIA display device physically present (PCI vendor 0x10de on
+    /// a class-0x03 device)? The HARDWARE fact, and the one the preflight
+    /// warning should key on — see `pci_has_nvidia_display`. This machine is
+    /// hybrid Intel + NVIDIA, which is why the distinction is not academic.
+    pub nvidia_present: Tri,
+    /// Is NVIDIA's proprietary module loaded right now? The DRIVER fact.
+    /// Refines the warning; does not gate it.
+    pub nvidia_proprietary: Tri,
+    pub xen_already_installed: Tri,
     pub running_under_xen: bool,
     pub grub_default_raw: Option<String>,
     pub boot_free_mb: u64,
@@ -86,6 +140,7 @@ impl Detection {
         let iommu_in_cmdline = cmdline.contains("intel_iommu=on")
             || cmdline.contains("amd_iommu=on")
             || cmdline.contains("iommu=pt");
+        let nvidia_present = pci_has_nvidia_display();
         let nvidia_proprietary = lsmod_has_nvidia();
         let xen_already_installed = dpkg_has_xen_hypervisor();
         let running_under_xen = Path::new("/proc/xen").is_dir() || cmdline.contains("xen");
@@ -98,7 +153,7 @@ impl Detection {
             distro_id, distro_version, kernel, arch,
             is_uefi, secure_boot, cpu_count, mem_total_kb,
             has_intel_iommu, has_amd_iommu, iommu_in_cmdline,
-            nvidia_proprietary, xen_already_installed, running_under_xen,
+            nvidia_present, nvidia_proprietary, xen_already_installed, running_under_xen,
             grub_default_raw, boot_free_mb, root_free_mb,
             initramfs_path, initramfs_size_mb,
             warnings: vec![], blockers: vec![],
@@ -131,16 +186,38 @@ impl Detection {
             self.warnings.push(format!(
                 "low RAM ({} MB); guests will be tight", self.mem_total_kb / 1024));
         }
-        if self.nvidia_proprietary {
-            self.warnings.push(
-                "NVIDIA proprietary driver loaded; dom0 + nvidia.ko can have \
-                 display issues — keep the bare-metal GRUB entry visible during \
-                 first lift".into());
+        // Keyed on the CARD, not the module. The old check fired only when
+        // `lsmod` showed nvidia loaded, which silently skipped the warning on
+        // a machine that has the card with the module not yet loaded — and
+        // that is exactly the machine that meets the problem later, in dom0,
+        // having never been warned.
+        if self.nvidia_present.is_yes() {
+            let driver = match self.nvidia_proprietary {
+                Tri::Yes => "the proprietary module is loaded now",
+                Tri::No => "the proprietary module is not loaded right now, but \
+                            dom0 may load it later",
+                Tri::Unknown => "could not determine whether the proprietary \
+                                 module is loaded",
+            };
+            self.warnings.push(format!(
+                "NVIDIA display device present ({driver}); dom0 + nvidia.ko can \
+                 have display issues — keep the bare-metal GRUB entry visible \
+                 during first lift"));
         }
-        if self.xen_already_installed && !self.running_under_xen {
+        if self.nvidia_present.is_unknown() {
+            self.warnings.push(
+                "could not enumerate PCI to check for an NVIDIA card; if this \
+                 machine has one, dom0 + nvidia.ko can break the display".into());
+        }
+        if self.xen_already_installed.is_yes() && !self.running_under_xen {
             self.warnings.push(
                 "Xen hypervisor packages already installed but not booted via \
                  Xen; lift will reuse them".into());
+        }
+        if self.xen_already_installed.is_unknown() {
+            self.warnings.push(
+                "could not run dpkg to check for Xen packages; the lift may try \
+                 to install what is already there".into());
         }
         if self.running_under_xen {
             self.blockers.push(
@@ -228,22 +305,75 @@ fn read_cpuinfo_contains(needle: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn lsmod_has_nvidia() -> bool {
-    let Some(out) = run_capture("lsmod", &[]) else { return false };
-    out.lines().any(|line| {
-        let mod_name = line.split_whitespace().next().unwrap_or("");
-        mod_name == "nvidia" || mod_name.starts_with("nvidia_")
-    })
+/// Is there an NVIDIA card in this machine — a HARDWARE question, answered
+/// from hardware.
+///
+/// `lsmod_has_nvidia` below answers a DRIVER question, and the two are not
+/// the same. A machine with an NVIDIA card running `nouveau`, or where the
+/// proprietary module has simply not loaded yet — post-install before
+/// reboot, a blacklist, a DKMS build that failed against a new kernel — has
+/// the card and no `nvidia` module. Asking `lsmod` about the hardware
+/// therefore answers "no card" about a machine that has one.
+///
+/// WHICH DIRECTION THE MISTAKE RUNS is what makes it matter. The preflight
+/// warning exists to say that dom0 plus `nvidia.ko` can break the display.
+/// If the module is not loaded at lift time no warning is emitted — and
+/// then dom0 loads it afterwards and the operator meets the problem having
+/// never been told. The durable risk is the CARD being present, not the
+/// module being loaded today.
+///
+/// PCI vendor `0x10de` on a class-0x03 (display) device is the truth, and it
+/// needs no subprocess: deriving beats probing, the same reason
+/// `boot_mode::detect_display_manager` asks systemd instead of guessing.
+fn pci_has_nvidia_display() -> Tri {
+    let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") else {
+        // Could not enumerate PCI at all. That is not "no card".
+        return Tri::Unknown;
+    };
+    let mut read_any_class = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(class) = fs::read_to_string(path.join("class")) else { continue };
+        read_any_class = true;
+        // class reads like "0x030000"; 0x03 is the display base class.
+        if !class.trim().starts_with("0x03") {
+            continue;
+        }
+        if let Ok(vendor) = fs::read_to_string(path.join("vendor")) {
+            if vendor.trim().eq_ignore_ascii_case("0x10de") {
+                return Tri::Yes;
+            }
+        }
+    }
+    // An unreadable PCI tree is not evidence of absence.
+    if read_any_class { Tri::No } else { Tri::Unknown }
 }
 
-fn dpkg_has_xen_hypervisor() -> bool {
-    let Some(out) = run_capture("dpkg", &["-l"]) else { return false };
+/// Is NVIDIA's PROPRIETARY module loaded right now — a driver question, and
+/// honestly three-state. `Unknown` when `lsmod` could not be run: this used
+/// to return `false` there, which renders as "open / not loaded" and is a
+/// claim we had not earned.
+fn lsmod_has_nvidia() -> Tri {
+    let Some(out) = run_capture("lsmod", &[]) else { return Tri::Unknown };
+    let loaded = out.lines().any(|line| {
+        let mod_name = line.split_whitespace().next().unwrap_or("");
+        mod_name == "nvidia" || mod_name.starts_with("nvidia_")
+    });
+    if loaded { Tri::Yes } else { Tri::No }
+}
+
+/// Are Xen hypervisor packages installed? `Unknown` when `dpkg -l` could not
+/// be run — previously `false`, i.e. "Xen is not installed", which would
+/// send the lift into an install attempt on no evidence at all.
+fn dpkg_has_xen_hypervisor() -> Tri {
+    let Some(out) = run_capture("dpkg", &["-l"]) else { return Tri::Unknown };
     // Match xen-system-* or xen-hypervisor-* (NOT grub-xen-* or libxen*).
-    out.lines().any(|line| {
+    let found = out.lines().any(|line| {
         if !line.starts_with("ii") { return false; }
         let pkg = line.split_whitespace().nth(1).unwrap_or("");
         pkg.starts_with("xen-system-") || pkg.starts_with("xen-hypervisor-")
-    })
+    });
+    if found { Tri::Yes } else { Tri::No }
 }
 
 fn read_grub_default() -> Option<String> {
@@ -356,8 +486,9 @@ mod tests {
             has_intel_iommu: true,
             has_amd_iommu: false,
             iommu_in_cmdline: true,
-            nvidia_proprietary: false,
-            xen_already_installed: false,
+            nvidia_present: Tri::No,
+            nvidia_proprietary: Tri::No,
+            xen_already_installed: Tri::No,
             running_under_xen: false,
             grub_default_raw: Some("0".into()),
             boot_free_mb: 1500,

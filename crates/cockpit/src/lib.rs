@@ -143,9 +143,15 @@ fn detect_app_mode(detection: &Detection) -> AppMode {
                 // We're under Xen but libxl broke; that's a real error,
                 // not a "not lifted yet" state.
                 AppMode::BackendError(e.to_string())
-            } else if detection.xen_already_installed {
+            } else if detection.xen_already_installed.is_yes() {
                 AppMode::AwaitingReboot
             } else {
+                // `is_yes()`, so `Tri::Unknown` lands HERE rather than in
+                // AwaitingReboot — and this is the safe side. PreLift offers
+                // the lift, which is idempotent (temp-dir staging, fixed GRUB
+                // filename, NVRAM dedup by label — audited). Telling the
+                // operator to reboot into a hypervisor we never confirmed is
+                // installed points them at a boot entry that may not exist.
                 AppMode::PreLift
             }
         }

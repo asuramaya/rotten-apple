@@ -1140,10 +1140,25 @@ fn cmd_detect() -> ExitCode {
     };
     println!("  iommu:            {} ({})", iommu,
              if d.iommu_in_cmdline { "enabled in cmdline" } else { "not in cmdline" });
-    println!("  nvidia driver:    {}",
-             if d.nvidia_proprietary { "proprietary" } else { "open / not loaded" });
-    println!("  xen hypervisor:   {}",
-             if d.xen_already_installed { "installed" } else { "absent" });
+    // Hardware and driver are reported SEPARATELY, and "unknown" is printed
+    // as unknown. The old single line said "open / not loaded" for three
+    // different situations — no card, card on nouveau, and `lsmod` unreadable
+    // — which is the whole reason the probe was wrong.
+    println!("  nvidia card:      {}", match d.nvidia_present {
+        rotten_apple_detect::Tri::Yes => "present",
+        rotten_apple_detect::Tri::No => "none",
+        rotten_apple_detect::Tri::Unknown => "unknown (could not enumerate PCI)",
+    });
+    println!("  nvidia driver:    {}", match d.nvidia_proprietary {
+        rotten_apple_detect::Tri::Yes => "proprietary module loaded",
+        rotten_apple_detect::Tri::No => "proprietary module not loaded",
+        rotten_apple_detect::Tri::Unknown => "unknown (could not run lsmod)",
+    });
+    println!("  xen hypervisor:   {}", match d.xen_already_installed {
+        rotten_apple_detect::Tri::Yes => "installed",
+        rotten_apple_detect::Tri::No => "absent",
+        rotten_apple_detect::Tri::Unknown => "unknown (could not run dpkg)",
+    });
     println!("  running under xen: {}",
              if d.running_under_xen { "yes" } else { "no" });
     println!("  GRUB_DEFAULT:     {}", d.grub_default_raw.as_deref().unwrap_or("(unset)"));

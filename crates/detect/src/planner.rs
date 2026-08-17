@@ -151,6 +151,7 @@ mod tests {
             nvidia_present: crate::Tri::No,
             nvidia_proprietary: crate::Tri::No,
             xen_already_installed: crate::Tri::No,
+            xen_efi_signed: crate::Tri::Unknown,
             running_under_xen: false,
             grub_default_raw: None,
             boot_free_mb: 1024,

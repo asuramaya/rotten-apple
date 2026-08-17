@@ -113,6 +113,10 @@ pub struct Detection {
     /// Refines the warning; does not gate it.
     pub nvidia_proprietary: Tri,
     pub xen_already_installed: Tri,
+    /// Does the xen.efi we would install carry a signature table? Paired with
+    /// `secure_boot` this is a pre-build BLOCKER: Secure Boot on plus an
+    /// unsigned hypervisor means the boot entry gets refused by firmware.
+    pub xen_efi_signed: Tri,
     pub running_under_xen: bool,
     pub grub_default_raw: Option<String>,
     pub boot_free_mb: u64,
@@ -143,6 +147,7 @@ impl Detection {
         let nvidia_present = pci_has_nvidia_display();
         let nvidia_proprietary = lsmod_has_nvidia();
         let xen_already_installed = dpkg_has_xen_hypervisor();
+        let xen_efi_signed = xen_efi_signed();
         let running_under_xen = Path::new("/proc/xen").is_dir() || cmdline.contains("xen");
         let grub_default_raw = read_grub_default();
         let boot_free_mb = df_free_mb("/boot");
@@ -153,7 +158,8 @@ impl Detection {
             distro_id, distro_version, kernel, arch,
             is_uefi, secure_boot, cpu_count, mem_total_kb,
             has_intel_iommu, has_amd_iommu, iommu_in_cmdline,
-            nvidia_present, nvidia_proprietary, xen_already_installed, running_under_xen,
+            nvidia_present, nvidia_proprietary, xen_already_installed, xen_efi_signed,
+            running_under_xen,
             grub_default_raw, boot_free_mb, root_free_mb,
             initramfs_path, initramfs_size_mb,
             warnings: vec![], blockers: vec![],
@@ -233,28 +239,68 @@ impl Detection {
         // operator signs things locally" was actually "Canonical signs things
         // for this operator". ENROLLED-KEY PRESENCE IS NOT SIGNING
         // CAPABILITY.
-        if matches!(self.secure_boot, SecureBoot::Enabled) {
-            self.warnings.push(
-                "Secure Boot is ENABLED and Ubuntu's xen.efi is NOT signed \
-                 (verify with `sbverify --list /boot/xen-*.efi` — it reports \
-                 \"No signature table present\", while shimx64.efi and \
-                 grubx64.efi on the same ESP report a signature). MOK \
-                 enrollment does NOT fix this: enrolling a key makes firmware \
-                 trust binaries signed by it, and an unsigned binary has no \
-                 signature to validate. If your ThinDom0 entry has booted \
-                 before on this firmware, that combination evidently permits \
-                 it and you can ignore this. Otherwise the entry will be \
-                 refused, and the remedies in order of real cost are: (1) \
-                 chain the boot through the signed shim/GRUB instead of \
-                 loading xen.efi directly; (2) turn Secure Boot off for that \
-                 boot; (3) sign xen.efi yourself — which is LAST because it \
-                 needs a key pair you do not have yet, a `mokutil --import` \
-                 followed by a reboot and an interactive password at the \
-                 firmware's MokManager screen (so you must be physically \
-                 present), and then a re-sign after EVERY Xen package update, \
-                 because apt replaces /boot/xen-*.efi unsigned and the lift \
-                 copies it verbatim. Keep the bare-metal entry visible either \
-                 way.".into());
+        // THE BLOCKER, and it took an operator answer to justify it.
+        //
+        // Ptah proposed exactly this shape and Ra declined it, because this
+        // machine had a RECORDED successful ThinDom0 boot with this same
+        // unsigned xen.efi (task #15, boot #8) and blocking a configuration
+        // that demonstrably works would be worse than the false warning it
+        // replaced. That objection was correct on the evidence available and
+        // WRONG on the missing variable: the operator has since answered
+        // (obligation 4c29d0c0) — "last boot to xen was secure boot off, now
+        // its on."
+        //
+        // So boot #8 never contradicted anything. It happened under Secure
+        // Boot OFF, which is precisely the configuration where an unsigned
+        // xen.efi loads fine, and the setting has since flipped. The next
+        // ThinDom0 boot will very likely be refused by firmware.
+        //
+        // BOTH HALVES ARE REQUIRED and both are measurable before any build:
+        // Secure Boot enabled AND the hypervisor we would install carrying no
+        // signature table. Secure Boot alone must NOT block — a signed
+        // xen.efi, or an entry chained through the signed shim, is fine.
+        // `xen_efi_signed == Unknown` must not block either: that is our own
+        // inability to check (no sbverify, no /boot/xen-*.efi), and refusing
+        // on it would refuse hosts that are fine. The warning below still
+        // fires in that case.
+        if matches!(self.secure_boot, SecureBoot::Enabled) && self.xen_efi_signed == Tri::No {
+            self.blockers.push(
+                "SECURE BOOT IS ON AND THE HYPERVISOR IS UNSIGNED: `sbverify \
+                 --list` reports no signature table on /boot/xen-*.efi, so \
+                 firmware will refuse the ThinDom0 boot entry. Lifting would \
+                 build the whole image and write the ESP, and the entry still \
+                 would not boot. Ubuntu signs its shim chain but does NOT sign \
+                 xen.efi, and MOK enrollment cannot help — enrolling a key \
+                 makes firmware trust binaries SIGNED BY it, and an unsigned \
+                 binary has no signature to validate. Fix it one of three \
+                 ways, cheapest first: chain the entry through the signed \
+                 shim/GRUB instead of loading xen.efi directly; turn Secure \
+                 Boot off; or generate a key pair, `mokutil --import` it \
+                 (reboot plus an interactive password at the firmware's \
+                 MokManager screen), `sbsign` the binary, and re-sign after \
+                 EVERY Xen package update, because apt replaces it unsigned \
+                 and the lift copies it verbatim.".into());
+        }
+        // Only when the blocker did NOT already say all this. A blocker
+        // followed by a near-duplicate warning ending "you can ignore this"
+        // is worse than either alone — and that clause is precisely the
+        // reasoning the operator's 4c29d0c0 answer invalidated, since the
+        // prior successful boot turns out to have been under Secure Boot OFF.
+        if matches!(self.secure_boot, SecureBoot::Enabled) && self.xen_efi_signed != Tri::No {
+            let signed = match self.xen_efi_signed {
+                Tri::Yes => "the xen.efi here DOES carry a signature table, so this \
+                             is likely fine",
+                _ => "and the xen.efi signature could NOT be checked (no sbverify, or \
+                      no /boot/xen-*.efi yet) — check it by hand with \
+                      `sbverify --list /boot/xen-*.efi` before spending a boot, \
+                      because Ubuntu does not sign xen.efi and an unsigned one \
+                      will be refused",
+            };
+            self.warnings.push(format!(
+                "Secure Boot is ENABLED, {signed}. Note that MOK enrollment does \
+                 not rescue an unsigned binary: enrolling a key makes firmware \
+                 trust things SIGNED BY it, and an unsigned binary has no \
+                 signature to validate. Keep the bare-metal entry visible."));
         }
         if self.mem_total_kb > 0 && self.mem_total_kb < 16 * 1024 * 1024 {
             self.warnings.push(format!(
@@ -436,6 +482,38 @@ fn lsmod_has_nvidia() -> Tri {
     if loaded { Tri::Yes } else { Tri::No }
 }
 
+/// Does the xen.efi we would install carry a signature table?
+///
+/// Answered by `sbverify --list`, which prints "No signature table present"
+/// for an unsigned PE and "signature N" for a signed one. `Unknown` when
+/// sbverify is absent or no /boot/xen-*.efi exists — and `Unknown` must NOT
+/// block, because refusing on our own inability to check would refuse hosts
+/// that are fine.
+///
+/// This exists because Ubuntu does NOT sign xen.efi. Measured on this host:
+/// both /boot/xen-4.20-amd64.efi and the ESP copy report "No signature table
+/// present", while shimx64.efi (Microsoft UEFI CA) and grubx64.efi (Canonical)
+/// on the same ESP each report "signature 1".
+fn xen_efi_signed() -> Tri {
+    let Ok(entries) = fs::read_dir("/boot") else { return Tri::Unknown };
+    let candidate = entries.flatten().map(|e| e.path()).find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("xen-") && n.ends_with(".efi"))
+    });
+    let Some(path) = candidate else { return Tri::Unknown };
+    let Some(out) = run_both_streams("sbverify", &["--list", &path.to_string_lossy()]) else {
+        return Tri::Unknown;
+    };
+    if out.contains("No signature table present") {
+        Tri::No
+    } else if out.contains("signature") {
+        Tri::Yes
+    } else {
+        Tri::Unknown
+    }
+}
+
 /// Are Xen hypervisor packages installed? `Unknown` when `dpkg -l` could not
 /// be run — previously `false`, i.e. "Xen is not installed", which would
 /// send the lift into an install attempt on no evidence at all.
@@ -563,6 +641,7 @@ mod tests {
             nvidia_present: Tri::No,
             nvidia_proprietary: Tri::No,
             xen_already_installed: Tri::No,
+            xen_efi_signed: Tri::Unknown,
             running_under_xen: false,
             grub_default_raw: Some("0".into()),
             boot_free_mb: 1500,

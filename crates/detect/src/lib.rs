@@ -173,9 +173,23 @@ impl Detection {
             self.warnings.push(format!(
                 "untested distro: {} {}", self.distro_id, self.distro_version));
         }
+        // A BLOCKER, not a warning, and the wording matters. This said
+        // "lift only tested on UEFI", which promises "might work, nobody has
+        // tried". The truth is structural: dom0's permanent home is the ESP
+        // (`thin_dom0_esp_state::mount_esp_state` is documented as exactly
+        // that), and a legacy-BIOS install has no ESP at all. So the lift
+        // cannot complete, and saying "untested" invites someone to spend a
+        // multi-minute image build and a package download to discover it.
+        //
+        // If BIOS support is ever wanted it needs a different home for the
+        // state volume — a design change, not a matter of testing. Until
+        // then this refuses honestly and says why.
         if !self.is_uefi {
-            self.warnings.push(
-                "BIOS/legacy boot detected; lift only tested on UEFI".into());
+            self.blockers.push(
+                "legacy BIOS boot detected, and this lift requires UEFI: dom0's \
+                 permanent home is a file on the EFI System Partition, which a \
+                 BIOS install does not have. This is a structural requirement, \
+                 not an untested path.".into());
         }
         if matches!(self.secure_boot, SecureBoot::Enabled) {
             self.warnings.push(

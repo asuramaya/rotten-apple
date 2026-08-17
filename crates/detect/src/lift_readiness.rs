@@ -333,7 +333,20 @@ pub enum EspSpace {
     /// the difference that a re-lift reclaims it as it goes.
     SufficientAfterReclaim { free_mib: u64, ours_mib: u64 },
     Insufficient { free_mib: u64, ours_mib: u64, needed_mib: u64 },
-    Unknown,
+    /// No ESP is mounted where we write. `found_elsewhere` names a candidate
+    /// we did spot, so the message can say "you have one, it is just not
+    /// there" rather than "you have none".
+    ///
+    /// This used to be folded into `Unknown`, which shared an `advisory()`
+    /// arm with `Sufficient` and therefore emitted NOTHING — on a
+    /// legacy-BIOS host, and equally on a UEFI host whose operator had
+    /// simply not mounted /boot/efi.
+    Absent { found_elsewhere: Option<String> },
+    /// The ESP is there but its free space could not be measured (`df`
+    /// missing or unparseable). Distinct from `Absent`, and distinct from
+    /// `Sufficient`: we do not know, and staying silent about that is the
+    /// bug this split exists to end.
+    Unmeasured,
 }
 
 /// Classify. `ours_mib` is what a previous lift's assets already occupy —
@@ -341,7 +354,7 @@ pub enum EspSpace {
 /// counting it as unavailable would refuse a re-lift that would have
 /// worked fine.
 pub fn classify_esp_space(free_mib: Option<u64>, ours_mib: u64, needed_mib: u64) -> EspSpace {
-    let Some(free) = free_mib else { return EspSpace::Unknown };
+    let Some(free) = free_mib else { return EspSpace::Unmeasured };
     if free >= needed_mib {
         EspSpace::Sufficient { free_mib: free }
     } else if free + ours_mib >= needed_mib {
@@ -352,10 +365,42 @@ pub fn classify_esp_space(free_mib: Option<u64>, ours_mib: u64, needed_mib: u64)
 }
 
 impl EspSpace {
-    pub fn is_blocker(&self) -> bool { matches!(self, Self::Insufficient { .. }) }
+    /// `Absent` blocks for the same reason `Insufficient` does, and it is a
+    /// harder stop: dom0's permanent home IS the ESP (`mount_esp_state`), so
+    /// with none mounted the lift cannot complete at all. Blocking early is
+    /// the whole point — the alternative is building the image for several
+    /// minutes and a package download, then failing at the final write.
+    pub fn is_blocker(&self) -> bool {
+        matches!(self, Self::Insufficient { .. } | Self::Absent { .. })
+    }
     pub fn advisory(&self) -> Option<String> {
         match self {
-            Self::Sufficient { .. } | Self::Unknown => None,
+            // ONLY `Sufficient` is silence. `Unknown` used to share this arm,
+            // which meant "I could not find an ESP" rendered identically to
+            // "the ESP is fine" — an enum that HAS a third state and then
+            // discards it at the point of rendering, which is worse than a
+            // bool because the type looks right.
+            Self::Sufficient { .. } => None,
+            Self::Unmeasured => Some(
+                "could not measure free space on /boot/efi (df missing or its output \
+                 unparseable). The ESP is mounted, so the lift will proceed — but it \
+                 has NOT been checked against the ~350 MiB a dom0 stage needs, and a \
+                 too-small ESP fails at the very last write."
+                    .into()),
+            Self::Absent { found_elsewhere } => Some(match found_elsewhere {
+                Some(other) => format!(
+                    "NO ESP AT /boot/efi, but one appears to be at {other}. \
+                     rotten-apple writes dom0's permanent home to /boot/efi \
+                     specifically, so mount your EFI System Partition there (or \
+                     bind-mount it) before lifting."),
+                None =>
+                    "NO EFI SYSTEM PARTITION MOUNTED at /boot/efi. dom0's permanent \
+                     home lives on the ESP, so the lift cannot complete without one. \
+                     On a UEFI machine this usually means it is simply not mounted — \
+                     mount it and re-run. On a legacy-BIOS install there is no ESP at \
+                     all, and this lift design requires one."
+                        .into(),
+            }),
             Self::SufficientAfterReclaim { free_mib, ours_mib } => Some(format!(
                 "ESP has {free_mib} MiB free, below the {ESP_MIB_NEEDED} MiB a dom0 stage \
                  wants — but {ours_mib} MiB of it is already rotten-apple's own boot \
@@ -375,7 +420,18 @@ impl EspSpace {
 /// Free MiB on the ESP, and how much our own assets already hold there.
 fn probe_esp_space() -> EspSpace {
     let esp = std::path::Path::new("/boot/efi");
-    if !esp.exists() { return EspSpace::Unknown; }
+    if !esp.exists() {
+        // Name a candidate if there is one. "You have an ESP, it is just not
+        // where we write" is a different problem from "you have none", and
+        // conflating them sends a UEFI operator hunting for hardware they
+        // already own. /efi is the systemd-boot convention; /boot/EFI shows
+        // up on case-insensitive or hand-partitioned installs.
+        let found_elsewhere = ["/efi", "/boot/EFI"]
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(|p| (*p).to_string());
+        return EspSpace::Absent { found_elsewhere };
+    }
     // `df -Pm` is POSIX-portable and avoids a statvfs FFI for one number.
     let free_mib = run_capture("df", &["-Pm", "/boot/efi"])
         .and_then(|out| out.lines().nth(1)
@@ -641,12 +697,71 @@ mod esp_space_tests {
         assert!(a.contains("/boot/efi/EFI"), "must name where to look for space: {a}");
     }
 
+    /// An unmeasurable ESP must not BLOCK — /boot/efi is root-owned and
+    /// lift-readiness usually runs as the user, so refusing there would
+    /// refuse lifts that would have worked. But it MUST SPEAK.
+    ///
+    /// This test previously asserted `s.advisory().is_none()`, i.e. it
+    /// pinned the silence as correct — the defect was not merely present,
+    /// it was endorsed by a test whose name ("never blocks") described only
+    /// half of what it was checking. Not blocking and saying nothing are
+    /// different properties and only the first one was wanted.
     #[test]
-    fn an_unreadable_esp_never_blocks() {
-        // /boot/efi is root-owned; lift-readiness usually runs as the user.
+    fn an_unmeasurable_esp_never_blocks_but_does_not_stay_silent() {
         let s = classify_esp_space(None, 0, ESP_MIB_NEEDED);
-        assert_eq!(s, EspSpace::Unknown);
-        assert!(!s.is_blocker() && s.advisory().is_none());
+        assert_eq!(s, EspSpace::Unmeasured);
+        assert!(!s.is_blocker(), "a measurement failure must not refuse a workable lift");
+        let advisory = s.advisory().expect(
+            "an unmeasured ESP must tell the operator it was never checked; \
+             sharing an arm with Sufficient is how 'I could not look' came to \
+             render identically to 'it is fine'",
+        );
+        assert!(advisory.contains("NOT been checked"), "{advisory}");
+    }
+
+    /// The BIOS chain, provable on a UEFI machine: no ESP at all must block
+    /// BEFORE the build, for the same reason a too-small one does — dom0's
+    /// permanent home is on the ESP, so the alternative is several minutes
+    /// of image build and a package download before the final write fails.
+    #[test]
+    fn no_esp_at_all_blocks_and_says_which_case_it_is() {
+        let none = EspSpace::Absent { found_elsewhere: None };
+        assert!(none.is_blocker(), "no ESP means the lift cannot complete");
+        let msg = none.advisory().expect("must not be silent");
+        assert!(msg.contains("legacy-BIOS"), "must name the BIOS case: {msg}");
+        assert!(msg.contains("not mounted"), "must name the far likelier UEFI case too: {msg}");
+
+        // "You have one, it is just not where we write" is a different
+        // problem from "you have none", and telling a UEFI operator to go
+        // find hardware they already own is its own failure.
+        let elsewhere = EspSpace::Absent { found_elsewhere: Some("/efi".into()) };
+        assert!(elsewhere.is_blocker());
+        let msg = elsewhere.advisory().unwrap();
+        assert!(msg.contains("/efi"), "must name where it actually found one: {msg}");
+    }
+
+    /// Only `Sufficient` is allowed to be silent. This is the guard against
+    /// the whole class returning: an enum that HAS a third state and then
+    /// discards it at the point of rendering is worse than a bool, because
+    /// the type looks right.
+    #[test]
+    fn sufficient_is_the_only_silent_variant() {
+        let silent: Vec<EspSpace> = [
+            EspSpace::Sufficient { free_mib: 999 },
+            EspSpace::SufficientAfterReclaim { free_mib: 200, ours_mib: 183 },
+            EspSpace::Insufficient { free_mib: 10, ours_mib: 0, needed_mib: 350 },
+            EspSpace::Absent { found_elsewhere: None },
+            EspSpace::Unmeasured,
+        ]
+        .into_iter()
+        .filter(|s| s.advisory().is_none())
+        .collect();
+        assert_eq!(
+            silent,
+            vec![EspSpace::Sufficient { free_mib: 999 }],
+            "exactly one variant may say nothing, and it is the one where \
+             nothing is wrong"
+        );
     }
 
     #[test]

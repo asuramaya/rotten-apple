@@ -1762,9 +1762,20 @@ fn pick_stable_disk_path(canonical: &Path, by_id_entries: &[(PathBuf, PathBuf)])
 /// and getting the filter backwards is not a cosmetic bug: the partition
 /// path is what the guest's ROOT DISK is named, and falling back to the
 /// canonical `/dev/nvme0n1p3` re-opens exactly the hazard by-id exists to
-/// close (NVMe enumeration flips nvme0 ↔ nvme1 between boots, and the
-/// other disk on this machine is the user's Windows install — handing it
-/// out `rw-exclusive` would eat it).
+/// close: with more than one NVMe controller, enumeration can flip
+/// nvme0 ↔ nvme1 between boots, and handing the wrong disk to a guest
+/// `rw-exclusive` destroys it.
+///
+/// NOTE ON THE JUSTIFICATION, corrected 2026-08-18 by a hardware scan.
+/// This used to read "the other disk on this machine is the user's Windows
+/// install". **There is no other disk today** — one NVMe controller
+/// (`/sys/class/nvme` = nvme0 only), no SATA/AHCI controller at all, and the
+/// only other block device is a USB backup drive. The MECHANISM is still
+/// right, because it is right for any host with two NVMes; the machine-
+/// specific claim was true when written and became false when the hardware
+/// changed. Same shape as a safe default that was correct for the platform
+/// it was written on — stated here so nobody re-derives urgency from a disk
+/// that is not plugged in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ByIdKind { Disk, Partition }
 
@@ -1838,8 +1849,10 @@ fn pick_stable_path(
 /// which is assigned in probe-completion order under the async SCSI scan and
 /// can shift across a reboot. That is the exact hazard by-id exists to
 /// prevent — and the same hazard the NVMe path calls a correctness matter,
-/// since the other disk on this machine is the operator's Windows install and
-/// handing it out `rw-exclusive` would eat it. The SATA host was BLOCKED
+/// since handing the wrong disk to a guest `rw-exclusive` destroys it. (That
+/// claim once named "the operator's Windows install" as the other disk; a
+/// 2026-08-18 scan found no second disk on this machine. The hazard is real
+/// for any two-disk host; the local example was stale.) The SATA host was BLOCKED
 /// before the fix and is now quietly exposed: a better state, and a less
 /// visible one (Ptah VIII).
 ///

@@ -304,12 +304,9 @@ fn strip_phy_prefix(s: &str) -> &str {
 /// The kernel itself publishes the same identity in /sys/class/nvme/*/
 /// serial, so resolve by-id names there instead: serial match → namespace
 /// block device (/dev/nvmeXn1), plus `-partN` → `pN`. This also guards
-/// against nvme0/nvme1 enumeration flips between boots — on any host with
-/// two NVMe controllers, resolving by serial is a correctness matter rather
-/// than a convenience, because the wrong disk handed out `rw-exclusive` is
-/// destroyed. (This cited "the user's Windows install" as the second disk
-/// until a 2026-08-18 hardware scan found only one NVMe controller here. The
-/// mechanism generalises; the local example did not survive the hardware.)
+/// against nvme0/nvme1 enumeration flips between boots — with two NVMes
+/// where the OTHER disk is the user's Windows install, resolving by
+/// serial is a correctness matter, not a convenience.
 pub fn resolve_disk_source(source: &str) -> Result<String> {
     use std::path::Path;
     if let Some(uuid) = source.strip_prefix("/dev/disk/by-partuuid/") {

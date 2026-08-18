@@ -106,6 +106,31 @@ const OPT_CHECKSUM: usize = 64;
 /// module's own original defect — a false positive that fires forever if a
 /// future `sbsign` pads differently — and the assumption is unnecessary when
 /// the artifact states the answer.
+///
+/// ## THIS IS A COMPARISON DIGEST, NOT A VALIDATION DIGEST
+///
+/// It hashes LINEARLY. True Authenticode walks the section table sorted by
+/// `PointerToRawData` and hashes section bodies, then trailing data. **The two
+/// agree exactly on a gap-free, in-order PE and diverge on any other.**
+///
+/// Ptah VIII measured why the three-way oracle below does not warn about this:
+/// on `xen.efi`, `SizeOfHeaders = 1088`, the first section starts at 1088,
+/// there are ZERO gaps through all sixteen sections, and then 383,699 trailing
+/// bytes. So sbsigntool and this function agree **because that binary happens
+/// to have no gaps** — the agreement is real but narrower than it reads, and a
+/// fourth implementation would not broaden it.
+///
+/// For the COMPARE use this is sound, and soundly for a reason worth stating:
+/// both sides go through THIS function, so the deviation is genuinely
+/// two-sided and genuinely cancels. (Contrast the `NumberOfRvaAndSizes` defect
+/// below, which could NOT be two-sided — that is the distinction that decides
+/// whether a deviation is harmless.)
+///
+/// It becomes a real bug the instant anyone validates against a true
+/// signature. `sbsign`'s own "gaps between PE/COFF sections" warning is the
+/// signal, and it already fires on every run — including on the file that has
+/// none — so it will not warn you either. **Do not reuse this to verify a
+/// signature without walking the section table first.**
 pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, String> {
     let pe_off =
         u32_at(bytes, E_LFANEW).ok_or("truncated before the PE header pointer")? as usize;
@@ -131,14 +156,31 @@ pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, S
     // regime blindness as this module's other three specimens, one level down
     // in the input space rather than in time or place.
     //
-    // Impact here is narrower than it first looks, and worth stating honestly
-    // rather than inheriting someone else's severity: this digest is only ever
-    // compared against ANOTHER digest computed by this same function, so a
-    // systematic deviation cancels and cannot produce a false "diverged". What
-    // it produces is a small BLIND SPOT — 8 bytes whose change we would miss.
-    // That is a real defect for a detector, cheap to remove, and it would
-    // become a correctness bug the moment anyone used this to validate rather
-    // than to compare.
+    // SEVERITY, corrected. Ra XXXVII first wrote that this was only a BLIND
+    // SPOT — reasoning that both digests come from this same function, so a
+    // systematic deviation cancels and cannot produce a false "diverged".
+    // THAT WAS WRONG, and Ptah VIII measured it rather than argued it.
+    //
+    // THE DEVIATION CANNOT BE TWO-SIDED, SO IT CANNOT CANCEL. A signed PE
+    // *must* declare at least five data directories, because the certificate
+    // table IS index 4 — so a PE carrying a signature is structurally
+    // incapable of this malformation. Only the UNSIGNED SOURCE can exhibit
+    // it. Verified here: shimx64.efi and xen-4.20-amd64.efi both declare 16.
+    //
+    // And in a genuine 4-directory PE the SECTION TABLE occupies that offset,
+    // so the parser read the first section header's 8-byte NAME as
+    // (rva, size). Ptah's measurement, forging only the source side:
+    //     '.text'    -> cert_size = 116          FALSE DIVERGED
+    //     '.reloc'   -> cert_size = 25455        FALSE DIVERGED
+    //     '.buildid' -> cert_size = 1684628588   FALSE DIVERGED
+    //     '.rodata'  -> cert_size = 6386785      FALSE DIVERGED
+    //
+    // So the real failure mode is the PERMANENT FALSE POSITIVE — precisely
+    // the worst outcome for this instrument, the one that trains the operator
+    // to ignore the only thing standing between them and an unbootable
+    // reseal. The honest claim is LOW LIKELIHOOD, WORST SEVERITY: no real
+    // toolchain emits fewer than 16 directories (it had to be forged), and if
+    // one ever does, the check is permanently and confidently wrong.
     let n_dd = u32_at(bytes, dd_start - 4).ok_or("truncated before NumberOfRvaAndSizes")?;
     let sec = ((n_dd as usize) > DD_SECURITY).then(|| dd_start + DD_SECURITY * 8);
     let headers_end = sec.map_or(ck + 4, |s| s + 8);
@@ -656,6 +698,45 @@ mod tests {
                 "{name} must be an error, not a digest"
             );
         }
+    }
+
+    /// A GAPPED PE still COMPARES correctly, which is the property this
+    /// module actually relies on — and the test exists to pin the boundary of
+    /// the three-way oracle rather than to add another agreement to it.
+    ///
+    /// Our linear hash and true Authenticode part ways on any PE with
+    /// inter-section gaps. That does not matter here, because both sides go
+    /// through this same function and the deviation is two-sided. It would
+    /// matter enormously if anyone validated against a real signature. Pinning
+    /// the property we depend on documents the design choice instead of
+    /// leaving it to be rediscovered by whoever tries.
+    #[test]
+    fn a_gapped_pe_still_compares_correctly_even_though_we_are_not_spec_here() {
+        let d = tempfile::tempdir().unwrap();
+        // A "gap": payload with a hole of zeros no section would describe.
+        let mut src_bytes = pe(16, 0, 0x20b);
+        src_bytes.extend(std::iter::repeat(0).take(64));
+        src_bytes.extend(b"payload-after-the-gap");
+        let source = write(&d.path(), "xen.efi", &src_bytes);
+        let artifact =
+            write(&d.path(), "grubx64.efi", &sign_like_sbsign(&src_bytes, 0x40, 0));
+
+        assert_eq!(
+            provenance_state(&artifact, &source),
+            Provenance::Current,
+            "the COMPARE use must survive gaps -- both sides use this same \
+             function, so the linear-vs-spec deviation is two-sided"
+        );
+
+        // And it must still DETECT a change on the far side of the gap,
+        // otherwise "compares correctly" would be vacuous.
+        let mut moved = src_bytes.clone();
+        *moved.last_mut().unwrap() ^= 0xff;
+        let moved_src = write(&d.path(), "xen-moved.efi", &moved);
+        assert!(matches!(
+            provenance_state(&artifact, &moved_src),
+            Provenance::Diverged { .. }
+        ));
     }
 
     /// The padding must be DERIVED, never presumed. A signed artifact states

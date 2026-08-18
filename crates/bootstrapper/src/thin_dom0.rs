@@ -1996,7 +1996,29 @@ impl std::fmt::Display for ThinDom0Plan {
             None if is_running_under_xen() => writeln!(f,
                 "dom0 vcpu pin:       SKIPPED — already inside a Xen domain. \
                  \n                     Re-run from bare-metal Ubuntu for accurate E-core pinning.")?,
-            None => writeln!(f, "dom0 vcpu pin:       none (uniform-core host)")?,
+            // "no E-cores detected" is what was MEASURED; "uniform-core host"
+            // is an inference the data cannot support. `read_cpulist_file`
+            // returns an empty vec for THREE reasons -- absent file (genuinely
+            // not hybrid), unreadable file, unparseable contents -- and this
+            // line used to assert the first. On a real hybrid box whose
+            // cpu_atom file could not be read, dom0 then goes unpinned onto
+            // the very P-cores the pin exists to protect.
+            //
+            // GRADED LOW ON PURPOSE and fixed only in the wording (Ptah VIII,
+            // ruling 0bbde3f3): the trigger is unlikely (those sysfs files are
+            // world-readable where they exist) and the consequence is CPU
+            // contention, not an unbootable guest or a disk handed out
+            // rw-exclusive. Reporting it at the volume of 03cf4fde would
+            // devalue the one that matters. A three-state read_cpulist_file
+            // would be more correct and is not worth it at this severity.
+            //
+            // The evidence it is real rather than theoretical is an asymmetry
+            // inside CpuTopology::probe: `all_cpus` explicitly handles the
+            // empty-on-failure case with a fallback, so the author DID think
+            // about this helper failing -- and `p_cores`/`e_cores`, three
+            // lines away, have no equivalent. Third "notice the neighbour"
+            // of the day.
+            None => writeln!(f, "dom0 vcpu pin:       none (no E-cores detected)")?,
         }
         writeln!(f, "Xen image:           /boot/{}", self.xen_image_basename.display())?;
         match &self.framebuffer_gpu_bdf {

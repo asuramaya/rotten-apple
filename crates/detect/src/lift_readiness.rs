@@ -26,8 +26,11 @@ pub struct LiftReadiness {
     /// part of /.
     pub boot_source: Option<String>,
     pub boot_separate: bool,
-    pub root_on_luks: bool,
-    pub boot_on_luks: bool,
+    /// `None` = we could not determine it. NEVER collapse into `false`:
+    /// "unencrypted" and "could not tell" have opposite consequences for the
+    /// pygrub decision below.
+    pub root_on_luks: Option<bool>,
+    pub boot_on_luks: Option<bool>,
     pub root_fs: Option<String>,
     pub boot_fs: Option<String>,
     /// True if `/sys/power/resume` is set to a real device. Means the
@@ -68,8 +71,12 @@ impl LiftReadiness {
         let boot_separate = boot_source.is_some() && boot_source != root_source;
         let effective_boot = if boot_separate { boot_source.clone() } else { root_source.clone() };
 
-        let root_on_luks = root_source.as_deref().map(is_on_luks).unwrap_or(false);
-        let boot_on_luks = effective_boot.as_deref().map(is_on_luks).unwrap_or(false);
+        // TWO distinct inabilities, and the second `.unwrap_or(false)` was the
+        // one a cosmetic fix would miss: if the device could not be
+        // IDENTIFIED at all, that also used to become "not on LUKS".
+        // `.and_then` keeps both as None.
+        let root_on_luks = root_source.as_deref().and_then(is_on_luks);
+        let boot_on_luks = effective_boot.as_deref().and_then(is_on_luks);
         let root_fs = root_source.as_deref().and_then(fstype_of);
         let boot_fs = effective_boot.as_deref().and_then(fstype_of);
 
@@ -98,12 +105,35 @@ impl LiftReadiness {
     }
 
     fn classify(&mut self) {
-        if self.boot_on_luks {
+        // COULD-NOT-TELL IS ITS OWN WARNING, not silence. A preflight that
+        // fails open on the question it exists to ask is worse than one that
+        // says "I could not tell, and if it IS LUKS then pygrub will fail" --
+        // the loud uncertainty strictly beats a silent confident wrong
+        // negative, because only one of them can be acted on.
+        if self.boot_on_luks.is_none() {
+            self.warnings.push(
+                "COULD NOT DETERMINE whether /boot sits on LUKS (lsblk could not \
+                 be run, or the root device is not a block path -- a ZFS dataset \
+                 name like `rpool/ROOT/ubuntu` looks exactly like this). This is \
+                 NOT a finding that /boot is unencrypted. If it IS encrypted, \
+                 pygrub cannot read it and the lift must ship an explicit \
+                 kernel+initrd in dom0 instead of bootloader=pygrub. Check by \
+                 hand before lifting.".into());
+        }
+        if self.boot_on_luks == Some(true) {
             self.warnings.push(
                 "/boot lives on LUKS; pygrub cannot read it. Lift must \
                  ship explicit kernel+initrd in dom0 instead of bootloader=pygrub.".into());
         }
-        if self.root_on_luks {
+        // DELIBERATELY NO could-not-tell warning for THIS one, and the
+        // asymmetry is the point rather than an oversight. /boot-on-LUKS
+        // GATES a decision (pygrub cannot read it), so not knowing is
+        // actionable. /-on-LUKS only tells the operator to expect a
+        // passphrase prompt they already see on bare metal every day —
+        // "I could not tell whether you will be asked for your passphrase"
+        // is noise, and noise is what teaches people to skip the section
+        // containing the real warning above.
+        if self.root_on_luks == Some(true) {
             self.warnings.push(
                 "/ lives on LUKS; the Ubuntu domU will prompt for the \
                  passphrase at boot the same way bare-metal does (in the \
@@ -216,9 +246,29 @@ fn fstype_of(dev: &str) -> Option<String> {
 
 /// `lsblk -s` walks the tree UPWARD from `dev` to its parents. If any
 /// ancestor reports `crypto_LUKS`, this mount sits on encrypted storage.
-fn is_on_luks(dev: &str) -> bool {
-    let Some(out) = run_capture("lsblk", &["-sno", "FSTYPE", dev]) else { return false };
-    out.lines().any(|l| l.trim() == "crypto_LUKS")
+///
+/// **Returns `None` when we could not ask, and that used to be `false`** —
+/// which this codebase reads as the positive claim "not on LUKS". 60bc15db,
+/// in the one tool whose entire job is being right about a stranger's machine
+/// before an irreversible conversion (Ptah VIII, ruling `03cf4fde`).
+///
+/// `run_capture` yields `None` on spawn-failure OR non-zero exit, and all of
+/// these collapse to exit 32 — measured:
+/// ```text
+/// lsblk -sno FSTYPE /dev/does-not-exist  -> 32
+/// lsblk -sno FSTYPE rpool/ROOT/ubuntu    -> 32   <- a ZFS root's mountinfo
+///                                                    device is a DATASET
+///                                                    name, not a block path
+/// lsblk -sno FSTYPE ""                   -> 32
+/// ```
+/// The mechanism is fine when it runs; the defect was only what it said when
+/// it could not. **And the correct pattern was three lines above it the whole
+/// time** — [`fstype_of`] does the same kind of lookup through the same helper
+/// and returns `Option`, propagating the inability. Nobody had to invent the
+/// fix, only notice the neighbour.
+fn is_on_luks(dev: &str) -> Option<bool> {
+    let out = run_capture("lsblk", &["-sno", "FSTYPE", dev])?;
+    Some(out.lines().any(|l| l.trim() == "crypto_LUKS"))
 }
 
 /// `/sys/power/resume` holds the dev_t of the configured resume device
@@ -940,7 +990,7 @@ mod tests {
     #[test]
     fn classify_warns_on_luks_boot() {
         let mut r = baseline();
-        r.boot_on_luks = true;
+        r.boot_on_luks = Some(true);
         r.classify();
         assert!(r.warnings.iter().any(|w| w.contains("pygrub cannot read")));
     }
@@ -1001,8 +1051,8 @@ mod tests {
             root_source: Some("/dev/nvme0n1p2".into()),
             boot_source: None,
             boot_separate: false,
-            root_on_luks: false,
-            boot_on_luks: false,
+            root_on_luks: Some(false),
+            boot_on_luks: Some(false),
             root_fs: Some("ext4".into()),
             boot_fs: Some("ext4".into()),
             hibernation_configured: false,
@@ -1012,5 +1062,53 @@ mod tests {
             grub_flavor: vec!["grub-efi-amd64".into()],
             warnings: vec![], blockers: vec![],
         }
+    }
+
+    /// THE FAIL-OPEN REGRESSION. A preflight whose entire job is being right
+    /// about a stranger's machine before an irreversible conversion must not
+    /// answer "not encrypted" when it means "I could not look".
+    ///
+    /// The gate: /boot on LUKS means pygrub CANNOT read it and the lift must
+    /// ship an explicit kernel+initrd instead. A silent false sends the lift
+    /// ahead believing pygrub will work against a disk it structurally cannot
+    /// read.
+    #[test]
+    fn an_undetermined_boot_luks_state_warns_instead_of_passing_silently() {
+        let mut r = baseline();
+        r.boot_on_luks = None;
+        r.classify();
+        assert!(
+            r.warnings.iter().any(|w| w.contains("COULD NOT DETERMINE")),
+            "could-not-tell must SPEAK; silence here is the fail-open bug"
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("NOT a finding that /boot is unencrypted")),
+            "the warning must refuse to be read as a negative finding"
+        );
+    }
+
+    /// ...and a genuine `false` must stay silent, or the warning becomes
+    /// noise on every correctly-detected machine and teaches the operator to
+    /// skip the section that carries the real one.
+    #[test]
+    fn a_determined_unencrypted_boot_says_nothing() {
+        let mut r = baseline();
+        r.boot_on_luks = Some(false);
+        r.classify();
+        assert!(!r.warnings.iter().any(|w| w.contains("COULD NOT DETERMINE")));
+        assert!(!r.warnings.iter().any(|w| w.contains("pygrub cannot read")));
+    }
+
+    /// THE ASYMMETRY IS DELIBERATE. Not knowing whether / is encrypted is
+    /// only a missing courtesy note about a passphrase prompt the operator
+    /// already sees daily -- not a gate. Warning about it would be the noise
+    /// that erodes the warning above.
+    #[test]
+    fn an_undetermined_root_luks_state_is_deliberately_quiet() {
+        let mut r = baseline();
+        r.root_on_luks = None;
+        r.classify();
+        assert!(!r.warnings.iter().any(|w| w.contains("passphrase")));
+        assert!(!r.warnings.iter().any(|w| w.contains("COULD NOT DETERMINE")));
     }
 }

@@ -1405,11 +1405,11 @@ fn cmd_lift_readiness() -> ExitCode {
     println!("partitions:");
     println!("  /     source:   {}", r.root_source.as_deref().unwrap_or("(unknown)"));
     println!("  /     fs:       {}", r.root_fs.as_deref().unwrap_or("(unknown)"));
-    println!("  /     on LUKS:  {}", yesno(r.root_on_luks));
+    println!("  /     on LUKS:  {}", yesno_or_unknown(r.root_on_luks));
     if r.boot_separate {
         println!("  /boot source:   {}", r.boot_source.as_deref().unwrap_or("(unknown)"));
         println!("  /boot fs:       {}", r.boot_fs.as_deref().unwrap_or("(unknown)"));
-        println!("  /boot on LUKS:  {}", yesno(r.boot_on_luks));
+        println!("  /boot on LUKS:  {}", yesno_or_unknown(r.boot_on_luks));
     } else {
         println!("  /boot:          (not a separate partition; lives on /)");
     }
@@ -1462,6 +1462,22 @@ fn cmd_lift_readiness() -> ExitCode {
 }
 
 fn yesno(b: bool) -> &'static str { if b { "yes" } else { "no" } }
+
+/// Render a three-state answer WITHOUT collapsing the unknown into "no".
+///
+/// The rendering site is where `Unknown` variants go to die (ruling
+/// `0e8ca44d`), so the printer gets its own function rather than an
+/// `unwrap_or(false)` at each call. "unknown" must look different from "no"
+/// on the operator's screen, because for /boot-on-LUKS they have opposite
+/// consequences: "no" means pygrub is fine, "unknown" means check by hand or
+/// the lift may ship a bootloader that cannot read the disk.
+fn yesno_or_unknown(b: Option<bool>) -> &'static str {
+    match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "UNKNOWN (could not determine — not the same as \"no\")",
+    }
+}
 
 fn cmd_plan_lift() -> ExitCode {
     // The plan probes the host: /proc/self/mountinfo for the user's

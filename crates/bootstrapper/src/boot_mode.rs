@@ -233,9 +233,28 @@ fn mask_display_manager(dry_run: bool) -> Result<Option<String>> {
         DisplayManager::Found(name) => name,
         DisplayManager::None => {
             eprintln!(
-                "    [boot-mode] systemd reports no display manager on this host — nothing to mask"
+                "    [boot-mode] no display-manager unit and no graphical session — \
+                 nothing to mask"
             );
             return Ok(None);
+        }
+        // REFUSE. There is no unit to mask, but a desktop IS running, so
+        // masking nothing would leave it free to start on the next boot and
+        // contend for tty1 — the exact outcome Undetermined was added to
+        // prevent, arriving through the other door.
+        DisplayManager::NoManagerButGraphicalSession(what) => {
+            return Err(LiftError::Command {
+                step: "boot-mode mask DM",
+                detail: format!(
+                    "this host has NO display-manager unit, but a graphical session \
+                     is running anyway ({what}) — started by something we cannot \
+                     mask (startx from a tty, greetd launching a compositor, or a \
+                     user-level unit). There is nothing to mask, so proceeding \
+                     would report success while that desktop still starts on the \
+                     next boot and contends for tty1. Stop whatever starts it, or \
+                     re-run once it is disabled."
+                ),
+            });
         }
         // REFUSE rather than proceed. Reporting success here is what made
         // this a silent failure: enable_cockpit_boot would print SUCCESS,
@@ -304,9 +323,27 @@ pub enum DisplayManager {
     /// The unit to mask — systemd's CANONICAL name wherever systemd would
     /// tell us, never an alias. See `detect_display_manager`.
     Found(String),
-    /// systemd answered, and this host genuinely has no display manager
-    /// (a server install, or a desktop started some other way).
+    /// systemd answered, there is no display-manager unit, AND no graphical
+    /// session exists — a true server install. Nothing contends for tty1, so
+    /// proceeding is correct.
+    ///
+    /// THIS USED TO MEAN BOTH WORLDS AT ONCE. Its own doc comment read
+    /// "(a server install, or a desktop started some other way)" — two
+    /// situations with opposite correct behaviours, folded into one variant
+    /// that proceeded on both. Found by Ptah VIII on #33 (ruling `86730bd2`).
     None,
+    /// No display-manager unit, but a GRAPHICAL SESSION IS PRESENT: a desktop
+    /// started some other way — `startx` from a tty, greetd launching sway,
+    /// a user-level unit, a getty autologin profile. **Refuses, for exactly
+    /// the reason [`Self::Undetermined`] refuses**: something may contend for
+    /// tty1, and we have no unit to mask that would stop it.
+    ///
+    /// This is the population the fix that introduced `Undetermined` was
+    /// written FOR and then missed by one arm. Step 1's own rationale names
+    /// `greetd` as "the standard choice for Wayland/sway/Regolith, i.e.
+    /// precisely the stranger we claim to support" — and that same stranger
+    /// is the one most likely to run no display manager at all.
+    NoManagerButGraphicalSession(String),
     /// We could NOT find out. Never collapse this into `None`: masking
     /// nothing because we failed to ask means the display manager starts
     /// on the next boot and fights the cockpit for tty1.
@@ -393,7 +430,92 @@ pub fn detect_display_manager() -> DisplayManager {
             spawn_failures.join("; "),
         ));
     }
-    DisplayManager::None
+    // Step 3 — NO UNIT IS NOT THE SAME AS NO DESKTOP. Ask logind whether a
+    // graphical session exists, rather than inferring its absence from the
+    // absence of a manager. Same move as step 1, one layer over: derive the
+    // fact instead of concluding it from a missing name.
+    match graphical_session_present() {
+        Ok(Some(what)) => DisplayManager::NoManagerButGraphicalSession(what),
+        Ok(None) => DisplayManager::None,
+        // Could not ask logind. We know there is no display-manager UNIT and
+        // cannot tell whether a desktop is running anyway, which is precisely
+        // the state Undetermined exists for. Answering `None` here would
+        // reintroduce the defect this step was added to remove.
+        Err(why) => DisplayManager::Undetermined(format!(
+            "no display-manager unit, and could not ask logind whether a \
+             graphical session is running anyway: {why}"
+        )),
+    }
+}
+
+/// Is a graphical user session running right now, whatever started it?
+///
+/// `Ok(Some(description))` if one is, `Ok(None)` if logind answered and none
+/// is, `Err` if we could not ask.
+///
+/// Discriminates on `Class=user` AND `Type` ∈ {wayland, x11}. Measured on the
+/// operator's host: the real desktop session reports
+/// `TTY=tty2 Type=wayland Class=user`, while logind's `manager` and
+/// `background` sessions all report `Type=unspecified` — so the pair
+/// separates a desktop from the dozen bookkeeping sessions without a name
+/// list, which is the point.
+fn graphical_session_present() -> std::result::Result<Option<String>, String> {
+    let list = Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+        .map_err(|e| format!("spawn loginctl list-sessions: {e}"))?;
+    if !list.status.success() {
+        return Err(format!(
+            "loginctl list-sessions exit {}: {}",
+            list.status,
+            String::from_utf8_lossy(&list.stderr).trim()
+        ));
+    }
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let Some(id) = line.split_whitespace().next() else { continue };
+        let show = Command::new("loginctl")
+            .args(["show-session", id, "-p", "Type", "-p", "Class", "-p", "TTY"])
+            .output()
+            .map_err(|e| format!("spawn loginctl show-session {id}: {e}"))?;
+        if !show.status.success() {
+            // A session can vanish between the list and the show. That is not
+            // an inability to ask logind — it is an answer about a session
+            // that no longer exists, so keep going rather than failing the
+            // whole probe.
+            continue;
+        }
+        if let Some(desc) =
+            describe_if_graphical(id, &String::from_utf8_lossy(&show.stdout))
+        {
+            return Ok(Some(desc));
+        }
+    }
+    Ok(None)
+}
+
+/// The parsing half of [`graphical_session_present`], split out so it can be
+/// tested against real `loginctl` output without a live logind.
+///
+/// Returns a human description if this session is a GRAPHICAL USER session.
+fn describe_if_graphical(id: &str, show_output: &str) -> Option<String> {
+    let field = |k: &str| {
+        show_output
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .unwrap_or("")
+            .trim()
+    };
+    let class = field("Class=");
+    let ty = field("Type=");
+    if class != "user" || !(ty == "wayland" || ty == "x11") {
+        return None;
+    }
+    let tty = field("TTY=");
+    Some(if tty.is_empty() {
+        format!("session {id} (Type={ty}, Class=user)")
+    } else {
+        format!("session {id} on {tty} (Type={ty}, Class=user)")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -721,5 +843,65 @@ mod tests {
         assert!(s.ends_with('Z'));
         assert!(s.chars().nth(4) == Some('-'));
         assert!(s.chars().nth(10) == Some('T'));
+    }
+
+    // ---- graphical-session discrimination ---------------------------------
+    //
+    // Fixtures are REAL `loginctl show-session` output from the operator's
+    // host, captured 2026-08-18, not invented shapes.
+
+    /// The real desktop session. This is the case `DisplayManager::None` used
+    /// to swallow: no display-manager unit on such a host, yet a compositor
+    /// running that nothing we can mask will stop.
+    #[test]
+    fn a_real_wayland_user_session_is_recognised_as_graphical() {
+        let real = "TTY=tty2\nType=wayland\nClass=user\n";
+        let got = describe_if_graphical("3", real).expect("must be graphical");
+        assert!(got.contains("tty2") && got.contains("wayland"));
+    }
+
+    /// logind's OWN bookkeeping sessions. There are a dozen of these on a
+    /// normal desktop, every one `Type=unspecified` — so a probe that keyed
+    /// on "is any session present" would fire on a true server install too,
+    /// and the refusal would be permanent and wrong.
+    #[test]
+    fn logind_manager_and_background_sessions_are_not_graphical() {
+        for (id, out) in [
+            ("1", "TTY=\nType=unspecified\nClass=manager\n"),
+            ("c10", "TTY=\nType=unspecified\nClass=background\n"),
+        ] {
+            assert_eq!(
+                describe_if_graphical(id, out),
+                None,
+                "session {id} is bookkeeping, not a desktop"
+            );
+        }
+    }
+
+    /// X11 counts. The population this whole finding is about — `startx`
+    /// from a tty — is X11 as often as Wayland.
+    #[test]
+    fn an_x11_user_session_counts_too() {
+        assert!(describe_if_graphical("5", "TTY=tty1\nType=x11\nClass=user\n").is_some());
+    }
+
+    /// BOTH conditions are required. A `user` session that is not graphical
+    /// (a plain SSH or text login) must not trigger the refusal, or every
+    /// headless server with someone logged in would refuse the lift.
+    #[test]
+    fn a_text_mode_user_session_is_not_graphical() {
+        assert_eq!(describe_if_graphical("7", "TTY=pts/0\nType=tty\nClass=user\n"), None);
+        // ...and a graphical TYPE with a non-user class is not one either.
+        assert_eq!(
+            describe_if_graphical("8", "TTY=\nType=wayland\nClass=greeter\n"),
+            None
+        );
+    }
+
+    /// A session with no TTY still reports, without an empty "on " dangling.
+    #[test]
+    fn a_graphical_session_without_a_tty_still_describes_cleanly() {
+        let got = describe_if_graphical("9", "TTY=\nType=wayland\nClass=user\n").unwrap();
+        assert!(!got.contains(" on "), "no dangling tty phrase: {got}");
     }
 }

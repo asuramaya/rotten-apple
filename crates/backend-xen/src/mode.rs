@@ -97,6 +97,24 @@ pub fn select_mode(profile: &Profile, probe: &dyn DiskProbe) -> ModeSelection {
         };
     }
 
+    // A PASSTHROUGH ROOT IS UNPROBEABLE BY CONSTRUCTION, not merely
+    // unprobed. dom0 has bound the controller away, so there is no block
+    // device to run lsblk against and never will be while the guest owns
+    // it. Falling through to the catch-all would reach the right mode for
+    // the wrong stated reason — "no Linux signal found" implies a search
+    // that came back empty, when in fact no search was possible. That gap
+    // between "no" and "couldn't tell" is defect 60bc15db, and the
+    // rationale string is read by operators debugging a guest that won't
+    // boot, so it has to be honest about which one it is.
+    if profile.root_is_passthrough() {
+        return ModeSelection {
+            mode: XenDomainMode::Hvm,
+            rationale: "root disk arrives inside a passed-through PCI function; \
+                        dom0 cannot inspect it, and an unmodified guest OS booting \
+                        its own controller needs full HVM firmware".into(),
+        };
+    }
+
     if let Some(src) = profile.storage.root.source.as_deref()
         .or(profile.storage.root.path.as_deref())
         && probe.looks_linux(src)

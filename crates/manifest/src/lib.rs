@@ -291,6 +291,61 @@ pub struct Gpu {
     pub fallback: Option<String>,
 }
 
+/// `[[pci_passthrough]]` — physical PCI functions handed to the guest
+/// whole, beyond whatever `[gpu]` already claims.
+///
+/// `[gpu]` was the only producer of PCI passthrough until now, which made
+/// any non-display device inexpressible: a storage controller, a NIC, a
+/// USB host controller. The Windows guest is the case that forced it —
+/// its disk is not a dom0 block device at all, it arrives with the NVMe
+/// CONTROLLER, so there is nothing for `[storage]` to name (see
+/// `storage.root.kind = "passthrough"` and ruling 7ad12b80).
+///
+/// A device listed here must be isolated in its own IOMMU group and bound
+/// away from dom0's driver (`xen-pciback`) before the guest starts. The
+/// bootstrapper checks the group; the backend refuses a malformed BDF
+/// rather than silently dropping it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PciPassthrough {
+    /// PCI BDF. Both `0000:03:00.0` and `03:00.0` are accepted; the short
+    /// form is widened to segment 0000 for comparison, so the same device
+    /// written two ways is still recognised as one device.
+    pub device: String,
+    /// Free text for the operator, e.g. "Toshiba XG5 — Windows boot disk".
+    /// Never parsed; it exists so a BDF in a manifest is legible a year
+    /// later, when the machine may well have been re-enumerated.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Widen a PCI BDF to canonical `SSSS:BB:DD.F` form for COMPARISON only.
+///
+/// Returns `None` for anything that isn't a BDF — deliberately, so a caller
+/// cannot confuse "this is not a BDF" with "this is a BDF that happens to
+/// differ", which is the shape of defect 60bc15db. The authoritative parse
+/// still belongs to the backend's `PciAddr`; this is the manifest's own
+/// eyes, used to catch a device claimed twice before libxl ever sees it.
+pub fn normalize_bdf(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let (seg, rest) = match t.matches(':').count() {
+        2 => {
+            let (a, b) = t.split_once(':')?;
+            (a, b)
+        }
+        1 => ("0000", t),
+        _ => return None,
+    };
+    if seg.len() != 4 || !seg.chars().all(|c| c.is_ascii_hexdigit()) { return None }
+    let (bus, devfn) = rest.split_once(':')?;
+    let (dev, func) = devfn.split_once('.')?;
+    if bus.len() != 2 || !bus.chars().all(|c| c.is_ascii_hexdigit()) { return None }
+    if dev.len() != 2 || !dev.chars().all(|c| c.is_ascii_hexdigit()) { return None }
+    if func.len() != 1 || !func.chars().all(|c| c.is_ascii_hexdigit()) { return None }
+    Some(format!("{}:{}:{}.{}",
+                 seg.to_ascii_lowercase(), bus.to_ascii_lowercase(),
+                 dev.to_ascii_lowercase(), func.to_ascii_lowercase()))
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Audio {
     #[serde(default = "default_none")]
@@ -527,6 +582,10 @@ pub struct Profile {
     pub network: Network,
     #[serde(default)]
     pub gpu: Gpu,
+    /// `[[pci_passthrough]]` entries beyond `[gpu]`. Empty by default —
+    /// every guest built before the Windows one needed none.
+    #[serde(default)]
+    pub pci_passthrough: Vec<PciPassthrough>,
     #[serde(default)]
     pub audio: Audio,
     #[serde(default)]
@@ -622,6 +681,60 @@ impl Profile {
 
     /// Memory-side engine policy. Returns `None` when no fields are set,
     /// signalling "manual only" — the engine takes no action on this domain.
+    /// True when the root disk is NOT a dom0-visible block device — it
+    /// arrives inside a PCI function this guest is given whole
+    /// (`kind = "pci-passthrough"`).
+    ///
+    /// Every guest before Windows had a root dom0 could see and name, so
+    /// the schema simply assumed one. It is not a safe assumption: a guest
+    /// handed its own NVMe controller has no dom0 block device by
+    /// construction, and forcing the manifest to name one would reproduce
+    /// exactly the contradiction that left the operator's libvirt domain
+    /// unstartable — a config naming a device node its own host guarantees
+    /// cannot appear (ruling 28378493).
+    pub fn root_is_passthrough(&self) -> bool {
+        // NOT the bare "passthrough" — that name is already taken and means
+        // something else: a dom0-VISIBLE block device handed to the guest
+        // raw via the phy: backend (see ubuntu-desktop.example.toml, whose
+        // root is /dev/nvme0n1p2). The two are near-opposites — one is a
+        // disk dom0 can see and chooses to pass whole, the other is a disk
+        // dom0 cannot see at all — so they must not share a spelling.
+        matches!(self.storage.root.kind.as_str(),
+                 "pci-passthrough" | "controller-passthrough")
+    }
+
+    /// Every PCI function this profile claims, canonicalised and deduped,
+    /// from `[gpu]` and `[[pci_passthrough]]` together.
+    ///
+    /// Returns `Err` naming the offending string rather than skipping it:
+    /// a BDF that fails to parse must not become a guest that silently
+    /// lacks the device it was promised.
+    pub fn claimed_pci_functions(&self) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |raw: &str, whence: &str| -> Result<(), String> {
+            let norm = normalize_bdf(raw).ok_or_else(|| format!(
+                "{whence}: {raw:?} is not a PCI address \
+                 (expected `0000:03:00.0` or `03:00.0`)"))?;
+            if out.contains(&norm) {
+                return Err(format!(
+                    "{whence}: {raw:?} claims {norm}, which this profile already \
+                     claims elsewhere — one physical function cannot be handed to \
+                     the guest twice"));
+            }
+            out.push(norm);
+            Ok(())
+        };
+        if self.gpu.mode == "passthrough" {
+            let d = self.gpu.device.as_deref().ok_or_else(||
+                "[gpu] mode = \"passthrough\" requires `device = \"<BDF>\"`".to_string())?;
+            push(d, "[gpu] device")?;
+        }
+        for (i, e) in self.pci_passthrough.iter().enumerate() {
+            push(&e.device, &format!("[[pci_passthrough]][{i}] device"))?;
+        }
+        Ok(out)
+    }
+
     pub fn policy_memory(&self) -> Option<&PolicyMemory> {
         let m = &self.policy.memory;
         if m.min_mb.is_none()
@@ -719,6 +832,49 @@ impl Profile {
                 caps.backend_name,
             ));
         }
+
+        // ---- pci passthrough ----
+        match self.claimed_pci_functions() {
+            Err(e) => issues.push(e),
+            Ok(claimed) => {
+                if !claimed.is_empty() && !caps.supports_pci_passthrough_at_boot {
+                    issues.push(format!(
+                        "this profile claims {} PCI function(s) at boot; {} does not \
+                         support PCI passthrough.", claimed.len(), caps.backend_name,
+                    ));
+                }
+                // THE REFUSAL THAT MAKES A PASSTHROUGH ROOT SAFE.
+                //
+                // A passthrough root emits no disk at all. If no PCI
+                // function is claimed either, the guest is created with
+                // NO boot source, and the failure surfaces inside guest
+                // firmware as "no bootable device" — a symptom that names
+                // nothing about the manifest and offers no path back to
+                // the cause. Refuse here, where the operator is looking at
+                // the file that is wrong.
+                if self.root_is_passthrough() && claimed.is_empty() {
+                    issues.push(
+                        "storage.root.kind = \"pci-passthrough\" says the root disk arrives \
+                         inside a PCI function, but no [[pci_passthrough]] entry (and no \
+                         [gpu] passthrough) claims one — this guest would boot with no \
+                         disk at all.".into());
+                }
+            }
+        }
+        // A passthrough root that ALSO names a dom0 path is the libvirt
+        // contradiction in manifest form: a config pointing at a device
+        // node the host's own configuration guarantees cannot appear.
+        if self.root_is_passthrough()
+            && (self.storage.root.source.is_some() || self.storage.root.path.is_some())
+        {
+            issues.push(format!(
+                "storage.root.kind = \"pci-passthrough\" means dom0 cannot see this disk, \
+                 but storage.root also names {:?} — dom0 will have no such device once \
+                 the controller is bound away. Drop the source/path.",
+                self.storage.root.source.as_deref()
+                    .or(self.storage.root.path.as_deref()).unwrap_or(""),
+            ));
+        }
         issues
     }
 }
@@ -783,6 +939,163 @@ impl BackendCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------
+    // [[pci_passthrough]] and the passthrough root (ruling 7ad12b80).
+    //
+    // These exist because the Windows guest is the first whose root disk
+    // dom0 cannot see. Everything below is about the manifest being able
+    // to SAY that, and refusing the near-misses that would otherwise
+    // surface as an unbootable guest with a symptom that names nothing.
+
+    fn win_toml(storage: &str, pci: &str) -> String {
+        format!(r#"
+            [profile]
+            name = "windows"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "16G"
+            memory_idle = "8G"
+            memory_minimum = "4G"
+            vcpus_active = 8
+            vcpus_idle = 4
+            vcpus_minimum = 2
+            [storage]
+            {storage}
+            {pci}
+        "#)
+    }
+
+    #[test]
+    fn normalize_bdf_widens_short_form_and_rejects_non_addresses() {
+        assert_eq!(normalize_bdf("03:00.0").as_deref(),      Some("0000:03:00.0"));
+        assert_eq!(normalize_bdf("0000:03:00.0").as_deref(), Some("0000:03:00.0"));
+        assert_eq!(normalize_bdf(" 00:02.0 ").as_deref(),    Some("0000:00:02.0"));
+        assert_eq!(normalize_bdf("0000:1F:0A.7").as_deref(), Some("0000:1f:0a.7"));
+        // Not addresses. `None` means "not a BDF", never "a different BDF".
+        assert_eq!(normalize_bdf("/dev/nvme1n1"), None);
+        assert_eq!(normalize_bdf("3:0.0"),        None);   // unpadded
+        assert_eq!(normalize_bdf("0000:03:00"),   None);   // no function
+        assert_eq!(normalize_bdf(""),             None);
+    }
+
+    #[test]
+    fn one_function_written_two_ways_is_still_one_function() {
+        // The trap this closes: [gpu] says 0000:00:02.0 and someone adds
+        // [[pci_passthrough]] device = "00:02.0" meaning a different card.
+        // String comparison would pass both to libxl, which fails at
+        // create with a message about neither line.
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "block", source = "/dev/nvme0n1" }
+               "#,
+            r#"[gpu]
+               mode = "passthrough"
+               device = "0000:00:02.0"
+               [[pci_passthrough]]
+               device = "00:02.0"
+               "#)).unwrap();
+        let err = p.claimed_pci_functions().unwrap_err();
+        assert!(err.contains("already"), "want a twice-claimed refusal, got: {err}");
+        assert!(err.contains("0000:00:02.0"), "must name the function: {err}");
+    }
+
+    #[test]
+    fn gpu_and_pci_entries_fold_into_one_canonical_list() {
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "block", source = "/dev/nvme0n1" }"#,
+            r#"[gpu]
+               mode = "passthrough"
+               device = "00:02.0"
+               [[pci_passthrough]]
+               device = "0000:03:00.0"
+               description = "Toshiba XG5"
+               "#)).unwrap();
+        assert_eq!(p.claimed_pci_functions().unwrap(),
+                   vec!["0000:00:02.0".to_string(), "0000:03:00.0".to_string()]);
+    }
+
+    #[test]
+    fn malformed_bdf_is_named_not_skipped() {
+        // Skipping would produce a guest silently missing the device it
+        // was promised — the failure would land at first boot, far from
+        // the typo.
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "block", source = "/dev/nvme0n1" }"#,
+            r#"[[pci_passthrough]]
+               device = "/dev/nvme1n1"
+               "#)).unwrap();
+        let err = p.claimed_pci_functions().unwrap_err();
+        assert!(err.contains("/dev/nvme1n1"), "must quote the offender: {err}");
+        assert!(err.contains("pci_passthrough"), "must name where: {err}");
+    }
+
+    #[test]
+    fn passthrough_root_with_no_pci_entry_is_refused() {
+        // THE CORE REFUSAL. Without it this manifest creates a domain with
+        // no disk whatsoever and the operator sees a firmware "no bootable
+        // device" screen that says nothing about the file that is wrong.
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "pci-passthrough" }"#, "")).unwrap();
+        assert!(p.root_is_passthrough());
+        let issues = p.validate_against(&BackendCapabilities::xen_reference());
+        assert!(issues.iter().any(|i| i.contains("no disk at all")),
+                "expected the empty-guest refusal, got: {issues:?}");
+    }
+
+    #[test]
+    fn passthrough_root_with_a_pci_entry_validates_clean() {
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "pci-passthrough" }"#,
+            r#"[[pci_passthrough]]
+               device = "0000:03:00.0"
+               description = "Toshiba XG5 - Windows boot disk"
+               "#)).unwrap();
+        let issues = p.validate_against(&BackendCapabilities::xen_reference());
+        assert!(issues.is_empty(), "expected a clean profile, got: {issues:?}");
+    }
+
+    #[test]
+    fn passthrough_root_that_also_names_a_dom0_path_is_refused() {
+        // This is the operator's libvirt contradiction in manifest form: a
+        // config naming a device node the host's own configuration
+        // guarantees cannot appear (ruling 28378493). Caught at validate
+        // time rather than at domain start.
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "pci-passthrough", source = "/dev/nvme1n1" }"#,
+            r#"[[pci_passthrough]]
+               device = "0000:03:00.0"
+               "#)).unwrap();
+        let issues = p.validate_against(&BackendCapabilities::xen_reference());
+        assert!(issues.iter().any(|i| i.contains("/dev/nvme1n1")),
+                "the refusal must quote the impossible node: {issues:?}");
+    }
+
+    #[test]
+    fn a_backend_without_pci_passthrough_refuses_the_claim() {
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "pci-passthrough" }"#,
+            r#"[[pci_passthrough]]
+               device = "0000:03:00.0"
+               "#)).unwrap();
+        let mut caps = BackendCapabilities::xen_reference();
+        caps.supports_pci_passthrough_at_boot = false;
+        let issues = p.validate_against(&caps);
+        assert!(issues.iter().any(|i| i.contains("PCI passthrough")),
+                "expected a capability refusal: {issues:?}");
+    }
+
+    #[test]
+    fn absent_pci_passthrough_section_stays_empty_and_silent() {
+        // Every manifest written before this feature must keep validating
+        // exactly as it did. The Ubuntu lift is the one that matters.
+        let p = Profile::from_str(&win_toml(
+            r#"root = { kind = "block", source = "/dev/nvme0n1" }"#, "")).unwrap();
+        assert!(p.pci_passthrough.is_empty());
+        assert!(!p.root_is_passthrough());
+        assert_eq!(p.claimed_pci_functions().unwrap(), Vec::<String>::new());
+        assert!(p.validate_against(&BackendCapabilities::xen_reference()).is_empty());
+    }
 
     #[test]
     fn parse_size_handles_units() {

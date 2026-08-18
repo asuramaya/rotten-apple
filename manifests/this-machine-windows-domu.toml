@@ -1,0 +1,134 @@
+# Windows as a Xen domU, booting off its own NVMe controller.
+#
+# THE SHAPE, and why it differs from the Ubuntu lift.
+#
+# this-machine-ubuntu-domu.toml hands the guest a BLOCK DEVICE: dom0 keeps
+# the Samsung controller, sees /dev/nvme0n1, and passes it through the
+# phy: backend. That works because dom0 can see the disk.
+#
+# Windows cannot be lifted that way on this machine. Its disk hangs off a
+# SECOND controller — the Toshiba XG5 at 0000:03:00.0 — which is already
+# bound away from dom0's nvme driver. dom0 has no /dev/nvme1n1 and will
+# never have one while the guest owns the controller. So there is nothing
+# for [storage] to name, and `storage.root.kind = "pci-passthrough"` says
+# exactly that: the root disk arrives inside a PCI function, not as a
+# block device. No disk is planned; the guest finds its own.
+#
+# That older manifest argues against NVMe controller passthrough because
+# "it would lock all storage into one guest." Sound reasoning, expired
+# premise: it was written when this machine had ONE NVMe. It has two, on
+# separate controllers, in separate IOMMU groups. Passing the Toshiba
+# through locks nothing that dom0 or the Ubuntu guest wants.
+#
+# MEASURED ON THIS MACHINE, 2026-08-18:
+#   lspci -k -s 03:00.0        -> Toshiba XG5 NVMe SSD Controller
+#                                 Kernel driver in use: vfio-pci
+#   ls /sys/kernel/iommu_groups/18/devices/
+#                              -> 0000:03:00.0        (alone; clean group)
+#   ls /dev/nvme*              -> nvme0* only         (the Samsung)
+#
+# The controller is bound to vfio-pci today, for the operator's KVM setup.
+# For Xen it must be bound to xen-pciback instead — one binding target
+# changes, nothing else about the disk. See ruling 7ad12b80.
+#
+# NOT YET BOOTABLE. This manifest is complete and validates; the guest
+# will not start until task #5 lands a device model. Windows is an
+# unmodified OS: it needs full HVM with firmware (OVMF) and an emulated
+# chipset, which is a qemu-dm this dom0 does not ship. The manifest is
+# written first deliberately, so #5 is decided against a real guest
+# rather than a hypothetical one.
+
+[profile]
+name           = "windows-domu"
+schema_version = "1"
+description    = "Windows, booting natively off the Toshiba XG5 whose NVMe controller (0000:03:00.0) is handed to the guest whole. No dom0-visible disk by construction."
+type           = "appliance"
+
+[meta]
+license              = "personal"
+attestation_required = false
+
+# ---------------------------------------------------------------------------
+# Resources.
+#
+# Host is 61 GiB / 20 threads. The Ubuntu desktop guest is the primary and
+# claims the bulk; Windows is a secondary that should not be able to
+# starve it, so these are deliberately modest and balloon down hard when
+# it is not in focus. Absolute units, not percentages — the manifest stays
+# meaningful if cloned to another machine, where it will simply be wrong
+# in a visible way rather than silently rescaled.
+[resources]
+memory_active  = "16384M"
+memory_idle    = "4096M"
+memory_minimum = "2048M"
+vcpus_active   = 8
+vcpus_idle     = 2
+vcpus_minimum  = 2
+prefer_p_cores = true
+
+# ---------------------------------------------------------------------------
+# Storage — none that dom0 can see.
+#
+# There is no `source` and no `path`, and adding one is refused at
+# validate time: naming a device node that dom0's own configuration
+# guarantees cannot appear is precisely the contradiction that left the
+# operator's libvirt domain unstartable (ruling 28378493). The manifest
+# will not let that be written down twice.
+[storage]
+root = { kind = "pci-passthrough" }
+
+# ---------------------------------------------------------------------------
+# The controller itself.
+[[pci_passthrough]]
+device      = "0000:03:00.0"
+description = "Toshiba XG5 NVMe controller — Windows boot disk. Alone in IOMMU group 18. Currently bound to vfio-pci; Xen needs it on xen-pciback."
+
+# ---------------------------------------------------------------------------
+# Network — emulated NIC, because the guest is unmodified.
+#
+# HVM guests get VIF_IOEMU so Windows sees a NIC at boot without needing
+# PV drivers installed first. Xen PV network drivers can be installed
+# inside the guest afterwards; that is an optimisation, not a dependency.
+[network]
+mode = "bridge"
+
+[[network.interfaces]]
+name   = "primary"
+mac    = "auto"
+egress = "any"
+
+# ---------------------------------------------------------------------------
+# GPU — none, for now.
+#
+# The iGPU (0000:00:02.0) belongs to the Ubuntu desktop guest, and one
+# physical function cannot go to two guests. Windows gets emulated display
+# through the device model when #5 lands. The dGPU is a pool accelerator
+# delegated per-application, not a whole-guest grant, so it is not claimed
+# here either.
+[gpu]
+mode = "none"
+
+[audio]
+mode = "none"
+
+# ---------------------------------------------------------------------------
+# TPM — none, pending #6.
+#
+# Windows 11 requires a TPM to INSTALL and to unlock BitLocker; it does
+# not re-check at every boot of an already-installed system. So an
+# existing unencrypted install boots without one, and this is set to none
+# so the manifest validates today rather than declaring a device that does
+# not exist yet.
+#
+# IF THIS DISK IS BITLOCKER-ENCRYPTED, that changes: the guest will demand
+# a TPM that isn't there, and the recovery key becomes the only way in.
+# Confirm before first boot. swtpm (#6) is the fix, and it forces HVM —
+# which this guest already is, so nothing else moves.
+[tpm]
+mode = "none"
+
+[autostart]
+enabled = false          # secondary guest; the operator starts it deliberately
+
+[orchestration]
+priority = "secondary"

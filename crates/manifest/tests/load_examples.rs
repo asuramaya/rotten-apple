@@ -65,3 +65,41 @@ fn icloud_keychain_appliance_sizing_is_small() {
     assert_eq!(p.resources.memory_minimum_bytes, 128u64 << 20);        // 128M
     assert_eq!(p.autostart.suspend_after_idle, Some(30));              // 30s
 }
+
+// ---------------------------------------------------------------------------
+// The Windows guest — the first manifest whose root disk dom0 cannot see.
+
+const WINDOWS_DOMU_TOML: &str = "../../manifests/this-machine-windows-domu.toml";
+
+#[test]
+fn windows_domu_loads_and_validates_on_xen() {
+    let p = Profile::load(WINDOWS_DOMU_TOML).expect("load this-machine-windows-domu");
+    assert_eq!(p.name(), "windows-domu");
+    assert_eq!(*p.kind(), ProfileKind::Appliance);
+
+    // The whole point: no dom0-visible root, and a PCI function that
+    // carries it. Either half alone is a guest that cannot boot.
+    assert!(p.root_is_passthrough(), "root must be pci-passthrough");
+    assert!(p.storage.root.source.is_none() && p.storage.root.path.is_none(),
+            "dom0 has no such device; naming one is the libvirt contradiction");
+    assert_eq!(p.claimed_pci_functions().unwrap(), vec!["0000:03:00.0".to_string()]);
+
+    let xen = p.validate_against(&BackendCapabilities::xen_reference());
+    assert!(xen.is_empty(), "windows-domu on xen had issues: {xen:?}");
+}
+
+#[test]
+fn windows_domu_is_not_claimed_by_the_igpu() {
+    // 0000:00:02.0 belongs to the Ubuntu desktop guest. One physical
+    // function cannot be granted to two guests, and nothing in the schema
+    // would catch that across two files — so it is asserted here, where
+    // both manifests are in view.
+    let win = Profile::load(WINDOWS_DOMU_TOML).unwrap();
+    let ubu = Profile::load("../../manifests/this-machine-ubuntu-domu.toml").unwrap();
+    let win_fns = win.claimed_pci_functions().unwrap();
+    let ubu_fns = ubu.claimed_pci_functions().unwrap();
+    for f in &win_fns {
+        assert!(!ubu_fns.contains(f),
+                "{f} is claimed by BOTH this-machine guests: win={win_fns:?} ubu={ubu_fns:?}");
+    }
+}

@@ -138,18 +138,32 @@ pub enum DisplayPlan {
 impl DomainConfigPlan {
     pub fn from_profile(profile: &Profile, mode: XenDomainMode) -> Result<Self> {
         // ---- root disk ----
-        let root_src = profile.storage.root.source.as_deref()
-            .or(profile.storage.root.path.as_deref())
-            .ok_or_else(|| BackendError::insufficient_resources(
-                "storage.root.source or storage.root.path is required for the Xen backend"))?;
-        let (root_format, root_backend) = pick_format_backend(&profile.storage.root.kind);
-        let mut disks = vec![DiskPlan {
-            source: strip_phy_prefix(root_src).to_string(),
-            vdev: "xvda".into(),
-            readwrite: !is_readonly_mode(&profile.storage.root.mode),
-            format: root_format,
-            backend: root_backend,
-        }];
+        // A PASSTHROUGH ROOT EMITS NO DISK. The guest's root lives behind
+        // a PCI function handed over whole (its own NVMe controller), so
+        // dom0 has no block device to attach and must not invent one.
+        // Every guest before Windows had a dom0-visible root, which is why
+        // this was an unconditional requirement rather than a case.
+        //
+        // Note this must be decided BEFORE pick_format_backend: that
+        // function's catch-all arm would quietly map "passthrough" to
+        // qcow2+qdisk and hand libxl a nonexistent file.
+        let mut disks: Vec<DiskPlan> = Vec::new();
+        if !profile.root_is_passthrough() {
+            let root_src = profile.storage.root.source.as_deref()
+                .or(profile.storage.root.path.as_deref())
+                .ok_or_else(|| BackendError::insufficient_resources(
+                    "storage.root.source or storage.root.path is required for the Xen \
+                     backend (or set kind = \"pci-passthrough\" if this guest's root arrives \
+                     inside a PCI function it is given whole)"))?;
+            let (root_format, root_backend) = pick_format_backend(&profile.storage.root.kind);
+            disks.push(DiskPlan {
+                source: strip_phy_prefix(root_src).to_string(),
+                vdev: "xvda".into(),
+                readwrite: !is_readonly_mode(&profile.storage.root.mode),
+                format: root_format,
+                backend: root_backend,
+            });
+        }
 
         // ---- extra disks ----
         for (i, extra) in profile.storage.extra_disks.iter().enumerate() {
@@ -157,10 +171,14 @@ impl DomainConfigPlan {
                 .or(extra.path.as_deref())
                 .ok_or_else(|| BackendError::insufficient_resources(
                     "extra_disks[].source or extra_disks[].path is required"))?;
+            let _ = i;
             let (fmt, be) = pick_format_backend(&extra.kind);
             disks.push(DiskPlan {
                 source: strip_phy_prefix(src).to_string(),
-                vdev: format!("xvd{}", (b'b' + i as u8) as char),
+                // Letter follows the disks already planned, not the loop
+                // index: with a passthrough root there is no xvda, so the
+                // first extra disk is xvda rather than a gap at xvdb.
+                vdev: format!("xvd{}", (b'a' + (disks.len() as u8)) as char),
                 readwrite: !is_readonly_mode(&extra.mode),
                 format: fmt,
                 backend: be,
@@ -186,17 +204,30 @@ impl DomainConfigPlan {
         //
         // FUTURE: extra `[[pci_passthrough]]` entries from the manifest
         // (dGPU, NICs, USB controllers) once the schema lands.
+        // `claimed_pci_functions` folds [gpu] and [[pci_passthrough]] into
+        // one canonical, deduped list and names the offender on a malformed
+        // or twice-claimed BDF. Handing libxl the same function twice is a
+        // create-time failure with an unhelpful message; catching it here
+        // points at the line in the manifest instead.
+        let claimed = profile.claimed_pci_functions()
+            .map_err(BackendError::insufficient_resources)?;
         let mut pci_devices: Vec<PciAddr> = Vec::new();
-        if profile.gpu.mode == "passthrough" {
-            let bdf = profile.gpu.device.as_deref().ok_or_else(||
-                BackendError::insufficient_resources(
-                    "[gpu] mode = \"passthrough\" requires `device = \"<BDF>\"` \
-                     to identify which PCI function to attach to the guest"))?;
+        for bdf in &claimed {
             let addr: PciAddr = bdf.parse().map_err(|e: String|
                 BackendError::insufficient_resources(format!(
-                    "[gpu] device = {bdf:?}: {e} \
-                     (expected `0000:00:02.0` or `00:02.0` form)")))?;
+                    "pci passthrough {bdf:?}: {e}")))?;
             pci_devices.push(addr);
+        }
+
+        // A passthrough root with nothing passed through is a guest with no
+        // boot source. libxl would create it happily and the guest firmware
+        // would report "no bootable device" — a symptom that names nothing
+        // about the manifest. Refuse where the cause is legible.
+        if profile.root_is_passthrough() && pci_devices.is_empty() {
+            return Err(BackendError::insufficient_resources(
+                "storage.root.kind = \"pci-passthrough\" says the root disk arrives inside a \
+                 PCI function, but no [[pci_passthrough]] entry claims one — this guest \
+                 would be created with no disk at all"));
         }
 
         // ---- boot: direct kernel vs bootloader ----
@@ -482,7 +513,20 @@ fn resolve_disk_source_at(
 /// data while guessing wrong toward "qemu file" just costs ~80 MB.
 fn pick_format_backend(kind: &str) -> (DiskFormat, DiskBackend) {
     match kind {
-        "block" | "raw-block" | "phy" =>
+        // "passthrough" here means WHOLE-DISK/PARTITION passthrough of a
+        // device dom0 CAN see — the phy: backend, raw. It was missing from
+        // this arm, so it fell to the catch-all and planned as qcow2 on
+        // qdisk; ubuntu-desktop.example.toml ships exactly that spelling
+        // against /dev/nvme0n1p2, so an operator starting from the shipped
+        // example would get qdisk trying to read a qcow2 header off a raw
+        // ext4 partition. Not destructive (the catch-all was chosen to
+        // fail safe), but a guest that will not attach and an error that
+        // mentions neither the manifest nor the word passthrough.
+        //
+        // Distinct from storage.root.kind = "pci-passthrough", which means
+        // dom0 cannot see the disk at all and plans NO disk (ruling
+        // 7ad12b80). Same English word, opposite visibility.
+        "block" | "raw-block" | "phy" | "passthrough" =>
             (DiskFormat::Raw, DiskBackend::Phy),
         "raw" | "raw-file" =>
             (DiskFormat::Raw, DiskBackend::Qdisk),
@@ -1210,6 +1254,108 @@ mod tests {
                 "error must name the unmatched serial: {msg}");
     }
 
+    // -----------------------------------------------------------------
+    // Windows-as-domU: a root disk dom0 cannot see (ruling 7ad12b80).
+
+    fn win(storage: &str, pci: &str) -> Profile {
+        load(&format!(r#"
+            [profile]
+            name = "windows"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "16G"
+            memory_idle = "8G"
+            memory_minimum = "4G"
+            vcpus_active = 8
+            vcpus_idle = 4
+            vcpus_minimum = 2
+            [storage]
+            {storage}
+            {pci}
+        "#))
+    }
+
+    #[test]
+    fn pci_passthrough_root_plans_no_disk_but_carries_the_function() {
+        let p = win(r#"root = { kind = "pci-passthrough" }"#,
+                    r#"[[pci_passthrough]]
+                       device = "0000:03:00.0"
+                       description = "Toshiba XG5"
+                       "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert!(plan.disks.is_empty(),
+                "a disk dom0 cannot see must not be planned: {:?}", plan.disks);
+        assert_eq!(plan.pci_devices.len(), 1);
+        assert_eq!(plan.pci_devices[0].bus, 0x03);
+        assert_eq!(plan.pci_devices[0].device, 0x00);
+        assert_eq!(plan.pci_devices[0].function, 0);
+    }
+
+    #[test]
+    fn pci_passthrough_root_without_a_function_is_refused_at_plan_time() {
+        // Without this the domain is created with nothing to boot and the
+        // operator meets a firmware "no bootable device" screen that says
+        // nothing about the manifest.
+        let p = win(r#"root = { kind = "pci-passthrough" }"#, "");
+        let err = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("no disk at all"), "got: {msg}");
+    }
+
+    #[test]
+    fn a_function_claimed_twice_is_refused_before_libxl_sees_it() {
+        let p = win(r#"root = { kind = "pci-passthrough" }"#,
+                    r#"[[pci_passthrough]]
+                       device = "0000:03:00.0"
+                       [[pci_passthrough]]
+                       device = "03:00.0"
+                       "#);
+        let err = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap_err();
+        assert!(format!("{err}").contains("already"), "got: {err}");
+    }
+
+    #[test]
+    fn extra_disks_start_at_xvda_when_the_root_is_passed_through() {
+        // The vdev letter used to derive from the loop index, which assumed
+        // a root at xvda. With no root disk that left a hole at xvda and
+        // started the guest's only disk at xvdb.
+        let p = win(r#"root = { kind = "pci-passthrough" }
+                       extra_disks = [ { kind = "qcow2", path = "/var/lib/x/data.qcow2" } ]"#,
+                    r#"[[pci_passthrough]]
+                       device = "0000:03:00.0"
+                       "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.disks.len(), 1);
+        assert_eq!(plan.disks[0].vdev, "xvda", "no gap where the root would be");
+    }
+
+    #[test]
+    fn a_normal_root_still_takes_xvda_and_extras_follow_at_xvdb() {
+        // The regression guard for the vdev change: every pre-existing
+        // profile must letter exactly as it did before.
+        let p = win(r#"root = { kind = "block", source = "/dev/nvme0n1" }
+                       extra_disks = [ { kind = "qcow2", path = "/var/lib/x/a.qcow2" },
+                                       { kind = "qcow2", path = "/var/lib/x/b.qcow2" } ]"#, "");
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.disks.iter().map(|d| d.vdev.as_str()).collect::<Vec<_>>(),
+                   vec!["xvda", "xvdb", "xvdc"]);
+    }
+
+    #[test]
+    fn gpu_and_extra_pci_functions_both_reach_the_plan() {
+        let p = win(r#"root = { kind = "block", source = "/dev/nvme0n1" }"#,
+                    r#"[gpu]
+                       mode = "passthrough"
+                       device = "0000:00:02.0"
+                       [[pci_passthrough]]
+                       device = "0000:03:00.0"
+                       "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.pci_devices.len(), 2,
+                   "[gpu] and [[pci_passthrough]] must compose: {:?}", plan.pci_devices);
+    }
+
     #[test]
     fn plan_pcidevs_carries_passthrough_gpu_bdf() {
         // Pre-2026-05-07 the manifest's [gpu] mode = "passthrough"
@@ -1514,6 +1660,10 @@ mod tests {
         assert_eq!(pick_format_backend("qcow2"),  (DiskFormat::Qcow2, DiskBackend::Qdisk));
         assert_eq!(pick_format_backend("vhd"),    (DiskFormat::Vhd,   DiskBackend::Qdisk));
         assert_eq!(pick_format_backend("vhdx"),   (DiskFormat::Vhd,   DiskBackend::Qdisk));
+        // Regression: shipped in ubuntu-desktop.example.toml, silently
+        // planned as qcow2+qdisk until 2026-08-18.
+        assert_eq!(pick_format_backend("passthrough"),
+                   (DiskFormat::Raw, DiskBackend::Phy));
     }
 
     #[test]

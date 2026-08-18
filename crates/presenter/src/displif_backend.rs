@@ -1230,14 +1230,55 @@ pub fn serve(
                             // GUEST's systemd what its DM is, so deriving a
                             // concrete name here is not available. The alias
                             // is what makes one sentence correct everywhere.
+                            //
+                            // ...FOR GUESTS THAT HAVE A DISPLAY MANAGER AT
+                            // ALL, which is the boundary the gdm3 fix never
+                            // questioned (Ptah VIII, ruling 2c4d4d72). It
+                            // generalised from ONE display manager to ANY
+                            // display manager and stopped there. A guest
+                            // running sway/Hyprland/cage from a getty
+                            // autologin, `startx` from a TTY, or a user-level
+                            // unit has no `display-manager.service`, and
+                            // systemd answers `LoadState=not-found` /
+                            // "Unit display-manager.service could not be
+                            // found." — measured.
+                            //
+                            // So the harm criterion three lines up STILL
+                            // APPLIED: "a wrong SPECIFIC instruction ... sends
+                            // someone already blind to a unit that does not
+                            // exist on their box." Only the reason changed.
+                            // And the comment's own example list names `sway
+                            // greetd` — sway being among the desktops most
+                            // often launched with NO display manager at all,
+                            // so it cited the very population its commonest
+                            // configuration excluded.
+                            //
+                            // THE GENERAL LESSON, worth more than this fix:
+                            // at every allowlist -> derivation fix, ask
+                            // WHETHER THE DERIVED ANSWER HAS A ZERO CASE.
+                            // This is the third instance today of a fix that
+                            // generalised across a category's members and left
+                            // the category's own boundary unexamined
+                            // (key_bridge's PAM names, boot_mode's DM
+                            // allowlist, this). All three had a zero case;
+                            // none of the three fixes considered it.
+                            //
+                            // Since dom0 cannot interrogate the guest, the
+                            // sentence must COVER both cases rather than pick
+                            // a better one. Two branches, no guessing.
                             log(&format!(
                                 "FB_ATTACH fb={fb_cookie:#x} references a dbuf from \
                                  before this presenter started — cannot paint it. \
-                                 Rebuild the guest's buffers by restarting its \
-                                 desktop session: inside the guest, run \
-                                 `systemctl restart display-manager.service` \
-                                 (that alias resolves to whichever DM it runs — \
-                                 gdm, sddm, lightdm, greetd)."));
+                                 The guest's compositor must build fresh buffers. \
+                                 INSIDE THE GUEST: if it uses a display manager, \
+                                 run `systemctl restart display-manager.service` \
+                                 (that alias resolves to whichever it runs — gdm, \
+                                 sddm, lightdm, greetd). If it has NO display \
+                                 manager — sway, Hyprland or cage started from a \
+                                 TTY, `startx`, or a user unit — that command will \
+                                 report \"Unit ... could not be found\"; instead log \
+                                 out of the desktop session and back in, or restart \
+                                 the compositor itself."));
                         } else {
                             log(&format!(
                                 "FB_ATTACH fb={fb_cookie:#x} dbuf={dbuf_cookie:#x} \

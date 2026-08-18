@@ -1119,8 +1119,36 @@ fn cmd_recover() -> ExitCode {
     match started {
         Some(dm) => eprintln!("          → {dm} started"),
         None => {
-            eprintln!("          (no DM started cleanly — log in via tty1 or reboot)");
-            had_error = true;
+            // THE ZERO CASE, and it used to be reported as a failure.
+            // Applying Ptah VIII's question from ruling 2c4d4d72 — "does the
+            // derived answer have a zero case, and what happens there?" — to
+            // this site rather than only to the one they found. On a host
+            // that legitimately has NO display manager (sway/Hyprland/cage
+            // from a getty autologin, startx, a user unit), every start above
+            // fails because there is nothing to start, and this printed a
+            // warning and set had_error. NOTHING WENT WRONG on such a host:
+            // recover did its job, and the desktop is simply not started by a
+            // unit. Calling a correct configuration an error is the same
+            // defect family one step down — a report that is true about the
+            // proximate fact and false about the situation.
+            match boot_mode::detect_display_manager() {
+                boot_mode::DisplayManager::None
+                | boot_mode::DisplayManager::NoManagerButGraphicalSession(_) => {
+                    eprintln!(
+                        "          this host has no display-manager unit, so there \
+                         was nothing to start — that is normal for a desktop \
+                         launched from a TTY (sway, Hyprland, cage, startx) or a \
+                         user-level unit. Log in on a TTY and start your \
+                         compositor as usual. Not an error."
+                    );
+                }
+                // We could not establish it, or there IS a unit and it would
+                // not start. Both are real problems worth flagging.
+                _ => {
+                    eprintln!("          (no DM started cleanly — log in via tty1 or reboot)");
+                    had_error = true;
+                }
+            }
         }
     }
     eprintln!();

@@ -309,7 +309,87 @@ fn strip_phy_prefix(s: &str) -> &str {
 /// serial is a correctness matter, not a convenience.
 pub fn resolve_disk_source(source: &str) -> Result<String> {
     use std::path::Path;
+    if let Some(uuid) = source.strip_prefix("/dev/disk/by-partuuid/") {
+        return resolve_partuuid_at(uuid, Path::new("/dev"), Path::new("/sys/class/block"));
+    }
     resolve_disk_source_at(source, Path::new("/dev"), Path::new("/sys/class/nvme"))
+}
+
+/// Resolve a `by-partuuid` name through the kernel's own `uevent`, no udev.
+///
+/// **This is the mechanism that dissolves the by-id prefix seam rather than
+/// guarding it** (Ptah VIII, following `b36ed9b6`). The kernel publishes
+/// `PARTUUID=` in `/sys/class/block/<dev>/uevent` — measured on this host:
+///
+/// ```text
+/// MAJOR=259 MINOR=3 DEVNAME=nvme0n1p3 DEVTYPE=partition DISKSEQ=10 PARTN=3
+/// PARTUUID=70c211d6-4c5a-4684-aad9-215148c4b978
+/// ```
+///
+/// It is there for the same reason `/sys/class/nvme/*/serial` is: the KERNEL
+/// wrote it, not a userspace daemon. It comes from the GPT, so it survives
+/// controller flips, cable swaps and reordering — and it is
+/// **transport-independent**, working identically for `sd*`, `nvme*`, `vd*`
+/// and `mmcblk*`.
+///
+/// That matters because the by-id fix left an asymmetry: NVMe hosts got
+/// serial-matched stability while SATA/SAS hosts fell back to `/dev/sda3`,
+/// which is assigned in probe-completion order and can shift across a reboot.
+/// A better state than the refusal it replaced, and a **less visible** one —
+/// nothing would ever surface the difference. PARTUUID removes it.
+///
+/// ## The limit, measured rather than assumed
+///
+/// **A whole disk has NO PARTUUID.** `/sys/class/block/nvme0n1/uevent` reports
+/// `DEVTYPE=disk` and no `PARTUUID` field at all. So this cannot be the only
+/// mechanism: whole-disk and loop sources still need the existing paths, and
+/// the by-id/serial route stays. Verified against the live manifest, whose
+/// sources are `-part3`/`-part2` partitions plus a `/dev/loop7` — so the
+/// partition cases this covers are the real ones.
+fn resolve_partuuid_at(
+    uuid: &str,
+    dev_root: &std::path::Path,
+    sys_block: &std::path::Path,
+) -> Result<String> {
+    let wanted = uuid.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return Err(BackendError::insufficient_resources(
+            "disk source names an empty PARTUUID".to_string()));
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(sys_block)
+        .map_err(|e| BackendError::insufficient_resources(format!(
+            "PARTUUID {wanted}: cannot scan {}: {e}", sys_block.display())))?
+        .filter_map(|e| e.ok())
+        .collect();
+    // Deterministic order, so two devices claiming one PARTUUID (a cloned
+    // disk) resolve the same way every boot rather than by readdir luck.
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let uevent = match std::fs::read_to_string(entry.path().join("uevent")) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let found = uevent
+            .lines()
+            .find_map(|l| l.strip_prefix("PARTUUID="))
+            .map(|v| v.trim().to_ascii_lowercase());
+        if found.as_deref() != Some(wanted.as_str()) {
+            continue;
+        }
+        let fallback = entry.file_name().to_string_lossy().into_owned();
+        let devname = uevent
+            .lines()
+            .find_map(|l| l.strip_prefix("DEVNAME="))
+            .map(|v| v.trim().to_string())
+            .unwrap_or(fallback);
+        let node = dev_root.join(devname);
+        return Ok(node.to_string_lossy().into_owned());
+    }
+    Err(BackendError::insufficient_resources(format!(
+        "PARTUUID {wanted} matches no block device in {} — the partition it \
+         names is not present on this host. PARTUUID comes from the GPT and \
+         is published by the kernel, so this is a missing disk, not a missing \
+         udev.", sys_block.display())))
 }
 
 fn resolve_disk_source_at(
@@ -1534,5 +1614,120 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("virbr0/bridge")).unwrap();
         assert_eq!(default_bridge_name_from(root.path()), "virbr0");
+    }
+
+    // ---- PARTUUID resolution (no udev) ------------------------------------
+
+    /// Build a fake /sys/class/block with kernel-shaped uevent files.
+    fn fake_sys_block(dir: &std::path::Path, devs: &[(&str, &str, &str)]) {
+        for (name, devtype, partuuid) in devs {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let mut u = format!("MAJOR=259\nMINOR=1\nDEVNAME={name}\nDEVTYPE={devtype}\n");
+            if !partuuid.is_empty() {
+                u.push_str(&format!("PARTUUID={partuuid}\n"));
+            }
+            std::fs::write(d.join("uevent"), u).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_partuuid_resolves_to_its_device_node_without_udev() {
+        let t = tempfile::tempdir().unwrap();
+        let sys = t.path().join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        fake_sys_block(&sys, &[
+            ("nvme0n1",   "disk",      ""),
+            ("nvme0n1p1", "partition", "0e90f3a3-4e41-4bc5-b16c-8f2fec7262ce"),
+            ("nvme0n1p3", "partition", "70c211d6-4c5a-4684-aad9-215148c4b978"),
+        ]);
+        let got = resolve_partuuid_at(
+            "70c211d6-4c5a-4684-aad9-215148c4b978",
+            std::path::Path::new("/dev"),
+            &sys,
+        ).unwrap();
+        assert_eq!(got, "/dev/nvme0n1p3");
+    }
+
+    /// TRANSPORT-INDEPENDENT, which is the entire point: the same code path
+    /// must resolve a SATA partition. This project has no SATA hardware to
+    /// test on -- that is the audit's own premise -- so the fixture carries
+    /// the kernel's documented shape for `sd*`, and this test is the only
+    /// place the SATA case is exercised at all.
+    #[test]
+    fn the_same_resolution_works_for_sata_which_we_cannot_test_on_metal() {
+        let t = tempfile::tempdir().unwrap();
+        let sys = t.path().join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        fake_sys_block(&sys, &[
+            ("sda",  "disk",      ""),
+            ("sda3", "partition", "abcdef01-2345-6789-abcd-ef0123456789"),
+        ]);
+        let got = resolve_partuuid_at(
+            "abcdef01-2345-6789-abcd-ef0123456789",
+            std::path::Path::new("/dev"),
+            &sys,
+        ).unwrap();
+        assert_eq!(got, "/dev/sda3");
+    }
+
+    /// GPT UUIDs are case-insensitive in practice; a manifest written with
+    /// upper-case must not silently fail to match a lower-case uevent.
+    #[test]
+    fn partuuid_matching_is_case_insensitive() {
+        let t = tempfile::tempdir().unwrap();
+        let sys = t.path().join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        fake_sys_block(&sys, &[("sda3", "partition", "abcdef01-2345-6789-abcd-ef0123456789")]);
+        assert!(resolve_partuuid_at(
+            "ABCDEF01-2345-6789-ABCD-EF0123456789",
+            std::path::Path::new("/dev"), &sys).is_ok());
+    }
+
+    /// A WHOLE DISK HAS NO PARTUUID -- measured on this host
+    /// (`/sys/class/block/nvme0n1/uevent` reports DEVTYPE=disk and no
+    /// PARTUUID). So this mechanism cannot be the only one, and asking for a
+    /// PARTUUID that does not exist must REFUSE rather than fall through to
+    /// some disk that happens to be first.
+    #[test]
+    fn an_absent_partuuid_refuses_rather_than_guessing() {
+        let t = tempfile::tempdir().unwrap();
+        let sys = t.path().join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        fake_sys_block(&sys, &[
+            ("nvme0n1", "disk", ""),
+            ("sda",     "disk", ""),
+        ]);
+        let err = resolve_partuuid_at(
+            "70c211d6-4c5a-4684-aad9-215148c4b978",
+            std::path::Path::new("/dev"), &sys).unwrap_err();
+        assert!(format!("{err}").contains("matches no block device"));
+    }
+
+    #[test]
+    fn an_empty_partuuid_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path()).unwrap();
+        assert!(resolve_partuuid_at("", std::path::Path::new("/dev"), t.path()).is_err());
+    }
+
+    /// THE HOST ORACLE: against this machine's REAL sysfs, the resolver must
+    /// find the actual root partition. Skips elsewhere.
+    #[test]
+    fn resolves_this_hosts_real_root_partuuid() {
+        let sys = std::path::Path::new("/sys/class/block");
+        let uevent = std::path::Path::new("/sys/class/block/nvme0n1p3/uevent");
+        if !uevent.exists() {
+            return;
+        }
+        let text = std::fs::read_to_string(uevent).unwrap();
+        let Some(uuid) = text.lines().find_map(|l| l.strip_prefix("PARTUUID=")) else {
+            return;
+        };
+        assert_eq!(
+            resolve_partuuid_at(uuid.trim(), std::path::Path::new("/dev"), sys).unwrap(),
+            "/dev/nvme0n1p3",
+            "the kernel's own PARTUUID must resolve back to the device it came from"
+        );
     }
 }

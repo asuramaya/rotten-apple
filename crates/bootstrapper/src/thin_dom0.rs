@@ -1824,6 +1824,48 @@ fn pick_stable_path(
     candidates.first().map(|p| p.to_path_buf())
 }
 
+/// A `/dev/disk/by-partuuid/` path for `canonical`, VERIFIED to point back at
+/// it — or `None`.
+///
+/// **Verified at lift time, on the machine being lifted, where udev exists.**
+/// That is what makes this safe to emit for hardware nobody here can test: we
+/// do not reason about what the symlink should be, we read it and confirm it
+/// resolves to the device we mean. If it does not, we emit nothing and the
+/// caller falls back.
+///
+/// WHY THIS EXISTS: the by-id fix (`b36ed9b6`) left an asymmetry. NVMe hosts
+/// get serial-matched stability; SATA/SAS hosts fell back to `/dev/sda3`,
+/// which is assigned in probe-completion order under the async SCSI scan and
+/// can shift across a reboot. That is the exact hazard by-id exists to
+/// prevent — and the same hazard the NVMe path calls a correctness matter,
+/// since the other disk on this machine is the operator's Windows install and
+/// handing it out `rw-exclusive` would eat it. The SATA host was BLOCKED
+/// before the fix and is now quietly exposed: a better state, and a less
+/// visible one (Ptah VIII).
+///
+/// PARTUUID is the kernel's own answer — published in
+/// `/sys/class/block/<dev>/uevent`, not by udev, so `backend-xen` can resolve
+/// it inside dom0 the same way it resolves an NVMe serial, and it is
+/// transport-independent.
+///
+/// DELIBERATELY A FALLBACK, NOT A REPLACEMENT. The NVMe by-id path is working,
+/// well-reasoned and proven on metal; switching it wholesale would churn a
+/// path that is not broken to fix one that is. So this fires only where by-id
+/// would have yielded nothing. Unifying on PARTUUID and retiring the prefix
+/// vocabulary entirely is the larger prize (it would delete the seam rather
+/// than guard it) and belongs to a deliberate decision, not to this fix.
+fn verified_partuuid_path_for(canonical: &Path) -> Option<PathBuf> {
+    let dir = Path::new("/dev/disk/by-partuuid");
+    let target = std::fs::canonicalize(canonical).ok()?;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let link = entry.path();
+        if std::fs::canonicalize(&link).ok()? == target {
+            return Some(link);
+        }
+    }
+    None
+}
+
 /// I/O wrapper: read `/dev/disk/by-id/`, resolve every symlink target,
 /// and call `pick_stable_disk_path`. Falls back to `canonical` if the
 /// directory is missing or no by-id entry matches.
@@ -1852,19 +1894,30 @@ fn stable_disk_path_for(canonical: &Path) -> PathBuf {
 /// udev-less dom0, which is what keeps the guest off the Windows disk when
 /// NVMe enumeration flips.
 fn stable_partition_path_for(canonical: &Path) -> PathBuf {
+    // by-id first (unchanged, proven on metal), then a VERIFIED PARTUUID for
+    // the transports by-id cannot serve, then canonical. Each step is
+    // strictly more stable than the one after it.
+    if let Some(p) = stable_partition_path_by_id(canonical) {
+        return p;
+    }
+    if let Some(p) = verified_partuuid_path_for(canonical) {
+        return p;
+    }
+    canonical.to_path_buf()
+}
+
+fn stable_partition_path_by_id(canonical: &Path) -> Option<PathBuf> {
     let by_id = Path::new("/dev/disk/by-id");
-    let entries: Vec<(PathBuf, PathBuf)> = match std::fs::read_dir(by_id) {
-        Ok(rd) => rd.flatten()
-            .filter_map(|entry| {
-                let link = entry.path();
-                let target = std::fs::canonicalize(&link).ok()?;
-                Some((link, target))
-            })
-            .collect(),
-        Err(_) => return canonical.to_path_buf(),
-    };
+    let entries: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(by_id)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let link = entry.path();
+            let target = std::fs::canonicalize(&link).ok()?;
+            Some((link, target))
+        })
+        .collect();
     pick_stable_partition_path(canonical, &entries)
-        .unwrap_or_else(|| canonical.to_path_buf())
 }
 
 fn uname_release() -> Result<String> {

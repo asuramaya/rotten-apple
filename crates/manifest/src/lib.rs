@@ -1130,6 +1130,31 @@ pub fn by_id_name_resolvable_without_udev(name: &str) -> bool {
     name.starts_with("nvme-") && !name.starts_with("nvme-eui.")
 }
 
+/// Is this a whole disk-source path the backend can resolve without udev?
+///
+/// Broader than [`by_id_name_resolvable_without_udev`], which judges a bare
+/// by-id NAME. This judges a full source string, and it is what the seam
+/// invariant should be checked against once more than one stable scheme
+/// exists.
+///
+/// `/dev/disk/by-partuuid/<uuid>` qualifies because the KERNEL publishes
+/// `PARTUUID=` in `/sys/class/block/<dev>/uevent` — no udev involved, and
+/// transport-independent, so it serves `sd*` and `vd*` where the by-id serial
+/// route serves only NVMe. Anything else must be a path that simply EXISTS in
+/// dom0 (a canonical node like `/dev/sda3` or `/dev/loop7`), which the
+/// backend accepts on its first line.
+pub fn disk_source_resolvable_without_udev(source: &str) -> bool {
+    if let Some(rest) = source.strip_prefix("/dev/disk/by-partuuid/") {
+        return !rest.trim().is_empty();
+    }
+    if let Some(rest) = source.strip_prefix("/dev/disk/by-id/") {
+        return by_id_name_resolvable_without_udev(rest);
+    }
+    // Not a udev-symlink namespace at all — a canonical node. Whether it
+    // exists is dom0's to check; it is not a naming question.
+    !source.starts_with("/dev/disk/")
+}
+
 #[cfg(test)]
 mod by_id_seam_tests {
     use super::by_id_name_resolvable_without_udev as ok;
@@ -1165,5 +1190,36 @@ mod by_id_seam_tests {
         assert!(!ok("usb-Generic_Flash_Disk_12345678"));
         assert!(!ok("ata-Samsung_SSD_860_EVO_1TB_S3Z8NB0K123456"));
         assert!(!ok(""));
+    }
+
+    use super::disk_source_resolvable_without_udev as src_ok;
+
+    /// THE SEAM INVARIANT, now stated over full source strings because more
+    /// than one stable scheme exists. Every path the producer may emit must
+    /// satisfy this, and the backend must resolve exactly these.
+    #[test]
+    fn every_scheme_the_producer_may_emit_is_resolvable() {
+        // by-id, NVMe only -- resolved via /sys/class/nvme/*/serial
+        assert!(src_ok("/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S7U6-part3"));
+        // by-partuuid, any transport -- resolved via /sys/class/block/*/uevent
+        assert!(src_ok("/dev/disk/by-partuuid/70c211d6-4c5a-4684-aad9-215148c4b978"));
+        // canonical nodes -- exist in dom0, kernel-created
+        assert!(src_ok("/dev/sda3"));
+        assert!(src_ok("/dev/nvme0n1p3"));
+        assert!(src_ok("/dev/loop7"));
+    }
+
+    /// The udev-only namespaces that do NOT survive into dom0. These are the
+    /// paths that killed a guest create after conversion.
+    #[test]
+    fn udev_only_namespaces_are_refused() {
+        assert!(!src_ok("/dev/disk/by-id/scsi-SATA_INTEL_SSDSC2BW12_BTHV1234-part3"));
+        assert!(!src_ok("/dev/disk/by-id/wwn-0x500a07511a234567-part3"));
+        assert!(!src_ok("/dev/disk/by-id/nvme-eui.0025385a01b2c3d4"));
+        // by-uuid/by-label are filesystem namespaces, also udev's work
+        assert!(!src_ok("/dev/disk/by-uuid/1234-5678"));
+        assert!(!src_ok("/dev/disk/by-label/rootfs"));
+        // an empty partuuid names nothing
+        assert!(!src_ok("/dev/disk/by-partuuid/"));
     }
 }

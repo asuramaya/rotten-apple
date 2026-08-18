@@ -354,7 +354,7 @@ fn execute_shell_after_teardown() -> io::Result<()> {
         eprintln!();
         eprintln!("    Common next steps:");
         eprintln!("      rotten-apple cockpit                        relaunch the TUI");
-        eprintln!("      rotten-apple boot-mode desktop --reboot     return to gdm");
+        eprintln!("      rotten-apple boot-mode desktop --reboot     return to your desktop");
         eprintln!("      rotten-apple recover                        panic-button: undo cockpit-boot");
         eprintln!();
         eprintln!("    `exit` will end this shell — systemd will NOT auto-relaunch the");
@@ -371,7 +371,7 @@ fn execute_shell_after_teardown() -> io::Result<()> {
 
 /// `[d]` recovery key. The point-of-no-return escape hatch: undoes the
 /// cockpit-boot override AND reboots, so when systemd comes back up
-/// you're at gdm. This is what to press if the cockpit can't establish
+/// you're at your desktop. This is what to press if the cockpit can't establish
 /// itself and you don't want to keep retrying.
 fn execute_disable_cockpit_boot_and_reboot() -> io::Result<()> {
     eprintln!();
@@ -939,7 +939,7 @@ fn run_active(
     // with no getty (the override replaced ExecStart, so systemd won't
     // fall back to login). Drop the user into a root shell on the same
     // tty so they always have a way out — relaunch with `rotten-apple
-    // cockpit`, return to gdm with `boot-mode desktop --reboot`, etc.
+    // cockpit`, return to the desktop with `boot-mode desktop --reboot`, etc.
     if is_on_systemd_cockpit_tty() {
         Ok(PostUiAction::DropToShell)
     } else {
@@ -2168,9 +2168,24 @@ fn action_label(cmd: &Cmd) -> String {
 /// division of the framebuffer that fits inside `xen_drm_front`'s
 /// hardcoded 4095x2047 mode cap. Attaching ABOVE that cap makes the
 /// frontend create one mode DRM then prunes, leaving a connector that is
-/// `connected` with ZERO modes — mutter never modesets and not a single
-/// frame is ever produced (root cause, metal 2026-07-19). Halving keeps
-/// the integer-scale relationship the sink needs for a crisp 2x blit.
+/// `connected` with ZERO modes, WHICH NO COMPOSITOR CAN MODESET — observed
+/// with mutter on metal 2026-07-19, but the constraint is `xen_drm_front`'s,
+/// not GNOME's. Halving keeps the integer-scale relationship the sink needs
+/// for a crisp 2x blit.
+///
+/// THE ATTRIBUTION MATTERED AND RAN THE OPPOSITE WAY TO THE DAY'S OTHER
+/// FINDINGS (Ptah VIII, ruling `3090efe8`). This line used to read "mutter
+/// never modesets", which is a DE-INDEPENDENT CONSTRAINT DOCUMENTED AS
+/// DE-SPECIFIC — making the code look NARROWER than it is. Every other
+/// finding in this audit was a DE-specific assumption making code wrong
+/// elsewhere; this one invites the reverse error. A reader on KDE reasons
+/// "mutter never modesets, but KWin might — perhaps we can relax the cap"
+/// and weakens a workaround that is load-bearing for everyone. A wrong
+/// NARROW attribution invites a wrong NARROWING of the fix.
+///
+/// Both directions come from the same habit — writing down the machine in
+/// front of you — and need opposite corrections, so a sweep tuned only for
+/// the first polarity reads this as clean.
 fn panel_connector_mode() -> (u32, u32) {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     let (mut w, mut h) = read("/sys/class/graphics/fb0/virtual_size")

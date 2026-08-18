@@ -131,6 +131,15 @@ const OPT_CHECKSUM: usize = 64;
 /// signal, and it already fires on every run — including on the file that has
 /// none — so it will not warn you either. **Do not reuse this to verify a
 /// signature without walking the section table first.**
+///
+/// **THAT BOUNDARY IS A TESTED PROPERTY, NOT JUST THIS PARAGRAPH.**
+/// `linear_and_section_walk_agree_without_gaps_and_diverge_with_them` holds a
+/// section-walk reference implementation in the test module and asserts both
+/// halves: identical on a gap-free PE, DIFFERENT on one with an inter-section
+/// gap. It pins the divergence against the spec's algorithm rather than
+/// against a tool version, so it cannot rot when sbsigntool changes — and it
+/// needs no external binary, which matters for a crate that must build for a
+/// dom0 where sbverify does not exist. Prose does not fail; that test does.
 pub fn authenticode_digest(bytes: &[u8], logical_len: usize) -> Result<String, String> {
     let pe_off =
         u32_at(bytes, E_LFANEW).ok_or("truncated before the PE header pointer")? as usize;
@@ -737,6 +746,149 @@ mod tests {
             provenance_state(&artifact, &moved_src),
             Provenance::Diverged { .. }
         ));
+    }
+
+
+    /// A SECTION-WALK reference implementation of the Authenticode digest,
+    /// living in the test module so the production path stays linear.
+    ///
+    /// Ptah VIII's third option, and it defeats the objection I raised to
+    /// their first. Pinning our disagreement against *sbsigntool* would need
+    /// openssl + sbsign + a throwaway key generated at test time — three
+    /// external binaries this crate's tests would then require, in a crate
+    /// that must build for a dom0 where sbverify does not exist at all. This
+    /// needs nothing, and it pins the boundary against **the spec's
+    /// algorithm** rather than a tool version, so it cannot rot when
+    /// sbsigntool changes.
+    ///
+    /// Walks: headers (minus CheckSum, minus DataDirectory[4]) up to
+    /// `SizeOfHeaders`, then section bodies in `PointerToRawData` order, then
+    /// whatever trails them.
+    fn section_walk_digest(b: &[u8], logical_len: usize) -> String {
+        let pe = u32_at(b, E_LFANEW).unwrap() as usize;
+        let opt = pe + 4 + 20;
+        let n_sections = u16_at(b, pe + 4 + 2).unwrap() as usize;
+        let opt_size = u16_at(b, pe + 4 + 16).unwrap() as usize;
+        let dd_start = opt + DD_START_PE32PLUS;
+        let ck = opt + OPT_CHECKSUM;
+        let sec = dd_start + DD_SECURITY * 8;
+        let size_of_headers = u32_at(b, opt + 60).unwrap() as usize;
+
+        let mut h = Sha256::new();
+        let at = |i: usize| b.get(i).copied().unwrap_or(0);
+        let mut feed = |h: &mut Sha256, from: usize, to: usize| {
+            let v: Vec<u8> = (from..to).map(at).collect();
+            h.update(&v);
+        };
+        feed(&mut h, 0, ck);
+        feed(&mut h, ck + 4, sec);
+        feed(&mut h, sec + 8, size_of_headers);
+
+        // Section headers start after the optional header; 40 bytes each.
+        let sec_table = opt + opt_size;
+        let mut bodies: Vec<(usize, usize)> = (0..n_sections)
+            .map(|i| {
+                let e = sec_table + i * 40;
+                (
+                    u32_at(b, e + 20).unwrap() as usize, // PointerToRawData
+                    u32_at(b, e + 16).unwrap() as usize, // SizeOfRawData
+                )
+            })
+            .filter(|(ptr, size)| *ptr != 0 && *size != 0)
+            .collect();
+        bodies.sort();
+        let mut consumed = size_of_headers;
+        for (ptr, size) in bodies {
+            feed(&mut h, ptr, ptr + size);
+            consumed = consumed.max(ptr + size);
+        }
+        // Trailing data beyond the last section, up to the logical length.
+        if logical_len > consumed {
+            feed(&mut h, consumed, logical_len);
+        }
+        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Build a PE with real section headers, optionally leaving a GAP between
+    /// the headers and the first section body.
+    fn pe_with_sections(gap: usize) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let opt_off = pe_off + 4 + 20;
+        let opt_size = DD_START_PE32PLUS + 16 * 8;
+        let sec_table = opt_off + opt_size;
+        let headers_end = sec_table + 40;
+        let size_of_headers = headers_end;
+        let body_at = size_of_headers + gap;
+        let body_len = 64usize;
+
+        let mut b = vec![0u8; body_at + body_len];
+        b[E_LFANEW..E_LFANEW + 4].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        b[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        b[pe_off + 4 + 2..pe_off + 4 + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        b[pe_off + 4 + 16..pe_off + 4 + 18]
+            .copy_from_slice(&(opt_size as u16).to_le_bytes());
+        b[opt_off..opt_off + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        b[opt_off + 60..opt_off + 64]
+            .copy_from_slice(&(size_of_headers as u32).to_le_bytes());
+        let dd_start = opt_off + DD_START_PE32PLUS;
+        b[dd_start - 4..dd_start].copy_from_slice(&16u32.to_le_bytes());
+        b[sec_table..sec_table + 5].copy_from_slice(b".text");
+        b[sec_table + 16..sec_table + 20].copy_from_slice(&(body_len as u32).to_le_bytes());
+        b[sec_table + 20..sec_table + 24].copy_from_slice(&(body_at as u32).to_le_bytes());
+        for (i, byte) in b[body_at..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        // Make any gap non-zero, so including or excluding it CHANGES the hash
+        // -- a gap of zeros would let both algorithms agree by accident and
+        // this whole test would prove nothing.
+        for byte in b[size_of_headers..body_at].iter_mut() {
+            *byte = 0xdd;
+        }
+        b
+    }
+
+    /// THE BOUNDARY, NOW A TESTED PROPERTY RATHER THAN A PROSE CLAIM.
+    ///
+    /// The docs say this is a COMPARISON digest and not a VALIDATION digest.
+    /// Prose does not fail. Without this, the next reader sees "cross-checked
+    /// three ways against sbsigntool" and reaches for it as a validator, and
+    /// every test passes while they do.
+    #[test]
+    fn linear_and_section_walk_agree_without_gaps_and_diverge_with_them() {
+        let flat = pe_with_sections(0);
+        assert_eq!(
+            authenticode_digest(&flat, flat.len()).unwrap(),
+            section_walk_digest(&flat, flat.len()),
+            "on a gap-free PE the two algorithms MUST agree -- this is the \
+             basis on which the sbsigntool oracle holds for xen.efi"
+        );
+
+        let gapped = pe_with_sections(32);
+        assert_ne!(
+            authenticode_digest(&gapped, gapped.len()).unwrap(),
+            section_walk_digest(&gapped, gapped.len()),
+            "with an inter-section gap the linear digest covers bytes the \
+             spec's section walk does not -- THIS is why the production \
+             function must never be used to validate a real signature"
+        );
+    }
+
+    /// And the same reference confirms the oracle's own basis on the REAL
+    /// binary: xen.efi is gap-free, which is the measured reason three
+    /// implementations agreed. Skips where the file is absent.
+    #[test]
+    fn the_hosts_real_hypervisor_is_gap_free_which_is_why_the_oracle_held() {
+        let p = Path::new("/boot/xen-4.20-amd64.efi");
+        if !p.exists() {
+            return;
+        }
+        let b = fs::read(p).unwrap();
+        assert_eq!(
+            authenticode_digest(&b, b.len()).unwrap(),
+            section_walk_digest(&b, b.len()),
+            "if this ever fails, xen.efi has grown a gap and the three-way \
+             oracle's agreement no longer means what its comment claims"
+        );
     }
 
     /// The padding must be DERIVED, never presumed. A signed artifact states

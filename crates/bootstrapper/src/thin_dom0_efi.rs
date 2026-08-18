@@ -273,11 +273,22 @@ const ESP_XEN_CFG_NAME: &str = "xen.cfg";
 /// ## Which states refuse, and why the asymmetry is deliberate
 ///
 /// * existing SIGNED + incoming UNSIGNED → **REFUSE.** The detonation.
-/// * existing UNREADABLE → **REFUSE.** Not because "unreadable" is a
-///   finding — it is not, and the message says so — but because declining a
-///   DESTRUCTIVE act while blind is different from reporting a verdict while
-///   blind. `check-boot` must never call an inability a finding; a writer may
-///   still refuse to write over what it cannot see.
+/// * existing UNREADABLE → **REFUSE**, and the reason is stronger than the
+///   one first written here. The original justification was the
+///   reporter/writer split: declining a destructive act while blind differs
+///   from reporting a verdict while blind. That holds — the doctrine governs
+///   ASSERTIONS, not ACTIONS, and the costs are asymmetric (a wrong refusal
+///   costs one `--force-unsigned`; a wrong proceed costs a machine that will
+///   not boot). But it is the weaker of the two arguments, and leading with
+///   it makes this look like a principled-sounding exception.
+///
+///   THE REAL REASON (Ptah VIII): **on a machine where the lift is the only
+///   writer, an unreadable artifact IS a finding** — about the machine, not
+///   about the signature. It means something other than the lift wrote there,
+///   or the storage is failing. So this is not caution-while-blind at all:
+///   being blind HERE is itself the evidence. The exception then needs no
+///   special pleading, and the message must still say plainly that we are not
+///   claiming the file is unsigned.
 /// * everything else → proceed. No artifact yet (first lift), an existing
 ///   unsigned artifact (nothing to lose), or an incoming signed one.
 ///

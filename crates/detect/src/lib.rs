@@ -20,7 +20,7 @@ pub mod planner;
 pub mod power;
 pub mod telemetry;
 pub mod topology;
-pub use gpu::{GpuDevice, GpuRole, GpuVendor, LockReason, enumerate_gpus};
+pub use gpu::{GpuDevice, GpuRole, GpuVendor, LockReason, enumerate_gpus, is_resettable};
 pub use host_specs::{HostSpecs, MemoryModule, GpuSpec};
 pub use lift_readiness::{IommuGroup, LiftReadiness, PciDevice};
 pub use planner::{Dom0Plan, DomUPlan, LiftPlan, plan};

@@ -37,6 +37,39 @@ pub struct GpuDevice {
     pub iommu_group: Option<u32>,
     pub current_driver: Option<String>,
     pub role: GpuRole,
+    /// Can the kernel RESET this device — i.e. can a lease actually be
+    /// RETURNED? `None` means we could not tell.
+    ///
+    /// **`GpuRole::Leasable` answers "can this be handed OUT" and its name
+    /// promises "and taken back"** (Ptah VIII, ruling `96147aca`). Every
+    /// condition `compute_role` checks is about isolation; **nothing anywhere
+    /// in `detect/` or `backend-xen/` reads reset capability at all** — grep
+    /// confirms it. So a device can pass every check and still be unable to
+    /// reset when the guest gives it back: the first lease succeeds and THE
+    /// REVOCATION is what fails, leaving the card in an undefined state and
+    /// the host needing a reboot.
+    ///
+    /// That collides with a stated doctrine rather than merely being a gap.
+    /// rotten-apple is built on REVOCABLE LEASES; a GPU that cannot be reset
+    /// cannot be revoked and re-leased, so `Leasable` asserts the one property
+    /// the doctrine depends on while checking a different one. The name is the
+    /// evidence — it is not neutral like `Isolated` would be. Same class as
+    /// today's other naming failures (a test named for one property asserting
+    /// another; "uniform-core host" inferred from data that could not support
+    /// it) but at the TYPE level, where it is most durable.
+    ///
+    /// **This REPORTS and does not gate**, deliberately. Xen's exact teardown
+    /// behaviour when `xen-pciback` releases a device with no reset method is
+    /// UNVERIFIED — Ptah flagged that explicitly and I have not confirmed it
+    /// either. Building a refusal on an unverified consequence is how a
+    /// correct-looking gate blocks working hardware. And on a single-guest
+    /// desktop, "one-shot: cannot be returned without a host reboot" may be a
+    /// trade the operator wants to make rather than have imposed.
+    ///
+    /// Strongly vendor-correlated in practice (AMD Polaris/Vega/Navi
+    /// historically; some NVIDIA consumer parts for other reasons), which is
+    /// exactly the question `ce43a783` item (e) was opened to ask.
+    pub reset_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +183,7 @@ pub fn enumerate_gpus_under(sysroot: &Path) -> Vec<GpuDevice> {
             iommu_group,
             current_driver,
             role,
+            reset_method: read_reset_method(sysroot, bdf),
         });
     }
 
@@ -208,6 +242,29 @@ fn read_pci_device_name(_pci_dev: &Path) -> Option<String> {
     // v0: leave empty; cockpit displays "<vendor> <BDF>" anyway. A
     // future enhancement can pull pci.ids; not worth the complexity now.
     None
+}
+
+/// Read `/sys/bus/pci/devices/<bdf>/reset_method`.
+///
+/// One sysfs read, no udev, no privilege — the same cost as everything else
+/// in this module. Measured on this host: iGPU `flr pm`, NVIDIA `flr bus`.
+///
+/// `None` = the file is absent or unreadable, i.e. **we could not tell**.
+/// `Some("")` never escapes: an empty file means the kernel knows NO way to
+/// reset the device, which is a finding, and it is returned as
+/// `Some(String::new())` so callers can distinguish it from not-looking.
+fn read_reset_method(sysroot: &Path, bdf: &str) -> Option<String> {
+    let p = sysroot.join("bus/pci/devices").join(bdf).join("reset_method");
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+/// Does this device advertise ANY way to be reset?
+///
+/// `Some(false)` is the finding that matters: the kernel knows of no reset
+/// method, so a lease cannot be returned without a host reboot. `None` is our
+/// own inability and must never be rendered as `Some(false)`.
+pub fn is_resettable(reset_method: Option<&str>) -> Option<bool> {
+    reset_method.map(|m| !m.trim().is_empty())
 }
 
 /// Read the BDF currently backing /dev/fb0 (or fb1, fb2 — first hit).
@@ -481,5 +538,52 @@ mod tests {
     /// Helper used by tests + future callers (cockpit overlay).
     fn leasable_count(gpus: &[GpuDevice]) -> usize {
         gpus.iter().filter(|g| matches!(g.role, GpuRole::Leasable)).count()
+    }
+
+    /// `Leasable` answers "can this be handed OUT" and its NAME promises "and
+    /// taken back". These pin the second question, which the role never asked.
+    #[test]
+    fn a_device_with_no_reset_method_is_not_resettable() {
+        assert_eq!(is_resettable(Some("")), Some(false));
+        assert_eq!(is_resettable(Some("   ")), Some(false));
+    }
+
+    #[test]
+    fn a_device_advertising_any_reset_method_is_resettable() {
+        assert_eq!(is_resettable(Some("flr bus")), Some(true));  // this host's dGPU
+        assert_eq!(is_resettable(Some("flr pm")), Some(true));   // this host's iGPU
+        assert_eq!(is_resettable(Some("bus")), Some(true));
+    }
+
+    /// THE ONE THAT MATTERS: not-looking must never render as cannot-reset.
+    /// A missing sysfs file is our inability; an empty one is the kernel
+    /// saying it knows no way to reset the device. Opposite meanings, and
+    /// collapsing them would either block working hardware or hide a card
+    /// that cannot be given back.
+    #[test]
+    fn an_unreadable_reset_method_is_unknown_not_a_finding() {
+        assert_eq!(is_resettable(None), None);
+    }
+
+    /// HOST ORACLE. Both GPUs on this machine advertise a reset method, so
+    /// every check here passes and the failure is not exercisable on this
+    /// hardware -- which is the audit's premise, eighth time. Skips elsewhere.
+    #[test]
+    fn this_hosts_gpus_both_report_a_reset_method() {
+        let root = Path::new("/sys");
+        if !root.join("bus/pci/devices").exists() {
+            return;
+        }
+        for bdf in ["0000:00:02.0", "0000:01:00.0"] {
+            if !root.join("bus/pci/devices").join(bdf).exists() {
+                continue;
+            }
+            let m = read_reset_method(root, bdf);
+            assert_eq!(
+                is_resettable(m.as_deref()),
+                Some(true),
+                "{bdf} reports reset_method {m:?}"
+            );
+        }
     }
 }

@@ -4079,7 +4079,24 @@ fn render_gpu_line(
     };
     let role_label = match &g.role {
         GpuRole::Framebuffer => "framebuffer  sacred (dom0 display)".to_string(),
-        GpuRole::Leasable    => "leasable     [G to lease]".to_string(),
+        // LEASABLE SAYS "can be handed out". Whether it can be TAKEN BACK is a
+        // different question the role never asked (ruling 96147aca), so the
+        // answer is appended rather than folded into the role -- a device with
+        // no reset method leases fine and cannot be returned without a host
+        // reboot. Deliberately NOT a refusal: Xen's teardown behaviour there
+        // is unverified, and on a single-guest desktop one-shot may be a trade
+        // the operator wants to make.
+        GpuRole::Leasable => match rotten_apple_detect::is_resettable(
+            g.reset_method.as_deref(),
+        ) {
+            Some(true) => "leasable     [G to lease]".to_string(),
+            Some(false) => "leasable     [G to lease] — ONE-SHOT: kernel knows no \
+                            reset method, so it cannot be returned without a host \
+                            reboot".to_string(),
+            None => "leasable     [G to lease] — reset capability UNKNOWN (could \
+                     not read reset_method; not the same as \"cannot reset\")"
+                .to_string(),
+        },
         GpuRole::Locked(LockReason::IommuOff) =>
             "locked       IOMMU off in dom0 cmdline".to_string(),
         GpuRole::Locked(LockReason::SharedWithFramebuffer) =>

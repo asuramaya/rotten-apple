@@ -97,23 +97,85 @@ pub fn render_xen_cfg(g: &GrubEntryInputs) -> String {
 }
 
 /// Walk `/proc/self/mountinfo` for the partition mounted at /boot/efi.
-/// Returns `None` on BIOS hosts (no ESP mounted) — callers then skip
-/// the whole native-EFI path and GRUB keeps its multiboot2 entries.
-pub fn esp_mount_device_from_mountinfo(mountinfo: &str) -> Option<PathBuf> {
-    for line in mountinfo.lines() {
-        let mut parts = line.split(" - ");
-        let pre  = parts.next().unwrap_or("");
-        let post = parts.next();
-        if pre.split_whitespace().nth(4) != Some("/boot/efi") {
-            continue;
+/// Conventional ESP mountpoints, most specific first. `/boot` is last
+/// because on most Ubuntu installs it is an ordinary ext4 partition and
+/// only IS the ESP under the systemd-boot convention — which the vfat
+/// requirement below distinguishes for us.
+pub const ESP_MOUNTPOINT_CANDIDATES: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
+
+/// Where the ESP is, or an honest statement that we found none.
+///
+/// **This used to be an `Option<PathBuf>` and the `None` was a lie**, in the
+/// specific way this project keeps finding: it hardcoded the single string
+/// `/boot/efi`, so it returned `None` for a genuine BIOS host, for a UEFI
+/// host whose ESP is at `/efi` or `/boot`, AND for a UEFI host whose ESP was
+/// momentarily unmounted — and the caller consumed that one `None` as
+/// "BIOS-style multiboot2 entries only". Three different machines, one silent
+/// answer, and the wrong one for two of them.
+///
+/// It got WORSE on the day UEFI became a declared requirement (ruling
+/// `a87a750b`, commit `4626fad`): `None` now routes a perfectly good UEFI
+/// machine into a branch this project has just declared it does not support,
+/// and says nothing while doing it. Found by Ptah VIII auditing #33 against a
+/// machine that is not this one — `/boot/efi` is mounted here, which is
+/// exactly why it never bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EspLocation {
+    /// Found: a vfat mount at a conventional ESP path.
+    At { mountpoint: PathBuf, device: PathBuf },
+    /// Looked at every candidate and found no vfat mount. On a UEFI host
+    /// this is a FINDING (the ESP is unmounted, or lives somewhere we do not
+    /// know about), not a diagnosis of BIOS — the caller must decide which,
+    /// and it now has the firmware fact to decide it with.
+    NotMounted,
+}
+
+impl EspLocation {
+    pub fn device(&self) -> Option<&Path> {
+        match self {
+            Self::At { device, .. } => Some(device),
+            Self::NotMounted => None,
         }
-        let post = post?;
-        let mut after = post.split_whitespace();
-        let _fstype = after.next()?;
-        let device  = after.next()?;
-        return Some(PathBuf::from(device));
     }
-    None
+    pub fn mountpoint(&self) -> Option<&Path> {
+        match self {
+            Self::At { mountpoint, .. } => Some(mountpoint),
+            Self::NotMounted => None,
+        }
+    }
+}
+
+/// Find the ESP by DERIVING it from the mount table — a vfat filesystem at
+/// one of the conventional paths — rather than by matching one hardcoded
+/// string.
+///
+/// The vfat requirement is what makes `/boot` safe to include: on a normal
+/// Ubuntu install `/boot` is ext4 and is skipped, while under the
+/// systemd-boot convention it is vfat and IS the ESP. Deriving the answer
+/// from a property of the thing beats enumerating the names it usually has —
+/// the same correction `boot_mode.rs` already made for display managers.
+pub fn find_esp_mount(mountinfo: &str) -> EspLocation {
+    for candidate in ESP_MOUNTPOINT_CANDIDATES {
+        for line in mountinfo.lines() {
+            let mut parts = line.split(" - ");
+            let pre = parts.next().unwrap_or("");
+            let Some(post) = parts.next() else { continue };
+            if pre.split_whitespace().nth(4) != Some(candidate) {
+                continue;
+            }
+            let mut after = post.split_whitespace();
+            let Some(fstype) = after.next() else { continue };
+            if fstype != "vfat" {
+                continue;
+            }
+            let Some(device) = after.next() else { continue };
+            return EspLocation::At {
+                mountpoint: PathBuf::from(candidate),
+                device: PathBuf::from(device),
+            };
+        }
+    }
+    EspLocation::NotMounted
 }
 
 /// Does efibootmgr's output already carry OUR entry pointing at OUR
@@ -761,14 +823,79 @@ Boot0005* Linux Firmware Updater\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubunt
 25 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw
 40 25 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw
 ";
-        assert_eq!(esp_mount_device_from_mountinfo(info),
-                   Some(PathBuf::from("/dev/nvme0n1p1")));
+        assert_eq!(
+            find_esp_mount(info),
+            EspLocation::At {
+                mountpoint: PathBuf::from("/boot/efi"),
+                device: PathBuf::from("/dev/nvme0n1p1"),
+            }
+        );
+    }
+
+    /// THE THREE MACHINES THE OLD `Option` COLLAPSED INTO ONE `None`.
+    /// Each is a different situation and only the first is BIOS.
+    #[test]
+    fn an_esp_mounted_somewhere_other_than_boot_efi_is_found() {
+        // systemd-boot convention: the ESP IS /boot, and it is vfat.
+        let boot_is_esp = "\
+25 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw
+40 25 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw
+";
+        assert_eq!(
+            find_esp_mount(boot_is_esp),
+            EspLocation::At {
+                mountpoint: PathBuf::from("/boot"),
+                device: PathBuf::from("/dev/nvme0n1p1"),
+            },
+            "a UEFI host with the ESP at /boot must NOT read as BIOS"
+        );
+
+        let efi_short = "40 25 259:1 / /efi rw - vfat /dev/sda1 rw\n";
+        assert_eq!(
+            find_esp_mount(efi_short),
+            EspLocation::At {
+                mountpoint: PathBuf::from("/efi"),
+                device: PathBuf::from("/dev/sda1"),
+            }
+        );
+    }
+
+    /// The vfat requirement is what makes `/boot` safe to look at: on a
+    /// normal Ubuntu install it is ext4 and must be ignored, or every such
+    /// machine would report its /boot as the ESP.
+    #[test]
+    fn an_ordinary_ext4_boot_is_not_mistaken_for_an_esp() {
+        let ordinary = "\
+25 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw
+40 25 259:1 / /boot rw - ext4 /dev/nvme0n1p3 rw
+";
+        assert_eq!(find_esp_mount(ordinary), EspLocation::NotMounted);
+    }
+
+    /// `/boot/efi` wins when several candidates are mounted — during a
+    /// migration both may be present, and the conventional one is the one
+    /// firmware and the rest of this file assume.
+    #[test]
+    fn the_most_conventional_mountpoint_wins_when_several_exist() {
+        let both = "\
+40 25 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw
+41 25 259:9 / /efi rw - vfat /dev/sdz9 rw
+";
+        assert_eq!(
+            find_esp_mount(both).mountpoint(),
+            Some(Path::new("/boot/efi"))
+        );
     }
 
     #[test]
-    fn esp_mount_none_on_bios_hosts() {
+    /// RENAMED, because the old name asserted its own converse. It was
+    /// `esp_mount_none_on_bios_hosts`, and the codebase went on to read the
+    /// `None` as "therefore BIOS" — a stronger claim than the test made and a
+    /// false one. `NotMounted` means we found no vfat ESP; deciding whether
+    /// that machine is BIOS belongs to `detect`, which reads the firmware.
+    fn no_vfat_esp_anywhere_reads_as_not_mounted_not_as_bios() {
         let info = "25 1 259:2 / / rw - ext4 /dev/sda1 rw\n";
-        assert_eq!(esp_mount_device_from_mountinfo(info), None);
+        assert_eq!(find_esp_mount(info), EspLocation::NotMounted);
     }
 
     #[test]

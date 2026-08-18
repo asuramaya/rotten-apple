@@ -61,7 +61,7 @@ use std::path::{Path, PathBuf};
 use rotten_apple_detect::{CpuTopology, Detection};
 
 use crate::thin_dom0_efi::{
-    EspStageInputs, ensure_nvram_entry, esp_mount_device_from_mountinfo, render_xen_cfg,
+    EspStageInputs, EspLocation, ensure_nvram_entry, find_esp_mount, render_xen_cfg,
     stage_esp,
 };
 use crate::thin_dom0_grub::{
@@ -326,14 +326,43 @@ impl ThinDom0Plan {
                  `rotten-apple lift --execute` (the v0.0.1 lift handles \
                  the apt install for you).".to_string()))?;
 
-        // Native-EFI boot path (thin_dom0_efi): needs BOTH a mounted
-        // ESP and the packaged xen-*.efi sibling of the .gz. Either
-        // missing → BIOS-style multiboot2 entries only. The .efi check
-        // happens HERE (plan time) so grub_entry_inputs and execute()
-        // can't disagree about which shape we're in.
-        let esp_device = esp_mount_device_from_mountinfo(&mountinfo)
-            .filter(|_| Path::new("/boot")
-                .join(xen_image_basename.with_extension("efi")).exists());
+        // Native-EFI boot path (thin_dom0_efi): needs BOTH a mounted ESP and
+        // the packaged xen-*.efi sibling of the .gz. The .efi check happens
+        // HERE (plan time) so grub_entry_inputs and execute() can't disagree
+        // about which shape we're in.
+        //
+        // THE TWO CAUSES ARE KEPT APART NOW, and they were not. This used to
+        // read `esp_mount_device_from_mountinfo(..).filter(|_| xen_efi.exists())`,
+        // folding "no ESP" and "no packaged xen .efi" into ONE `None` — so the
+        // operator could not be told which of two very different problems they
+        // had, and a THIRD case (a UEFI host whose ESP is at /efi, or
+        // unmounted) silently became the first. Found by Ptah VIII auditing
+        // #33 against a machine that is not this one.
+        //
+        // The fallback is still the same, deliberately: this planner does NOT
+        // refuse here. `detect`'s !is_uefi blocker is where the UEFI
+        // requirement (ruling a87a750b) is enforced, and duplicating a refusal
+        // in a second place is how two refusals drift apart. What changes is
+        // that the reason is now SAID rather than swallowed.
+        let esp = find_esp_mount(&mountinfo);
+        let xen_efi_present =
+            Path::new("/boot").join(xen_image_basename.with_extension("efi")).exists();
+        match (&esp, xen_efi_present) {
+            (EspLocation::NotMounted, _) => eprintln!(
+                "    [efi] no vfat ESP at any of {:?} — falling back to \
+                 BIOS-style multiboot2 GRUB entries. On a UEFI host this means \
+                 the ESP is unmounted or lives somewhere unusual, NOT that this \
+                 machine is BIOS; `rotten-apple detect` is what refuses a \
+                 genuine BIOS host.",
+                crate::thin_dom0_efi::ESP_MOUNTPOINT_CANDIDATES),
+            (EspLocation::At { mountpoint, .. }, false) => eprintln!(
+                "    [efi] ESP found at {} but /boot has no packaged \
+                 {}.efi — falling back to BIOS-style multiboot2 GRUB entries. \
+                 This is a MISSING PACKAGE, not a missing ESP.",
+                mountpoint.display(), xen_image_basename.display()),
+            (EspLocation::At { .. }, true) => {}
+        }
+        let esp_device = esp.device().map(PathBuf::from).filter(|_| xen_efi_present);
         let esp_fs_uuid = match &esp_device {
             Some(dev) => Some(uuid_for_device(dev)?),
             None => None,

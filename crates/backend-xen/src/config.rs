@@ -325,12 +325,22 @@ fn resolve_disk_source_at(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(rest) = name.strip_prefix("nvme-") else {
+    // The SAME predicate the lift filters on, so the two cannot drift apart
+    // again (they did: the producer emitted `scsi-`/`wwn-` names this refuses,
+    // and a SATA host died at first guest create AFTER conversion --
+    // b36ed9b6). Teaching this function a new prefix must widen the shared
+    // predicate, which widens the producer in the same edit.
+    if !rotten_apple_manifest::by_id_name_resolvable_without_udev(&name) {
         return Err(BackendError::insufficient_resources(format!(
             "disk source {source} does not exist in this dom0 (no udev, so \
-             /dev/disk/* symlinks are never created) and is not an \
-             nvme by-id name this backend can resolve via sysfs")));
-    };
+             /dev/disk/* symlinks are never created) and is not a by-id name \
+             this backend can resolve via sysfs -- only `nvme-` names are, \
+             because resolution matches the trailing serial against \
+             /sys/class/nvme/*/serial. A lift should have written the \
+             canonical path (e.g. /dev/sda3) for this disk instead; that path \
+             is kernel-created and exists here.")));
+    }
+    let rest = name.strip_prefix("nvme-").unwrap_or(&name);
     // `nvme-<Model_With_Underscores>_<SERIAL>[-part<N>]`
     let (base, part) = match rest.rsplit_once("-part") {
         Some((b, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() =>

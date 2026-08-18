@@ -1787,10 +1787,15 @@ fn pick_stable_path(
             // A `-partN` suffix is exactly what distinguishes the two.
             let is_part = name.contains("-part");
             if is_part != (kind == ByIdKind::Partition) { return false; }
-            if name.starts_with("nvme-eui.") { return false; }
-            name.starts_with("nvme-")
-                || name.starts_with("wwn-")
-                || name.starts_with("scsi-")
+            // ONE definition, shared with the consumer that must resolve
+            // this path inside a udev-less dom0. This used to accept `wwn-`
+            // and `scsi-` too, which backend-xen structurally refuses --
+            // handing a SATA/SAS host a manifest path that dies at first
+            // guest create, AFTER conversion. Narrowing is the FIX: with no
+            // match we fall back to the canonical path below, which is
+            // kernel-created and therefore exists in dom0. See
+            // rotten_apple_manifest::by_id_name_resolvable_without_udev.
+            rotten_apple_manifest::by_id_name_resolvable_without_udev(name)
         })
         .collect();
     if candidates.is_empty() { return None; }
@@ -2329,10 +2334,26 @@ mod tests {
                 "eui-only entries should not be picked — caller falls back");
     }
 
+    /// INVERTED, because it pinned the DEFECT AS THE CONTRACT.
+    ///
+    /// It read: "Non-NVMe disks use scsi- or wwn- prefix. Pin both work so
+    /// this isn't NVMe-only" — and asserted the producer emits
+    /// `scsi-SATA_INTEL_...`. That is exactly the name `backend-xen`
+    /// structurally REFUSES inside a udev-less dom0, so the test was
+    /// guarding the path that kills a SATA host at first guest create, AFTER
+    /// the machine has been converted (Ptah VIII, b36ed9b6).
+    ///
+    /// Both sides were tested and both suites passed. The defect lived in the
+    /// seam between them, and this test made the producer's half look
+    /// deliberate — "pin both work" reads as coverage of a considered case.
+    ///
+    /// THE CORRECT BEHAVIOUR IS TO DECLINE, and declining is not a loss: the
+    /// caller falls back to the CANONICAL path (`/dev/sda`), which is
+    /// kernel-created rather than a udev symlink, so it EXISTS in dom0 and
+    /// the backend accepts any path that exists. The narrow version worked;
+    /// the widening broke it.
     #[test]
-    fn pick_stable_disk_path_handles_scsi_and_wwn_styles() {
-        // Non-NVMe disks (older SATA SSDs, virtual disks) use scsi- or
-        // wwn- prefix. Pin both work so this isn't NVMe-only.
+    fn scsi_and_wwn_names_are_declined_so_the_caller_falls_back_to_canonical() {
         let canonical = PathBuf::from("/dev/sda");
         let entries = vec![
             (PathBuf::from("/dev/disk/by-id/scsi-SATA_INTEL_SSDSC2BW12_BTHV1234"),
@@ -2340,10 +2361,37 @@ mod tests {
             (PathBuf::from("/dev/disk/by-id/wwn-0x500a07511a234567"),
              PathBuf::from("/dev/sda")),
         ];
-        let pick = pick_stable_disk_path(&canonical, &entries).unwrap();
-        // Lex sort: scsi- < wwn- alphabetically
-        assert_eq!(pick.file_name().unwrap().to_str().unwrap(),
-                   "scsi-SATA_INTEL_SSDSC2BW12_BTHV1234");
+        assert!(
+            pick_stable_disk_path(&canonical, &entries).is_none(),
+            "emitting a by-id name the backend cannot resolve is worse than \
+             emitting the canonical path, which exists in dom0"
+        );
+    }
+
+    /// The seam itself, asserted end to end rather than per-side: EVERY name
+    /// this producer is willing to emit must be one the consumer's shared
+    /// predicate accepts. This is the assertion neither suite could make
+    /// while each tested only its own half.
+    #[test]
+    fn every_name_the_producer_emits_is_one_the_consumer_can_resolve() {
+        let canonical = PathBuf::from("/dev/nvme0n1");
+        let entries = vec![
+            (PathBuf::from("/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_4TB_S7U6NU0Y743256F"),
+             PathBuf::from("/dev/nvme0n1")),
+            (PathBuf::from("/dev/disk/by-id/wwn-0x500a07511a234567"),
+             PathBuf::from("/dev/nvme0n1")),
+            (PathBuf::from("/dev/disk/by-id/scsi-SATA_INTEL_SSDSC2BW12_BTHV1234"),
+             PathBuf::from("/dev/nvme0n1")),
+            (PathBuf::from("/dev/disk/by-id/nvme-eui.deadbeef"),
+             PathBuf::from("/dev/nvme0n1")),
+        ];
+        let picked = pick_stable_disk_path(&canonical, &entries)
+            .expect("an nvme- name is present, so one must be picked");
+        let name = picked.file_name().unwrap().to_str().unwrap();
+        assert!(
+            rotten_apple_manifest::by_id_name_resolvable_without_udev(name),
+            "producer emitted {name:?}, which the consumer refuses"
+        );
     }
 
     #[test]

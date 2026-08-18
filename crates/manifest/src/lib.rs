@@ -1085,3 +1085,85 @@ mod tests {
         assert!(p.autostart.present_on_panel);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The producer/consumer seam for disk `source` paths
+//
+// THIS EXISTS BECAUSE THE TWO SIDES DRIFTED AND NEITHER TEST SUITE COULD SEE
+// IT (Ptah VIII, ruling `b36ed9b6`). The lift PRODUCES a disk source into the
+// manifest; `backend-xen` CONSUMES it inside a udev-less dom0 where
+// `/dev/disk/by-id/*` never exists and must be resolved through sysfs.
+//
+// The producer accepted `nvme-`, `wwn-` and `scsi-`. The consumer resolves
+// ONLY `nvme-` and refuses everything else. Both halves were correct in
+// isolation and both were tested — the producer's tests even fed it real
+// `scsi-SATA_INTEL_...` and `wwn-0x500a...` names — because each suite
+// exercised its own function against its own fixtures. The defect lived
+// between them, where neither looked.
+//
+// AND THE WIDENING WAS THE BUG, WHICH IS THE OPPOSITE OF WHAT AN AUDIT
+// USUALLY FINDS. When nothing matches, the producer falls back to the
+// CANONICAL path (`/dev/sda3`), which is KERNEL-CREATED rather than a udev
+// symlink — so it exists inside dom0, and the consumer's first line accepts
+// any path that exists. A SATA host would therefore have WORKED had the
+// producer never accepted `scsi-`/`wwn-`. Accepting them handed dom0 a path
+// it structurally refuses. A widening that reads as generalisation introduced
+// the failure it appears to prevent, so NARROWING is the fix, not a
+// regression.
+
+/// Can a `/dev/disk/by-id/` name be resolved inside a udev-less dom0?
+///
+/// **ONE definition, both sides.** The lift must not emit a by-id path the
+/// backend cannot resolve, and the backend's refusal must name the same rule.
+/// Teaching the backend a new prefix therefore widens the producer in the
+/// same edit — the seam cannot reopen by one side moving alone.
+///
+/// Only `nvme-` qualifies today, because the backend resolves it by matching
+/// the trailing serial against `/sys/class/nvme/*/serial`. `nvme-eui.` is
+/// excluded: it is a namespace-identifier alias carrying no serial to match.
+///
+/// For anything else the correct answer is to emit the CANONICAL path
+/// instead. That costs the enumeration-stability by-id names buy — real for
+/// multi-controller NVMe, which is precisely the case still covered — and it
+/// is the difference between a machine that boots and one that refuses.
+pub fn by_id_name_resolvable_without_udev(name: &str) -> bool {
+    name.starts_with("nvme-") && !name.starts_with("nvme-eui.")
+}
+
+#[cfg(test)]
+mod by_id_seam_tests {
+    use super::by_id_name_resolvable_without_udev as ok;
+
+    /// The names the backend actually resolves.
+    #[test]
+    fn nvme_by_id_names_are_resolvable() {
+        assert!(ok("nvme-Samsung_SSD_990_PRO_4TB_S7U6NU0Y743256F"));
+        assert!(ok("nvme-Samsung_SSD_990_PRO_4TB_S7U6NU0Y743256F-part3"));
+    }
+
+    /// THE SEAM. These are the names the producer used to emit and the
+    /// consumer structurally refuses. A SATA/SAS host got one of these
+    /// written into its manifest and died at first guest create — AFTER the
+    /// machine had been converted.
+    #[test]
+    fn scsi_and_wwn_names_are_not_resolvable_and_must_not_be_emitted() {
+        assert!(!ok("scsi-SATA_INTEL_SSDSC2BW12_BTHV1234"));
+        assert!(!ok("scsi-SATA_INTEL_SSDSC2BW12_BTHV1234-part3"));
+        assert!(!ok("wwn-0x500a07511a234567"));
+        assert!(!ok("wwn-0x500a07511a234567-part3"));
+    }
+
+    /// `nvme-eui.` carries no serial for the sysfs match, so it is excluded
+    /// even though it starts with `nvme-`.
+    #[test]
+    fn nvme_eui_aliases_are_excluded() {
+        assert!(!ok("nvme-eui.0025385a01b2c3d4"));
+    }
+
+    #[test]
+    fn unrelated_names_are_not_resolvable() {
+        assert!(!ok("usb-Generic_Flash_Disk_12345678"));
+        assert!(!ok("ata-Samsung_SSD_860_EVO_1TB_S3Z8NB0K123456"));
+        assert!(!ok(""));
+    }
+}

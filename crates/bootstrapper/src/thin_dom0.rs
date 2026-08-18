@@ -226,6 +226,14 @@ pub struct ThinDom0Plan {
     /// gets native graphics. None when no framebuffer GPU is detected
     /// (headless server) — the guest then falls back to PV.
     pub framebuffer_gpu_bdf: Option<String>,
+    /// PCI functions claimed by GUEST MANIFESTS that are not the
+    /// framebuffer GPU — a guest's own NVMe controller, NIC, or USB host
+    /// controller. Bound to xen-pciback at boot via the dom0 cmdline.
+    ///
+    /// Empty on every host built before the Windows guest; empty renders a
+    /// byte-identical cmdline, which is the regression bar for a boot-path
+    /// change.
+    pub guest_pci_bdfs: Vec<String>,
     /// ESP block device (e.g. /dev/nvme0n1p1) when the host is UEFI
     /// AND a xen-*.efi image exists in /boot. Drives the native-EFI
     /// boot path (thin_dom0_efi): ESP staging + chainload GRUB entries
@@ -408,6 +416,8 @@ impl ThinDom0Plan {
             has_separate_boot,
             boot_fs_uuid,
             xen_image_basename,
+            guest_pci_bdfs: guest_pci_bdfs_from_dir(
+                Path::new("/etc/rotten-apple"), framebuffer_gpu_bdf().as_deref()),
             framebuffer_gpu_bdf: framebuffer_gpu_bdf(),
             esp_device,
             esp_fs_uuid,
@@ -452,6 +462,7 @@ impl ThinDom0Plan {
             user_root_uuid: self.user_root_uuid.clone(),
             dom0_pinned_cpu: self.dom0_pinned_cpu,
             framebuffer_gpu_bdf: self.framebuffer_gpu_bdf.clone(),
+            hide_pci_bdfs: self.guest_pci_bdfs.clone(),
             // ParavirtOnly default: dom0 keeps the framebuffer GPU so cockpit
             // is visible on the laptop panel. Passthrough (lease the GPU to
             // the guest) is a later explicit step. See [[display_model]].
@@ -1034,6 +1045,53 @@ fn framebuffer_gpu_bdf() -> Option<String> {
     enumerate_gpus().into_iter()
         .find(|g| matches!(g.role, GpuRole::Framebuffer))
         .map(|g| g.bdf)
+}
+
+/// PCI functions that guest manifests claim, minus the framebuffer GPU.
+///
+/// THE EXCLUSION IS LOAD-BEARING, not tidiness. The framebuffer GPU is
+/// already handled by `display_mode`: in ParavirtOnly (the production
+/// default) dom0 KEEPS it so cockpit is visible on the laptop panel, and
+/// binding it to xen-pciback would unbind i915 and black the screen —
+/// the 2026-05-07 failure. A guest manifest that names the iGPU must not
+/// be able to override that decision by a side door.
+///
+/// Pure over the profiles it is given; the directory read is the caller's.
+pub fn guest_claimed_pci_bdfs(
+    profiles: &[rotten_apple_manifest::Profile],
+    framebuffer_gpu: Option<&str>,
+) -> Vec<String> {
+    let fb = framebuffer_gpu.and_then(rotten_apple_manifest::normalize_bdf);
+    let mut out: Vec<String> = Vec::new();
+    for p in profiles {
+        // A malformed BDF is refused loudly at manifest validate and at
+        // plan time. Here — assembling a BOOT cmdline — skipping it is the
+        // safe half of the trade: a bad string on the dom0 cmdline risks
+        // the boot itself, and the guest that needs the device will refuse
+        // to start with a message naming the exact line.
+        let Ok(claimed) = p.claimed_pci_functions() else { continue };
+        for bdf in claimed {
+            if Some(&bdf) == fb.as_ref() { continue }
+            if !out.contains(&bdf) { out.push(bdf); }
+        }
+    }
+    out
+}
+
+/// Read every `*.toml` under `dir` as a guest manifest and collect what
+/// they claim. Unreadable or unparseable files are skipped: this runs
+/// while building a boot cmdline, where refusing to boot over a stray
+/// file in a config directory is the worse failure.
+pub fn guest_pci_bdfs_from_dir(dir: &Path, framebuffer_gpu: Option<&str>) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    paths.sort();   // deterministic cmdline across runs
+    let profiles: Vec<_> = paths.iter()
+        .filter_map(|p| rotten_apple_manifest::Profile::load(p).ok())
+        .collect();
+    guest_claimed_pci_bdfs(&profiles, framebuffer_gpu)
 }
 
 /// The kernel driver bound to the framebuffer GPU on this host (e.g.
@@ -2524,6 +2582,7 @@ mod tests {
 
     fn sample_plan() -> ThinDom0Plan {
         ThinDom0Plan {
+            guest_pci_bdfs: Vec::new(),
             force_unsigned: false,
             kernel_path: PathBuf::from("/boot/rotten-apple/vmlinuz"),
             initrd_path: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
@@ -2901,5 +2960,101 @@ connection.type:802-11-wireless
         assert_eq!(g.dom0_initrd, PathBuf::from("boot/rotten-apple/thin-dom0.cpio.gz"));
         assert_eq!(g.xen_image,   PathBuf::from("boot/xen-4.20-amd64.gz"));
         assert_eq!(g.boot_fs_uuid, p.user_root_uuid);
+    }
+}
+
+#[cfg(test)]
+mod guest_pci_claim_tests {
+    use super::*;
+    use rotten_apple_manifest::Profile;
+
+    fn profile(pci: &str) -> Profile {
+        Profile::from_str(&format!(r#"
+            [profile]
+            name = "g"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "block", source = "/dev/nvme0n1" }}
+            {pci}
+        "#)).unwrap()
+    }
+
+    #[test]
+    fn the_framebuffer_gpu_is_excluded_however_a_guest_asks_for_it() {
+        // THE BLACK-SCREEN GUARD. In ParavirtOnly dom0 keeps the panel by
+        // keeping the iGPU bound to i915. If a guest manifest naming the
+        // iGPU could push it onto the hide list, the manifest would
+        // silently override the display decision and the operator would
+        // boot to a black screen with a working machine behind it — the
+        // 2026-05-07 failure, re-entered through a new door.
+        //
+        // Both spellings, because the exclusion compares canonical form.
+        let ps = vec![profile("[gpu]\nmode = \"passthrough\"\ndevice = \"0000:00:02.0\"")];
+        assert!(guest_claimed_pci_bdfs(&ps, Some("0000:00:02.0")).is_empty());
+        let ps = vec![profile("[[pci_passthrough]]\ndevice = \"00:02.0\"")];
+        assert!(guest_claimed_pci_bdfs(&ps, Some("0000:00:02.0")).is_empty(),
+                "short form must be excluded too");
+    }
+
+    #[test]
+    fn a_guest_storage_controller_survives_the_filter() {
+        let ps = vec![profile("[[pci_passthrough]]\ndevice = \"0000:03:00.0\"")];
+        assert_eq!(guest_claimed_pci_bdfs(&ps, Some("0000:00:02.0")),
+                   vec!["0000:03:00.0".to_string()]);
+    }
+
+    #[test]
+    fn two_guests_naming_the_same_function_yield_it_once() {
+        // A double-claim is a real conflict, refused where the guest is
+        // created. On the cmdline it must simply not appear twice — /init
+        // would bind it, then fail the second bind and log a FAIL that
+        // reads like a hardware fault.
+        let ps = vec![profile("[[pci_passthrough]]\ndevice = \"0000:03:00.0\""),
+                      profile("[[pci_passthrough]]\ndevice = \"03:00.0\"")];
+        assert_eq!(guest_claimed_pci_bdfs(&ps, None), vec!["0000:03:00.0".to_string()]);
+    }
+
+    #[test]
+    fn a_host_with_no_manifests_claims_nothing() {
+        assert!(guest_claimed_pci_bdfs(&[], Some("0000:00:02.0")).is_empty());
+        assert!(guest_pci_bdfs_from_dir(
+            Path::new("/nonexistent/rotten-apple"), None).is_empty());
+    }
+
+    #[test]
+    fn an_unparseable_file_in_the_config_dir_does_not_stop_the_boot() {
+        // Refusing to boot over a stray file in /etc/rotten-apple is a
+        // worse failure than ignoring it: the guest that needed the device
+        // refuses to start on its own, with a message that names the file.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("junk.toml"), "this is not a manifest {{{").unwrap();
+        std::fs::write(d.path().join("notes.txt"), "ignored").unwrap();
+        std::fs::write(d.path().join("win.toml"), format!(r#"
+            [profile]
+            name = "w"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "pci-passthrough" }}
+            [[pci_passthrough]]
+            device = "0000:03:00.0"
+        "#)).unwrap();
+        assert_eq!(guest_pci_bdfs_from_dir(d.path(), None),
+                   vec!["0000:03:00.0".to_string()]);
     }
 }

@@ -837,15 +837,34 @@ maybe_break before-xen
 # "syntax error unexpected '('" — the parens are interpreted as shell
 # metacharacters (2026-05-07 bootloop). Skip cleanly when no BDF was
 # passed (headless hosts, GPU detection failed, etc.).
+# HIDE_PCI is a COMMA-SEPARATED LIST, not a single BDF. It was one BDF
+# while the framebuffer GPU was the only thing ever passed through; the
+# Windows guest adds its NVMe controller, and a guest can legitimately
+# need several functions (controller + its own GPU + a USB HC). Each is
+# bound independently: one function failing to bind must not silently
+# skip the rest, because the guest would then start missing exactly one
+# device and fail in a way that names none of this.
 if [ -n "$HIDE_PCI" ]; then
     stage "binding $HIDE_PCI to xen-pciback (sysfs)"
     # Both new_slot and bind paths exist after modprobe xen_pciback.
     # If the module isn't loaded these writes silently fail (try logs
     # them) — caller sees the FAIL and looks at /var/log/init log.
-    try "pciback new_slot $HIDE_PCI" \
-        sh -c "echo '$HIDE_PCI' > /sys/bus/pci/drivers/pciback/new_slot"
-    try "pciback bind $HIDE_PCI" \
-        sh -c "echo '$HIDE_PCI' > /sys/bus/pci/drivers/pciback/bind"
+    #
+    # Comma -> space via IFS rather than tr: this is busybox ash before
+    # any of coreutils is guaranteed present, and a missing tr here would
+    # fail at PID 1.
+    OLD_IFS="$IFS"
+    IFS=,
+    for bdf in $HIDE_PCI; do
+        IFS="$OLD_IFS"
+        [ -n "$bdf" ] || continue
+        try "pciback new_slot $bdf" \
+            sh -c "echo '$bdf' > /sys/bus/pci/drivers/pciback/new_slot"
+        try "pciback bind $bdf" \
+            sh -c "echo '$bdf' > /sys/bus/pci/drivers/pciback/bind"
+        IFS=,
+    done
+    IFS="$OLD_IFS"
 fi
 
 # Xen control plane.
@@ -3906,6 +3925,23 @@ mod tests {
                 "init must parse rotten_apple.hide_pci from cmdline: {s}");
         assert!(s.contains("/sys/bus/pci/drivers/pciback/new_slot"),
                 "init must write BDF to pciback new_slot via sysfs: {s}");
+        // HIDE_PCI is a LIST now (the Windows guest adds an NVMe
+        // controller alongside the GPU), so the bind must be a loop over
+        // comma-separated values, not a single write. Verified executing
+        // under busybox ash 2026-08-18 for one / several / empty /
+        // trailing-comma inputs, with IFS restored after.
+        assert!(s.contains("IFS=,"),
+                "init must split HIDE_PCI on commas: {s}");
+        assert!(s.contains("for bdf in $HIDE_PCI"),
+                "init must bind each function separately: {s}");
+        assert!(s.contains("OLD_IFS=\"$IFS\"") && s.contains("IFS=\"$OLD_IFS\""),
+                "init must save and restore IFS — a leaked IFS=, silently \
+                 changes word-splitting for the whole rest of PID 1: {s}");
+        // busybox-only rootfs: no coreutils guaranteed at this point.
+        let bind_block = s.split("binding $HIDE_PCI").nth(1).unwrap_or("");
+        let bind_block = &bind_block[..bind_block.len().min(900)];
+        assert!(!bind_block.contains("| tr ") && !bind_block.contains("$(tr "),
+                "no coreutils in the bind path — a missing tr fails at PID 1: {bind_block}");
         assert!(s.contains("/sys/bus/pci/drivers/pciback/bind"),
                 "init must write BDF to pciback bind via sysfs: {s}");
         // Pin we did NOT regress to the parens approach somewhere

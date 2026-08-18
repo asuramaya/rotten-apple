@@ -83,6 +83,20 @@ pub struct GrubEntryInputs {
     /// from i915 and black the screen). Only `PassthroughIfAvailable` emits
     /// the hide hint, to lease the GPU to the guest.
     pub display_mode: UserDesktopDisplayMode,
+    /// PCI functions to bind to xen-pciback at boot that are NOT the
+    /// framebuffer GPU — a guest's own storage controller, NIC, or USB
+    /// host controller.
+    ///
+    /// Separate from `framebuffer_gpu_bdf` because the GPU is conditional
+    /// on `display_mode` (in ParavirtOnly dom0 KEEPS it, or the panel goes
+    /// black) while these are not: nothing dom0 uses depends on them, and
+    /// a guest whose root disk lives behind one cannot boot without it.
+    /// Folding them into the GPU field would make the Windows disk
+    /// silently follow the display setting.
+    ///
+    /// Empty on every host built before the Windows guest, which is also
+    /// the regression bar: empty must render a byte-identical cmdline.
+    pub hide_pci_bdfs: Vec<String>,
     /// UUID of the EFI System Partition's filesystem (vfat serial like
     /// "B6D5-2FF2") when the host is UEFI AND xen-*.efi was staged to
     /// /boot/efi/EFI/xen/. When present, the PRIMARY and RECOVERY
@@ -131,16 +145,31 @@ pub(crate) fn xen_options_cmdline(g: &GrubEntryInputs, recovery: bool) -> String
 /// hide_pci would unbind i915 and black the screen.
 pub(crate) fn dom0_kernel_cmdline(g: &GrubEntryInputs, recovery: bool) -> String {
     let GrubEntryInputs {
-        user_root_uuid, dom0_pinned_cpu, framebuffer_gpu_bdf, display_mode, ..
+        user_root_uuid, dom0_pinned_cpu, framebuffer_gpu_bdf, display_mode,
+        hide_pci_bdfs, ..
     } = g;
     let pin_arg = match dom0_pinned_cpu {
         Some(cpu) => format!(" rotten_apple.dom0_pinned_cpu={cpu}"),
         None => String::new(),
     };
-    let pciback_hide_arg = match (display_mode, framebuffer_gpu_bdf) {
-        (UserDesktopDisplayMode::PassthroughIfAvailable, Some(bdf)) =>
-            format!(" rotten_apple.hide_pci={bdf}"),
-        _ => String::new(),
+    // The GPU is conditional on display_mode; the rest are not. Both go
+    // into one comma-separated `rotten_apple.hide_pci=` value, which /init
+    // splits and binds one at a time. Order is GPU first, then the
+    // manifest's own order — stable, so two runs of the bootstrapper on an
+    // unchanged host produce an unchanged cmdline.
+    let mut hide: Vec<String> = Vec::new();
+    if let (UserDesktopDisplayMode::PassthroughIfAvailable, Some(bdf))
+        = (display_mode, framebuffer_gpu_bdf)
+    {
+        hide.push(bdf.clone());
+    }
+    for bdf in hide_pci_bdfs {
+        if !hide.contains(bdf) { hide.push(bdf.clone()); }
+    }
+    let pciback_hide_arg = if hide.is_empty() {
+        String::new()
+    } else {
+        format!(" rotten_apple.hide_pci={}", hide.join(","))
     };
     let console = if recovery { "console=hvc0 earlyprintk=xen" } else { "console=tty0" };
     let no_autostart = if recovery { " rotten_apple.no_autostart=1" } else { "" };
@@ -384,7 +413,7 @@ mod tests {
     use super::*;
     use crate::thin_dom0::{THINDOM0_DOM0_MEM_MB, THINDOM0_DOM0_MEM_MAX_MB};
 
-    fn sample_inputs() -> GrubEntryInputs {
+    pub(super) fn sample_inputs() -> GrubEntryInputs {
         GrubEntryInputs {
             entry_name: "rotten-apple ThinDom0".to_string(),
             boot_fs_uuid: "2048f8be-403d-4cb7-b79a-c821a0daa609".to_string(),
@@ -404,6 +433,7 @@ mod tests {
             // chainload (UEFI) variant is exercised by the esp_* tests
             // below with a Some(...) ESP UUID.
             esp_fs_uuid: None,
+            hide_pci_bdfs: Vec::new(),
         }
     }
 
@@ -895,5 +925,81 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("vmlinuz-6.17.0"), b"").unwrap();
         assert!(discover_xen_image_under(tmp.path()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hide_pci_list_tests {
+    use super::*;
+    use crate::thin_dom0_manifest::UserDesktopDisplayMode as Dm;
+
+    fn inputs(display: Dm, gpu: Option<&str>, extra: &[&str]) -> GrubEntryInputs {
+        let mut g = super::tests::sample_inputs();
+        g.display_mode = display;
+        g.framebuffer_gpu_bdf = gpu.map(str::to_string);
+        g.hide_pci_bdfs = extra.iter().map(|s| s.to_string()).collect();
+        g
+    }
+
+    #[test]
+    fn no_claims_emits_no_hide_arg_at_all() {
+        // The regression bar for a boot-path change: a host with nothing
+        // passed through must get the cmdline it got before this existed.
+        let line = dom0_kernel_cmdline(&inputs(Dm::ParavirtOnly, Some("0000:00:02.0"), &[]), false);
+        assert!(!line.contains("hide_pci"), "unexpected hide arg: {line}");
+    }
+
+    #[test]
+    fn a_guest_controller_is_hidden_even_in_paravirt_only() {
+        // ParavirtOnly is about the DISPLAY. A guest's NVMe controller has
+        // nothing to do with whether dom0 keeps the panel, and the guest
+        // whose root lives behind it cannot boot without it.
+        let line = dom0_kernel_cmdline(
+            &inputs(Dm::ParavirtOnly, Some("0000:00:02.0"), &["0000:03:00.0"]), false);
+        assert!(line.contains("rotten_apple.hide_pci=0000:03:00.0"), "{line}");
+        assert!(!line.contains("0000:00:02.0"),
+                "the framebuffer GPU must stay with dom0 in ParavirtOnly: {line}");
+    }
+
+    #[test]
+    fn passthrough_mode_hides_the_gpu_first_then_the_rest() {
+        let line = dom0_kernel_cmdline(
+            &inputs(Dm::PassthroughIfAvailable, Some("0000:00:02.0"), &["0000:03:00.0"]), false);
+        assert!(line.contains("rotten_apple.hide_pci=0000:00:02.0,0000:03:00.0"), "{line}");
+    }
+
+    #[test]
+    fn the_gpu_is_never_listed_twice() {
+        // If a guest manifest also names the iGPU, it must not appear on
+        // both sides of the join — /init would bind it, fail the second
+        // time, and log a FAIL that looks like a real fault.
+        let line = dom0_kernel_cmdline(
+            &inputs(Dm::PassthroughIfAvailable, Some("0000:00:02.0"), &["0000:00:02.0"]), false);
+        assert!(line.contains("rotten_apple.hide_pci=0000:00:02.0"), "{line}");
+        assert_eq!(line.matches("0000:00:02.0").count(), 1, "listed twice: {line}");
+    }
+
+    #[test]
+    fn a_bare_list_with_no_gpu_still_renders() {
+        // Headless host, or a display-less guest that needs a NIC.
+        let line = dom0_kernel_cmdline(
+            &inputs(Dm::ParavirtOnly, None, &["0000:03:00.0", "0000:04:00.0"]), false);
+        assert!(line.contains("rotten_apple.hide_pci=0000:03:00.0,0000:04:00.0"), "{line}");
+    }
+
+    #[test]
+    fn the_hide_arg_never_contains_parens() {
+        // The 2026-05-07 bootloop: parens on the dom0 cmdline are shell
+        // metacharacters to the initramfs parser and panic PID 1. The
+        // list form multiplies the chances of reintroducing them.
+        for line in [
+            dom0_kernel_cmdline(&inputs(Dm::PassthroughIfAvailable, Some("0000:00:02.0"),
+                                        &["0000:03:00.0"]), false),
+            dom0_kernel_cmdline(&inputs(Dm::PassthroughIfAvailable, Some("0000:00:02.0"),
+                                        &["0000:03:00.0"]), true),
+        ] {
+            assert!(!line.contains('('), "parens panic init: {line}");
+            assert!(!line.contains(')'), "parens panic init: {line}");
+        }
     }
 }

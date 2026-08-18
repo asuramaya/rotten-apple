@@ -687,6 +687,7 @@ Boot0005* Linux Firmware Updater\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubunt
 
     fn sample_inputs() -> GrubEntryInputs {
         GrubEntryInputs {
+            hide_pci_bdfs: Vec::new(),
             entry_name: "rotten-apple ThinDom0".to_string(),
             boot_fs_uuid: "2048f8be-403d-4cb7-b79a-c821a0daa609".to_string(),
             xen_image: PathBuf::from("xen-4.20-amd64.gz"),

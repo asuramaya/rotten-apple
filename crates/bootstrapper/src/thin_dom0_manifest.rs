@@ -420,6 +420,7 @@ mod tests {
 
     fn sample_plan() -> ThinDom0Plan {
         ThinDom0Plan {
+            guest_pci_bdfs: Vec::new(),
             force_unsigned: false,
             kernel_path: PathBuf::from("/boot/rotten-apple/vmlinuz"),
             initrd_path: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),

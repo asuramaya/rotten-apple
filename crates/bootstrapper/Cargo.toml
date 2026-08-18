@@ -12,6 +12,9 @@ path = "src/lib.rs"
 rotten-apple-detect   = { path = "../detect" }
 rotten-apple-manifest = { path = "../manifest" }
 rotten-apple-staging  = { path = "../staging" }
+# Authenticode presence + drift, for the seal-path refusal in thin_dom0_efi.
+# Pure Rust (no sbverify), so this dependency is safe for the dom0 build too.
+rotten-apple-signing  = { path = "../signing" }
 libc                  = "0.2"
 serde_json            = "1"
 

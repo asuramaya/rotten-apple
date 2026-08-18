@@ -199,6 +199,74 @@ const ESP_KERNEL_NAME: &str = "vmlinuz";
 const ESP_INITRD_NAME: &str = "initrd.cpio.gz";
 const ESP_XEN_CFG_NAME: &str = "xen.cfg";
 
+/// Refuse to overwrite a SIGNED hypervisor with an UNSIGNED one.
+///
+/// THE ONE GAP `rotten-apple check-boot` CANNOT CLOSE: that command only
+/// speaks when asked, and the failure it exists to prevent is precisely the
+/// case where nobody thinks to ask. This is that case. The lift is the ONLY
+/// writer of the ESP artifact, so this function is the single place where a
+/// working Secure Boot entry can be destroyed — and it is destroyed by a
+/// routine, deliberate act, not by an accident.
+///
+/// ## Which states refuse, and why the asymmetry is deliberate
+///
+/// * existing SIGNED + incoming UNSIGNED → **REFUSE.** The detonation.
+/// * existing UNREADABLE → **REFUSE.** Not because "unreadable" is a
+///   finding — it is not, and the message says so — but because declining a
+///   DESTRUCTIVE act while blind is different from reporting a verdict while
+///   blind. `check-boot` must never call an inability a finding; a writer may
+///   still refuse to write over what it cannot see.
+/// * everything else → proceed. No artifact yet (first lift), an existing
+///   unsigned artifact (nothing to lose), or an incoming signed one.
+///
+/// Note that incoming-unreadable does NOT refuse on its own: an unparseable
+/// source over an unsigned or absent target destroys nothing, and blocking a
+/// recovery lift on it would be the instrument getting in the way of the
+/// repair. `check-boot` will say so afterwards.
+///
+/// `force` exists because the operator must always be able to overrule us,
+/// and because a guard with no override becomes a reason to stop running the
+/// guard.
+pub fn guard_signed_artifact(
+    esp_dir: &Path,
+    incoming: &Path,
+    force: bool,
+) -> Result<Option<String>, EspStageError> {
+    use rotten_apple_signing::authenticode::{signature_state, SignatureState};
+
+    let existing_path = esp_dir.join(ESP_XEN_EFI_NAME);
+    let existing = signature_state(&existing_path);
+    let refusal = match (&existing, signature_state(incoming)) {
+        (SignatureState::Signed, SignatureState::Unsigned) => Some(format!(
+            "REFUSING TO OVERWRITE A SIGNED HYPERVISOR WITH AN UNSIGNED ONE.\n\
+             \x20   on the ESP: {} — SIGNED\n\
+             \x20   incoming:   {} — UNSIGNED\n\
+             This is the exact act that turns a working Secure Boot entry into \
+             one firmware refuses, and it would happen silently: the copy \
+             succeeds, and the failure appears at the next boot. Ubuntu does \
+             not sign xen.efi, so an apt upgrade of the Xen package is the \
+             usual way the incoming binary became unsigned.\n\
+             Re-sign the new binary and lift again, or pass --force-unsigned \
+             if you intend to leave this machine unbootable under Secure Boot.",
+            existing_path.display(),
+            incoming.display(),
+        )),
+        (SignatureState::Unreadable(why), _) => Some(format!(
+            "REFUSING TO OVERWRITE AN ARTIFACT I COULD NOT READ: {why}\n\
+             This is NOT a finding that it is unsigned — it is our own \
+             inability to tell, and a corrupt file already on the ESP is \
+             itself worth looking at before it is overwritten. Investigate, or \
+             pass --force-unsigned to write over it regardless.",
+        )),
+        _ => None,
+    };
+    match refusal {
+        Some(msg) if !force => Err(EspStageError(msg)),
+        Some(msg) => Ok(Some(format!("--force-unsigned: proceeding anyway.\n{msg}"))),
+        None => Ok(None),
+    }
+}
+
 /// Stage xen.efi + dom0 kernel + dom0 rootfs + the rendered xen.cfg onto
 /// the ESP via `rotten-apple-staging`'s promote path — the SAME
 /// hash-reverified temp+rename write build-from-inside uses, so there is
@@ -212,8 +280,15 @@ pub fn stage_esp(
     inputs: &EspStageInputs,
     xen_cfg: &str,
     dry_run: bool,
+    force_unsigned: bool,
 ) -> Result<(), EspStageError> {
     let dir = inputs.esp_mount.join(ESP_XEN_DIR);
+    // BEFORE anything is assembled or written. A refusal must cost nothing,
+    // and a guard that runs after the temp dir is built invites someone to
+    // move it "just past the expensive part" later.
+    if let Some(warned) = guard_signed_artifact(&dir, &inputs.xen_efi_source, force_unsigned)? {
+        eprintln!("    [esp] {warned}");
+    }
     let copies: [(&Path, &str); 3] = [
         (&inputs.xen_efi_source, ESP_XEN_EFI_NAME),
         (&inputs.kernel_source,  ESP_KERNEL_NAME),
@@ -255,6 +330,34 @@ pub fn stage_esp(
     let cand = staging.stage(&src_dir, "dom0-core").map_err(|e| err("stage", &e))?;
     staging.promote_local(&cand.id).map_err(|e| err("promote", &e))?;
     let _ = std::fs::remove_dir_all(&work);
+
+    // THE EXPLAINER, WRITTEN LAST, AND THE ORDER IS THE DESIGN.
+    // vfat gives no way to make the artifact and this file land atomically
+    // (Ptah VIII's constraint, confirmed here: the promote path's own docs
+    // already say vfat's rename is not guaranteed atomic, so a two-file
+    // atomic write was never available). Explainer-last means a crash in the
+    // window leaves a correct artifact with NO SENTENCE — and never a
+    // sentence describing an artifact that was not written. That degradation
+    // is only safe because the DETECTOR does not read this file: drift is
+    // found by comparing Authenticode digests, so a missing explainer costs
+    // wording, not the verdict. Had the recorded-hash design shipped, this
+    // same crash would have produced a confident wrong answer.
+    if let Ok(digest) = rotten_apple_signing::authenticode::sha256_file(&inputs.xen_efi_source) {
+        let record = rotten_apple_signing::authenticode::ProvenanceRecord {
+            source_sha256: digest,
+            source_path: inputs.xen_efi_source.display().to_string(),
+        };
+        let at = dir.join(format!(
+            "{ESP_XEN_EFI_NAME}{}",
+            rotten_apple_signing::authenticode::ProvenanceRecord::SUFFIX
+        ));
+        // A failed explainer must NOT fail the lift: the boot assets are
+        // already correctly in place, and losing the lift over a comment
+        // would trade a working machine for a nicer error message.
+        if let Err(e) = std::fs::write(&at, record.render()) {
+            eprintln!("    [esp] note: could not write {} ({e}) -- boot assets                        are staged and correct; `check-boot` loses only the                        'built from' line", at.display());
+        }
+    }
 
     for (_, name) in copies {
         eprintln!("    [esp] {} -> {} (verified)", name, dir.join(name).display());
@@ -738,7 +841,7 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
             kernel_source:  src.join("vmlinuz"),
             initrd_source:  src.join("cpio"),
         };
-        stage_esp(&inputs, "cfg-body\n", false).unwrap();
+        stage_esp(&inputs, "cfg-body\n", false, false).unwrap();
         let dir = esp.join(ESP_XEN_DIR);
         assert_eq!(std::fs::read(dir.join("xen.efi")).unwrap(), b"XEN");
         assert_eq!(std::fs::read(dir.join("vmlinuz")).unwrap(), b"KRN");
@@ -757,7 +860,123 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         };
         // Sources don't even exist — dry-run must still succeed and
         // must not create the ESP dir.
-        stage_esp(&inputs, "cfg\n", true).unwrap();
+        stage_esp(&inputs, "cfg\n", true, false).unwrap();
         assert!(!tmp.path().join("esp").exists());
+    }
+
+    // ---- seal-path refusal -------------------------------------------------
+    //
+    // These fixtures BUILD a signed artifact rather than declaring one, for
+    // the reason the signing crate learned the hard way: the state this guard
+    // exists to catch does not exist until something has been signed, so a
+    // fixture that only makes unsigned files cannot reach it.
+
+    /// A PE32+ whose Certificate Table size is `cert` (0 == unsigned).
+    fn pe_bytes(cert: u32) -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let opt_off = pe_off + 4 + 20;
+        let dd_start = opt_off + 112;
+        let mut b = vec![0u8; dd_start + 16 * 8];
+        b[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        b[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        b[opt_off..opt_off + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        b[dd_start - 4..dd_start].copy_from_slice(&16u32.to_le_bytes());
+        let e = dd_start + 4 * 8;
+        b[e + 4..e + 8].copy_from_slice(&cert.to_le_bytes());
+        if cert > 0 {
+            b.extend(std::iter::repeat(0xab).take(cert as usize));
+        }
+        b
+    }
+
+    /// THE DETONATION. An apt upgrade replaces the package binary with an
+    /// unsigned one; a routine reseal copies it over a signed artifact; the
+    /// copy succeeds and the machine stops booting at the NEXT boot.
+    #[test]
+    fn refuses_to_overwrite_a_signed_hypervisor_with_an_unsigned_one() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0x40)).unwrap();
+        let incoming = d.path().join("xen-4.20-amd64.efi");
+        std::fs::write(&incoming, pe_bytes(0)).unwrap();
+
+        let err = guard_signed_artifact(d.path(), &incoming, false).unwrap_err();
+        assert!(err.0.contains("REFUSING TO OVERWRITE A SIGNED HYPERVISOR"));
+        assert!(err.0.contains("--force-unsigned"), "must name its own override");
+    }
+
+    /// The override must work, and must still SAY what it is doing. A forced
+    /// destructive act that prints nothing is how the log stops explaining
+    /// the machine.
+    #[test]
+    fn force_unsigned_proceeds_but_still_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0x40)).unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, pe_bytes(0)).unwrap();
+
+        let warned = guard_signed_artifact(d.path(), &incoming, true).unwrap();
+        assert!(warned.unwrap().contains("proceeding anyway"));
+    }
+
+    /// THE FIRST LIFT MUST NOT BE BLOCKED. No artifact on the ESP yet is the
+    /// normal state of every machine this project has ever targeted, and a
+    /// guard that refuses it would make the tool unusable on a fresh host.
+    #[test]
+    fn a_first_lift_with_no_artifact_yet_is_not_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, pe_bytes(0)).unwrap();
+        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+    }
+
+    /// Unsigned over unsigned destroys nothing -- today's state on this very
+    /// machine, and it must stay silent rather than nag on every lift.
+    #[test]
+    fn unsigned_over_unsigned_is_silent() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0)).unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, pe_bytes(0)).unwrap();
+        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+    }
+
+    /// Signed over signed is the re-sign workflow itself. Refusing it would
+    /// block the ONLY route out of a refusal.
+    #[test]
+    fn signed_over_signed_is_the_resign_workflow_and_must_pass() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0x40)).unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, pe_bytes(0x80)).unwrap();
+        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+    }
+
+    /// An UNREADABLE existing artifact refuses -- but the message must say it
+    /// is an inability, never call it unsigned. Declining to destroy what we
+    /// cannot see is not the same as reporting a verdict we do not have.
+    #[test]
+    fn an_unreadable_existing_artifact_refuses_without_calling_it_unsigned() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(ESP_XEN_EFI_NAME), b"not a PE at all").unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, pe_bytes(0)).unwrap();
+
+        let err = guard_signed_artifact(d.path(), &incoming, false).unwrap_err();
+        assert!(err.0.contains("COULD NOT READ"));
+        assert!(
+            err.0.contains("NOT a finding that it is unsigned"),
+            "an inability must never be dressed as a finding"
+        );
+    }
+
+    /// An unreadable INCOMING binary over a target with nothing to lose must
+    /// NOT refuse -- otherwise the instrument blocks the recovery lift that
+    /// would fix the machine.
+    #[test]
+    fn an_unreadable_incoming_binary_alone_does_not_block_a_recovery_lift() {
+        let d = tempfile::tempdir().unwrap();
+        let incoming = d.path().join("in.efi");
+        std::fs::write(&incoming, b"garbage").unwrap();
+        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
     }
 }

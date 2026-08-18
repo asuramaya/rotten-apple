@@ -238,6 +238,12 @@ pub struct ThinDom0Plan {
     pub esp_fs_uuid: Option<String>,
     /// If true, executors print steps without running them.
     pub dry_run: bool,
+    /// Overrule the seal-path refusal in `thin_dom0_efi::guard_signed_artifact`
+    /// — i.e. knowingly write an unsigned hypervisor over a signed one, or
+    /// over one we could not read. Defaults false everywhere; the operator
+    /// must ask for it by name (`--force-unsigned`). It exists because a
+    /// guard with no override becomes a reason to stop running the guard.
+    pub force_unsigned: bool,
 }
 
 #[derive(Debug)]
@@ -353,6 +359,8 @@ impl ThinDom0Plan {
         };
 
         Ok(ThinDom0Plan {
+            // Refusal is the default; the operator opts out by name.
+            force_unsigned: false,
             kernel_path: PathBuf::from("/boot/rotten-apple/vmlinuz"),
             initrd_path: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
             kernel_source,
@@ -674,7 +682,7 @@ impl ThinDom0Plan {
                 initrd_source: self.initrd_path.clone(),
             };
             let xen_cfg = render_xen_cfg(&self.grub_entry_inputs());
-            stage_esp(&esp_inputs, &xen_cfg, self.dry_run)
+            stage_esp(&esp_inputs, &xen_cfg, self.dry_run, self.force_unsigned)
                 .map_err(|e| ThinDom0Error::PreFlight(e.to_string()))?;
             match partition_number_of(esp_dev) {
                 Some(part) => {
@@ -2346,6 +2354,7 @@ mod tests {
 
     fn sample_plan() -> ThinDom0Plan {
         ThinDom0Plan {
+            force_unsigned: false,
             kernel_path: PathBuf::from("/boot/rotten-apple/vmlinuz"),
             initrd_path: PathBuf::from("/boot/rotten-apple/thin-dom0.cpio.gz"),
             kernel_source: PathBuf::from("/boot/vmlinuz-6.17.0-23-generic"),

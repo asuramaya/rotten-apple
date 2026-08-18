@@ -30,6 +30,59 @@
 //!
 //! [`testkit`] provides software-emulated sk credentials for tests across
 //! the workspace — never a production signing path.
+//!
+//! # THREE KEYS, THREE ROLES — and only ONE of them needs hardware
+//!
+//! Written down because the roles blur in exactly one place: **the person who
+//! releases rotten-apple is also the person whose laptop it is being written
+//! on.** That is a normal situation for a project of this size and it is the
+//! standing hazard behind every finding in `ce43a783` — the builder's machine
+//! quietly becoming the specification.
+//!
+//! The separation below already exists in this crate. It is stated explicitly
+//! so the next key added does not inherit a rule that was never meant for it.
+//!
+//! | key | whose | purpose | hardware? |
+//! |---|---|---|---|
+//! | **release identity** | the RELEASER | vouches that an artifact is genuinely ours | **YES, mandatory** |
+//! | **verification** | any INSTALLER | checks that vouching | **NO — public keys only** |
+//! | **Secure Boot / MOK** | each INSTALLER, per machine | makes *their* firmware run *their* hypervisor | **NO by default** |
+//!
+//! **1. THE RELEASE IDENTITY IS HARDWARE-MANDATORY AND SHOULD STAY THAT WAY.**
+//! [`enroll`] refuses anything that is not `sk-ssh-ed25519` (operator ruling,
+//! 2026-07-17), and [`verify`] never honours a software key line. That rule
+//! governs WHO MAY VOUCH FOR A RELEASE. It is a supply-chain property, not a
+//! property of the machine doing the installing, and the releaser owning a
+//! YubiKey is the correct shape rather than a leak.
+//!
+//! **2. VERIFICATION NEEDS NO HARDWARE, WHICH IS WHAT MAKES (1) SAFE.** A
+//! stranger checks a release against pinned PUBLIC keys in
+//! `release-signing/allowed_signers`. Nothing in that path touches a token.
+//! [`sshsig`] is pure Rust and runs identically on the build box, in the
+//! installer, and inside dropbear-only dom0 — so "the releaser has hardware"
+//! never becomes "the installer needs hardware".
+//!
+//! **3. THE SECURE BOOT KEY IS A THIRD KEY AND MUST NOT INHERIT RULE 1.**
+//! Operator, 2026-08-18, verbatim: *"i dont expect every installer to have
+//! yubikey at all."* Signing a hypervisor for one's own firmware is per-machine
+//! custody, not supply-chain vouching — and Secure Boot cannot tell the
+//! difference anyway: `sbsign --key file.pem` and `sbsign --engine pkcs11`
+//! produce the same signature. So [`authenticode`]'s eventual signing step
+//! takes a KEY SOURCE — **file on disk as the default**, engine/PKCS#11 as an
+//! option — and never a mechanism. Ubuntu already reserves
+//! `/var/lib/shim-signed/mok/` for the file case.
+//!
+//! Built the other way it would look correct on the developer's machine
+//! forever, because that machine has the hardware. That is the whole defect
+//! class, caught this once BEFORE the code rather than after it.
+//!
+//! ## The measurement behind this, so it is not just an assertion
+//!
+//! A scan of `crates/` for this machine's identifying literals — disk serial,
+//! YubiKey serial, PCI BDFs, product name, CPU model — finds every single one
+//! **inside a `mod tests` block**. The developer's machine is in the FIXTURES,
+//! never in the logic, which is exactly where a real measured value belongs.
+//! The defect would be branching on it; using it as test data is correct.
 
 /// Authenticode (Secure Boot) signature presence + provenance drift for the
 /// hypervisor on the ESP. A DIFFERENT jurisdiction from the SSHSIG machinery
@@ -270,5 +323,70 @@ mod tests {
                 other => panic!("expected Verified for each enrolled key, got {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod three_key_doctrine_tests {
+    //! Guards for the doctrine in this module's header, so it fails loudly
+    //! rather than being remembered.
+    use crate::testkit::SkTestKey;
+    use crate::{IDENTITY, NS_RELEASE, Verdict, verify_pure};
+
+    /// **RULE 2: verification must never require hardware.** This is what
+    /// makes the hardware-mandatory RELEASE identity safe — "the releaser has
+    /// a YubiKey" must not become "the installer needs one".
+    ///
+    /// The test itself is the evidence: it runs on any machine, with no token
+    /// attached, using only a pinned PUBLIC key. If verification ever grew a
+    /// hardware dependency this could pass nowhere but the developer's desk —
+    /// which is exactly the failure that would go unnoticed here, because the
+    /// developer's desk has the hardware.
+    #[test]
+    fn verification_of_a_release_needs_only_a_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SkTestKey::new(7, "ssh:doctrine-guard");
+        let signers = dir.path().join("allowed_signers");
+        std::fs::write(&signers, format!("{IDENTITY} {}\n", key.publine())).unwrap();
+
+        let sig = dir.path().join("artifact.sig");
+        std::fs::write(&sig, key.sign_armored(NS_RELEASE, b"a release", "sha512", 0x05, 1))
+            .unwrap();
+
+        assert!(
+            matches!(
+                verify_pure(b"a release", &sig, &signers, NS_RELEASE),
+                Ok(Verdict::Verified { .. })
+            ),
+            "a stranger must be able to verify a release with public keys alone"
+        );
+    }
+
+    /// **RULE 1: the release identity stays hardware-mandatory.** A software
+    /// key must never widen the trust root, however convenient. If this ever
+    /// fails, a supply-chain property has been traded for a local one.
+    ///
+    /// Deliberately asserted HERE as well as in `sshsig`, because the two
+    /// rules are only safe as a PAIR: hardware-mandatory vouching is
+    /// acceptable precisely because verification needs no hardware, and a
+    /// future edit that relaxed either one would want the other in view.
+    #[test]
+    fn a_software_key_can_never_vouch_for_a_release() {
+        const SW: &str = concat!(
+            "ssh-ed25519 ",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIP15ZeSJYWryHN2WEHDlJbWk/vA+j5JFgb9RSzT1SHve sw",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let signers = dir.path().join("allowed_signers");
+        std::fs::write(&signers, format!("{IDENTITY} {SW}\n")).unwrap();
+
+        let key = SkTestKey::new(9, "ssh:sw-guard");
+        let sig = dir.path().join("x.sig");
+        std::fs::write(&sig, key.sign_armored(NS_RELEASE, b"m", "sha512", 0x05, 1)).unwrap();
+
+        assert!(
+            verify_pure(b"m", &sig, &signers, NS_RELEASE).is_err(),
+            "a software key line must not make anything verifiable"
+        );
     }
 }

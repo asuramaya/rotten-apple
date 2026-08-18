@@ -41,6 +41,12 @@ pub use autowire::install_adjuncts;
 
 pub mod boot_mode;
 pub mod hardware_census;
+/// Has the host's kernel moved on since the dom0 assets were staged? An
+/// on-demand inspection of an already-lifted machine, in `check-boot`'s shape.
+/// Uses a RECORDED VERSION rather than a digest, and the module docs carry the
+/// discriminator: old kernel images are garbage-collected by apt, so the
+/// source frequently does not survive to be hashed.
+pub mod kernel_drift;
 pub mod thin_dom0;
 pub mod thin_dom0_efi;
 pub mod thin_dom0_esp_state;

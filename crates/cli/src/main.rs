@@ -1324,9 +1324,62 @@ fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
     for line in &v.lines {
         println!("  {line}\n");
     }
+    // KERNEL DRIFT, in the same breath and for the same reason: this is an
+    // inspection of an already-lifted machine, and the operator asks ONE
+    // question about their boot state. Different mechanism from the signature
+    // axis (a recorded version, not a digest -- see kernel_drift's docs for
+    // why the discriminator is "does the source survive?"), same shape of
+    // answer, same command.
+    let drift = rotten_apple_bootstrapper::kernel_drift::kernel_drift(
+        &esp.join("EFI/xen/vmlinuz"),
+        &boot,
+        &std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+    let drift_sev = {
+        use rotten_apple_bootstrapper::kernel_drift::KernelDrift as K;
+        match &drift {
+            K::Current { release } => {
+                println!("  DOM0 KERNEL CURRENT: staged and running are both {release}.\n");
+                Severity::Ok
+            }
+            K::Drifted { staged, running, source } => {
+                println!(
+                    "  DOM0 KERNEL DRIFTED: the ESP has {staged} while this host runs \
+                     {running}. What boots today is FINE -- the staged dom0 is a \
+                     coherent {staged} system. But it is not the kernel you are \
+                     running, and a re-lift would stage {running} instead. The source \
+                     image is still present ({}), so a re-lift reproduces what is \
+                     there today if you need it.\n",
+                    source.display()
+                );
+                Severity::Warn
+            }
+            K::DriftedSourceGone { staged, running } => {
+                println!(
+                    "  DOM0 KERNEL DRIFTED, AND THE SOURCE IS GONE: the ESP has \
+                     {staged}, this host runs {running}, and /boot no longer has a \
+                     vmlinuz-{staged} -- apt garbage-collects old kernel images. What \
+                     boots today is still fine, but the staged dom0 CANNOT BE \
+                     REPRODUCED from this machine: a re-lift will build a {running} \
+                     dom0, and nothing here can reconstruct the {staged} one. If the \
+                     staged assets matter, copy them off before re-lifting.\n"
+                );
+                Severity::Warn
+            }
+            K::Unreadable(why) => {
+                println!("  COULD NOT LOOK at the staged dom0 kernel: {why}. Not a finding.\n");
+                Severity::Unknown
+            }
+        }
+    };
+    let severity = v.severity.max(drift_sev);
+
     println!(
         "verdict: {}",
-        match v.severity {
+        match severity {
             Severity::Ok => "OK — signed, and still the binary it was signed from.",
             Severity::Unknown =>
                 "COULD NOT ESTABLISH — read the lines above. This is NOT \
@@ -1335,7 +1388,7 @@ fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
             Severity::Refuse => "FINDING — this will not boot under Secure Boot.",
         }
     );
-    match v.severity {
+    match severity {
         Severity::Ok => ExitCode::SUCCESS,
         // Findings and inabilities get DIFFERENT codes on purpose: a caller
         // that cannot tell them apart will eventually treat one as the other,

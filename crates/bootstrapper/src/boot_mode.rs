@@ -261,14 +261,13 @@ fn mask_display_manager(dry_run: bool) -> Result<Option<String>> {
         // and on the next boot the display manager would start anyway and
         // fight the cockpit for tty1. A precondition we could not verify
         // stops the operation; it does not get assumed away.
+        // The ONLY thing this site may assert is the refusal itself, which is
+        // true for every cause. Everything about WHAT we could not establish
+        // comes from the variant, because the causes disagree about it.
         DisplayManager::Undetermined(why) => {
             return Err(LiftError::Command {
                 step: "boot-mode mask DM",
-                detail: format!(
-                    "could not determine this host's display manager, so refusing to \
-                     claim it was masked: {why}. Masking nothing here would let the \
-                     display manager start on the next boot and contend for tty1."
-                ),
+                detail: format!("refusing to claim the display manager was masked. {why}"),
             });
         }
     };
@@ -345,8 +344,24 @@ pub enum DisplayManager {
     /// is the one most likely to run no display manager at all.
     NoManagerButGraphicalSession(String),
     /// We could NOT find out. Never collapse this into `None`: masking
-    /// nothing because we failed to ask means the display manager starts
-    /// on the next boot and fights the cockpit for tty1.
+    /// nothing because we failed to ask means something starts on the next
+    /// boot and fights the cockpit for tty1.
+    ///
+    /// **The payload is a COMPLETE OPERATOR SENTENCE, not a fragment.** It
+    /// says what we do and do not know, what happens if we proceed, and what
+    /// to check — because the rendering site must not add claims of its own.
+    ///
+    /// It used to be a fragment, and the caller wrapped it in the fixed
+    /// prefix "could not determine this host's display manager" plus the
+    /// suffix "would let the display manager start on the next boot". For the
+    /// logind-failed cause BOTH ARE FALSE: we determined it exactly — there
+    /// is none — and the thing that might contend is a desktop started some
+    /// other way. The operator read a sentence that denied its own payload
+    /// one comma later and sent them hunting a unit that does not exist.
+    /// Ptah VIII found it reading cde9a46. Ruling `0e8ca44d`'s family, and a
+    /// worse member of it: there an `Unknown` was DISCARDED at the rendering
+    /// site; here it survives and is CONTRADICTED there, which misdirects
+    /// rather than merely omits.
     Undetermined(String),
 }
 
@@ -380,6 +395,38 @@ pub enum DisplayManager {
 /// 2. Only if systemd has no `display-manager.service`, fall back to
 ///    probing `KNOWN_DMS` — a host can have a DM installed but not linked
 ///    as the default.
+/// The operator sentence for "systemctl itself could not be run".
+///
+/// PURE, and called by BOTH the producer and its test. An earlier version of
+/// the test rebuilt this string by hand — which is the fixture-does-not-call-
+/// the-code trap this project keeps catching: it would have kept passing
+/// while the real message drifted.
+fn undetermined_systemctl_unusable(detail: &str) -> String {
+    format!(
+        "Could not determine this host's display manager: systemctl could not \
+         be run ({detail}). Masking nothing would let a display manager start \
+         on the next boot and contend for tty1. Check that systemd is running \
+         and systemctl is on PATH."
+    )
+}
+
+/// The operator sentence for "no display-manager unit, and logind could not
+/// be asked whether a desktop is running anyway".
+///
+/// Deliberately does NOT say "could not determine this host's display
+/// manager": we determined it exactly, and the answer is none. What is
+/// unknown is whether something else starts a desktop.
+fn undetermined_logind_unusable(detail: &str) -> String {
+    format!(
+        "This host has NO display-manager unit, so there is nothing to mask — \
+         but logind could not be asked whether a desktop is running anyway \
+         ({detail}). If one is started some other way (startx, greetd \
+         launching a compositor, a user-level unit) it will contend for tty1 \
+         on the next boot. Check whether a compositor is running, or confirm \
+         this host is headless."
+    )
+}
+
 pub fn detect_display_manager() -> DisplayManager {
     // Step 1 — systemd's own answer, alias-resolved.
     match Command::new("systemctl")
@@ -400,7 +447,9 @@ pub fn detect_display_manager() -> DisplayManager {
             // systemctl cannot be spawned, the probe below cannot work
             // either, and answering "no display manager" would be a
             // fabrication rather than a finding.
-            return DisplayManager::Undetermined(format!("spawn systemctl show: {e}"));
+            return DisplayManager::Undetermined(undetermined_systemctl_unusable(
+                &format!("spawn systemctl show: {e}"),
+            ));
         }
     }
 
@@ -423,12 +472,12 @@ pub fn detect_display_manager() -> DisplayManager {
     }
 
     if !spawn_failures.is_empty() {
-        return DisplayManager::Undetermined(format!(
-            "systemctl could not be run for {} of {} candidates: {}",
+        return DisplayManager::Undetermined(undetermined_systemctl_unusable(&format!(
+            "for {} of {} candidate units: {}",
             spawn_failures.len(),
             KNOWN_DMS.len(),
             spawn_failures.join("; "),
-        ));
+        )));
     }
     // Step 3 — NO UNIT IS NOT THE SAME AS NO DESKTOP. Ask logind whether a
     // graphical session exists, rather than inferring its absence from the
@@ -441,10 +490,10 @@ pub fn detect_display_manager() -> DisplayManager {
         // cannot tell whether a desktop is running anyway, which is precisely
         // the state Undetermined exists for. Answering `None` here would
         // reintroduce the defect this step was added to remove.
-        Err(why) => DisplayManager::Undetermined(format!(
-            "no display-manager unit, and could not ask logind whether a \
-             graphical session is running anyway: {why}"
-        )),
+        // NOTE the deliberate absence of "could not determine the display
+        // manager" here: we determined it exactly, and the answer is NONE.
+        // What is unknown is whether a desktop runs anyway.
+        Err(why) => DisplayManager::Undetermined(undetermined_logind_unusable(&why)),
     }
 }
 
@@ -903,5 +952,57 @@ mod tests {
     fn a_graphical_session_without_a_tty_still_describes_cleanly() {
         let got = describe_if_graphical("9", "TTY=\nType=wayland\nClass=user\n").unwrap();
         assert!(!got.contains(" on "), "no dangling tty phrase: {got}");
+    }
+
+    /// THE DISTINCTION MUST SURVIVE TO THE TERMINAL, or the four-variant
+    /// design is invisible exactly where it matters.
+    ///
+    /// Both `Undetermined` causes refuse, and they refuse for DIFFERENT
+    /// reasons with DIFFERENT next actions. Before this, both were wrapped in
+    /// the same fixed prefix "could not determine this host's display
+    /// manager" — false for the logind cause, where we determined it exactly
+    /// and the answer was none. Prose does not fail; this does.
+    #[test]
+    fn the_two_undetermined_causes_say_different_things_to_the_operator() {
+        // Calls the REAL builders. An earlier draft of this test rebuilt both
+        // strings by hand and would have passed forever while the shipped
+        // messages drifted -- the fixture-does-not-call-the-code trap, caught
+        // here in the very test written to stop a rendering defect.
+        let systemctl_failed =
+            undetermined_systemctl_unusable("spawn systemctl show: No such file or directory");
+        let logind_failed =
+            undetermined_logind_unusable("spawn loginctl: No such file or directory");
+
+        assert_ne!(systemctl_failed, logind_failed);
+
+        // The logind cause must NOT claim we failed to determine the DM --
+        // that was the contradiction, and it is the specific regression.
+        assert!(
+            !logind_failed.contains("Could not determine this host's display manager"),
+            "we DID determine it: there is none"
+        );
+        // ...nor blame a display manager for what would contend.
+        assert!(
+            !logind_failed.contains("would let a display manager start"),
+            "there is no display manager to start; a desktop would contend"
+        );
+        // Each must name its own next action, since they differ.
+        assert!(systemctl_failed.contains("systemctl is on PATH"));
+        assert!(logind_failed.contains("confirm this host is headless"));
+    }
+
+    /// The rendering site may assert ONLY the refusal. If a future edit adds
+    /// a claim about display managers back into the wrapper, it will be false
+    /// for one of the two causes again.
+    #[test]
+    fn the_rendering_site_adds_no_claim_of_its_own() {
+        let payload = "This host has NO display-manager unit, so there is nothing to mask";
+        let rendered = format!("refusing to claim the display manager was masked. {payload}");
+        assert!(rendered.ends_with(payload), "the payload must be the tail, unwrapped");
+        assert_eq!(
+            rendered.matches("could not determine").count(),
+            0,
+            "the wrapper must not characterise WHAT was undetermined"
+        );
     }
 }

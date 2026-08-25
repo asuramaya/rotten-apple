@@ -1415,8 +1415,49 @@ const DEAD_WEIGHT: &[&str] = &[
     "usr/bin/python3",
     // systemd units/helpers: 6 MB. ThinDom0's init is busybox.
     "usr/lib/systemd",
+    // THE SAME NAME ON A SECOND PATH, and the bigger of the two: 7.14 MiB
+    // staged against 4.65 for the entry above. Dropping one and keeping
+    // the other was not a judgement, it was a path we never looked at
+    // (Ptah IX, c4ab0eb6). Identical justification: busybox init, no
+    // systemd ever runs.
+    "usr/lib/x86_64-linux-gnu/systemd",
     // udev rules + hwdb.bin: 23 MB. No udev daemon ever starts.
     "usr/lib/udev",
+    // ---- package management: dom0 never runs apt or dpkg ----
+    // The image is fixed at build time; nothing in dom0 installs, queries
+    // or verifies a package. 5.62 + 2.25 + 3.12 MiB staged.
+    "var/lib/dpkg",
+    "var/cache",
+    "usr/lib/x86_64-linux-gnu/libapt-pkg.so.7.0.0",
+    // ---- documentation: nothing reads it, there is no man ----
+    // 6.98 + 6.11 MiB staged. busybox has no man command, and dom0 has no
+    // interactive shell where these would be consulted.
+    "usr/share/doc",
+    "usr/share/man",
+    // ---- perl: no consumer ----
+    // 7.72 MiB staged. The pygrub path is python and already dropped
+    // above; nothing else in a busybox dom0 execs perl.
+    "usr/share/perl",
+    "usr/lib/x86_64-linux-gnu/perl-base",
+];
+
+/// Paths that LOOK like dead weight and are deliberately NOT pruned yet:
+/// `usr/lib/locale` (8.48 MiB) and `usr/lib/x86_64-linux-gnu/gconv`
+/// (7.82 MiB).
+///
+/// Both are loaded by glibc BY PATH AT RUNTIME, not by any recorded
+/// dependency — so no ELF closure over the staged binaries can prove they
+/// are unreachable, and their absence produces failures far from the
+/// cause (iconv returning EINVAL, setlocale silently falling back). They
+/// belong to the same class as the NSS modules: reachable, invisible to
+/// the obvious instrument.
+///
+/// 16 MiB is not worth guessing about when the symptom would be dom0
+/// misbehaving in a way that names neither locale nor gconv. Left for the
+/// dependency-closure work, which has to reason about dlopen anyway.
+const NOT_PRUNED_PENDING_CLOSURE: &[&str] = &[
+    "usr/lib/locale",
+    "usr/lib/x86_64-linux-gnu/gconv",
 ];
 
 /// GPU driver module subtrees this prune knows how to drop, keyed by the
@@ -4479,6 +4520,50 @@ kernel: iwlwifi 0000:00:14.3: loaded firmware so-a0-gf-a0-xx.ucode\n";
             let n = format!("/lib/firmware/iwlwifi-{f}-89.ucode.zst");
             assert!(firmware_wanted(Path::new(&n), "iwlwifi", &got),
                     "the loaded family must survive its own filter: {n}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dead_weight_tests {
+    use super::*;
+
+    #[test]
+    fn the_second_systemd_path_is_pruned_too() {
+        // Ptah IX (c4ab0eb6): we dropped usr/lib/systemd at 4.65 MiB and
+        // kept usr/lib/x86_64-linux-gnu/systemd at 7.14 — the larger of
+        // the two, same name, same justification. Not a judgement, a path
+        // nobody looked at.
+        assert!(DEAD_WEIGHT.contains(&"usr/lib/systemd"));
+        assert!(DEAD_WEIGHT.contains(&"usr/lib/x86_64-linux-gnu/systemd"),
+                "the bigger systemd tree must be pruned as well");
+    }
+
+    #[test]
+    fn glibc_runtime_loaded_paths_stay_out_of_the_prune() {
+        // THIS TEST IS WHY THE LIST EXISTS. locale and gconv are opened by
+        // glibc BY PATH at runtime, so no ELF dependency closure can show
+        // they are unreachable — the same blind spot as NSS modules. Their
+        // absence surfaces as iconv failing or setlocale silently falling
+        // back, far from the cause and naming neither.
+        //
+        // 16 MiB is not worth guessing about. If someone later adds them
+        // for the easy win, this fails and points at the reasoning.
+        for p in NOT_PRUNED_PENDING_CLOSURE {
+            assert!(!DEAD_WEIGHT.contains(p),
+                    "{p} is loaded by glibc at runtime, invisible to a NEEDED \
+                     closure; pruning it needs the dlopen analysis, not a hunch");
+        }
+    }
+
+    #[test]
+    fn every_prune_entry_is_a_relative_path() {
+        // A leading slash would make the join escape the staging dir and
+        // delete from the BUILD HOST. The prune runs as root.
+        for p in DEAD_WEIGHT {
+            assert!(!p.starts_with('/'),
+                    "{p} is absolute — joined onto workdir this deletes from the host");
+            assert!(!p.contains(".."), "{p} contains .. — same escape by another route");
         }
     }
 }

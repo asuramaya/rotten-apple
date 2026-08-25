@@ -91,6 +91,61 @@ pub unsafe fn set_build_info_type(
     b_info.type_ = ty;
 }
 
+/// Set the device model implementation. Named explicitly rather than left
+/// to libxl's default so a create stays reproducible if a future libxl
+/// changes what "default" resolves to — the traditional device model is
+/// still a live enum value.
+///
+/// # Safety
+///
+/// `b_info` must be a properly initialized libxl `libxl_domain_build_info`
+/// whose layout matches the libxl this crate was built against.
+pub unsafe fn set_device_model_version(
+    b_info: &mut sys::libxl_domain_build_info,
+    v: sys::libxl_device_model_version,
+) {
+    b_info.device_model_version = v;
+}
+
+/// Set the guest firmware (OVMF vs SeaBIOS).
+///
+/// `bios` lives INSIDE the per-type union (`b_info.u.hvm`), not at the top
+/// level — which is exactly the class of field this module exists to
+/// isolate, since union member names are the likeliest thing to drift
+/// between libxl minors.
+///
+/// # Safety
+///
+/// As [`set_device_model_version`], AND the union must currently be in its
+/// HVM state — i.e. `libxl_domain_build_info_init_type` was called with
+/// `LIBXL_DOMAIN_TYPE_HVM`. Writing this field on a PV or PVH build info
+/// scribbles over a different member. The only caller is gated on
+/// `XenDomainMode::Hvm`, after that init.
+pub unsafe fn set_bios(
+    b_info: &mut sys::libxl_domain_build_info,
+    b: sys::libxl_bios_type,
+) {
+    b_info.u.hvm.bios = b;
+}
+
+/// Pin `device_model_stubdomain` to FALSE.
+///
+/// Deliberate, not defensive. libxl retains every stubdomain knob and a
+/// default of `ioemu-stubdom.gz`, but no stubdom artifact ships in any
+/// installed xen package here and none exists in the archive (measured,
+/// ruling 1ba041e2). The knobs outlive the artifact, so a default that
+/// ever resolves toward a stubdom would fail the create looking for a
+/// file that was never installed.
+///
+/// # Safety
+///
+/// As [`set_device_model_version`].
+pub unsafe fn set_device_model_stubdomain_false(
+    b_info: &mut sys::libxl_domain_build_info,
+) {
+    sys::libxl_defbool_set(&mut b_info.device_model_stubdomain, false);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 

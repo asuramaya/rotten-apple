@@ -84,6 +84,25 @@ device      = "0000:03:00.0"
 description = "Toshiba XG5 NVMe controller — Windows boot disk. Alone in IOMMU group 18. Currently bound to vfio-pci; Xen needs it on xen-pciback."
 
 # ---------------------------------------------------------------------------
+# Firmware — UEFI, and it must be said out loud.
+#
+# Nothing used to set libxl's `bios` field, so every HVM guest silently
+# took its default of SeaBIOS. This install is UEFI (GPT with an ESP,
+# like every Windows install since 2020); legacy BIOS firmware never
+# consults the ESP, so the guest would halt at "no bootable device" —
+# a symptom naming nothing about firmware.
+#
+# OPEN RISK, thread ad4b4c9c: OVMF here appears to have NO PERSISTENT
+# UEFI VARIABLE STORE. libxl carries no pflash/nvram/varstore path,
+# hvmloader loads OVMF as a blob, and Debian ships the exact file libxl
+# hardcodes marked "for TESTING PURPOSES ... not for production VMs".
+# If that holds, Windows' boot entry does not survive a reboot and
+# BitLocker's TPM measurement changes every boot. Cannot be confirmed
+# without a Xen boot; the first Windows start will confirm it for free.
+[boot]
+firmware = "uefi"
+
+# ---------------------------------------------------------------------------
 # Network — emulated NIC, because the guest is unmodified.
 #
 # HVM guests get VIF_IOEMU so Windows sees a NIC at boot without needing

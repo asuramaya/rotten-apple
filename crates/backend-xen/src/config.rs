@@ -75,6 +75,18 @@ pub struct DomainConfigPlan {
     /// assignable". Seeing that error in the wild means the bootstrapper
     /// missed wiring the cmdline.
     pub pci_devices: Vec<PciAddr>,
+    /// HVM firmware. `None` for PV/PVH, which have none.
+    pub firmware: Option<HvmFirmware>,
+}
+
+/// Which firmware an HVM guest is built with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HvmFirmware {
+    /// UEFI via OVMF. Required by any guest whose disk is partitioned GPT
+    /// with an ESP — which is every Windows install since 2020.
+    Ovmf,
+    /// Legacy BIOS via SeaBIOS. The declared exception.
+    Seabios,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +267,22 @@ impl DomainConfigPlan {
             (bl, None, None, None)
         };
 
+        // HVM firmware. NOTHING SET THIS BEFORE, so every HVM guest took
+        // libxl's default of SeaBIOS — and a UEFI install cannot boot
+        // legacy BIOS: firmware never looks at the ESP and the guest halts
+        // at "no bootable device", naming nothing about firmware. PV/PVH
+        // have no firmware, so None there rather than a value nobody reads.
+        let firmware = match mode {
+            XenDomainMode::Hvm => Some(match profile.boot.firmware.as_str() {
+                "bios" => HvmFirmware::Seabios,
+                "uefi" => HvmFirmware::Ovmf,
+                other => return Err(BackendError::insufficient_resources(format!(
+                    "[boot] firmware = {other:?} is not recognised; expected \"uefi\" \
+                     or \"bios\""))),
+            }),
+            XenDomainMode::Pv | XenDomainMode::Pvh => None,
+        };
+
         let target_memkb = profile.resources.memory_active_bytes / 1024;
 
         Ok(DomainConfigPlan {
@@ -275,6 +303,7 @@ impl DomainConfigPlan {
             nics,
             display,
             pci_devices,
+            firmware,
         })
     }
 
@@ -680,6 +709,39 @@ impl OwnedDomainConfig {
             }
             for i in 0..plan.max_vcpus {
                 sys::libxl_bitmap_set(&mut dc.b_info.avail_vcpus, i as i32);
+            }
+
+            // ---- HVM device model + firmware ----
+            //
+            // All three are set EXPLICITLY, and each for its own reason.
+            //
+            // device_model_version: qemu-xen is libxl's default today, but
+            // the traditional device model is still a live enum value.
+            // Naming it costs nothing and makes the create reproducible if
+            // a future libxl changes what "default" means.
+            //
+            // bios: THE ONE THAT WAS ACTUALLY BROKEN. Unset meant SeaBIOS,
+            // which cannot boot a GPT/ESP install.
+            //
+            // device_model_stubdomain: pinned FALSE deliberately. libxl
+            // retains every stubdomain knob — override, kernel, ramdisk,
+            // memory, cmdline, and a default of ioemu-stubdom.gz — but no
+            // stubdom artifact ships in any installed xen package on this
+            // machine, and none exists in the archive (measured, ruling
+            // 1ba041e2). THE KNOBS OUTLIVE THE ARTIFACT. Leaving this to a
+            // default that might one day resolve toward a stubdom would
+            // fail the create looking for a file that was never installed.
+            if matches!(plan.mode, XenDomainMode::Hvm) {
+                compat::set_device_model_version(
+                    &mut dc.b_info,
+                    sys::libxl_device_model_version::LIBXL_DEVICE_MODEL_VERSION_QEMU_XEN);
+                compat::set_bios(&mut dc.b_info, match plan.firmware {
+                    Some(HvmFirmware::Seabios) => sys::libxl_bios_type::LIBXL_BIOS_TYPE_SEABIOS,
+                    // Ovmf, and also the None-on-HVM case which
+                    // from_profile cannot produce — UEFI is the safe read.
+                    _ => sys::libxl_bios_type::LIBXL_BIOS_TYPE_OVMF,
+                });
+                compat::set_device_model_stubdomain_false(&mut dc.b_info);
             }
 
             // bootloader (PV / PVH only — HVM uses firmware)
@@ -1274,6 +1336,54 @@ mod tests {
             {storage}
             {pci}
         "#))
+    }
+
+    #[test]
+    fn an_hvm_guest_defaults_to_uefi_not_the_legacy_bios_libxl_would_pick() {
+        // THE DEFECT THIS CLOSES: nothing set b_info.u.hvm.bios, so every
+        // HVM guest silently took libxl's default of SeaBIOS. A GPT/ESP
+        // install cannot boot legacy BIOS — firmware never consults the
+        // ESP and the guest halts at "no bootable device", naming nothing
+        // about firmware. Every Windows install since 2020 is UEFI.
+        let p = win(r#"root = { kind = "pci-passthrough" }"#,
+                    r#"[[pci_passthrough]]
+                       device = "0000:03:00.0"
+                       "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.firmware, Some(HvmFirmware::Ovmf));
+    }
+
+    #[test]
+    fn legacy_bios_is_available_but_must_be_asked_for() {
+        let p = win(r#"root = { kind = "block", source = "/dev/nvme0n1" }
+                       [boot]
+                       firmware = "bios""#, "");
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap();
+        assert_eq!(plan.firmware, Some(HvmFirmware::Seabios));
+    }
+
+    #[test]
+    fn paravirt_guests_carry_no_firmware_rather_than_an_ignored_value() {
+        // PV/PVH have no firmware at all. None here, not a value nobody
+        // reads — a populated field would invite a future caller to act
+        // on it.
+        let p = win(r#"root = { kind = "block", source = "/dev/nvme0n1" }"#, "");
+        for mode in [XenDomainMode::Pv, XenDomainMode::Pvh] {
+            let plan = DomainConfigPlan::from_profile(&p, mode).unwrap();
+            assert_eq!(plan.firmware, None, "{mode} must carry no firmware");
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_firmware_is_refused_rather_than_guessed() {
+        // Guessing picks a firmware that cannot boot the guest's disk and
+        // reports it as "no bootable device" — a symptom naming nothing
+        // about the manifest.
+        let p = win(r#"root = { kind = "block", source = "/dev/nvme0n1" }
+                       [boot]
+                       firmware = "coreboot""#, "");
+        let err = DomainConfigPlan::from_profile(&p, XenDomainMode::Hvm).unwrap_err();
+        assert!(format!("{err}").contains("coreboot"), "must quote it: {err}");
     }
 
     #[test]

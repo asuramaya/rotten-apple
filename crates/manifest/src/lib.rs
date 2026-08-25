@@ -235,12 +235,26 @@ pub struct Boot {
     pub initrd: Option<String>,
     #[serde(default)]
     pub cmdline: Option<String>,
+    /// `"uefi"` (default) or `"bios"` — which firmware an HVM guest is
+    /// given. Ignored for PV/PVH, which have no firmware at all.
+    ///
+    /// This exists because nothing was setting libxl's `bios` field, so
+    /// every HVM guest silently got libxl's default of SeaBIOS. A UEFI
+    /// install cannot boot legacy BIOS: the disk's ESP is never consulted
+    /// and the guest stops at "no bootable device", naming nothing about
+    /// firmware. The operator's Windows install is UEFI, like essentially
+    /// every install since 2020, so UEFI is the default and `"bios"` is
+    /// the declared exception rather than the accident.
+    #[serde(default = "default_firmware")]
+    pub firmware: String,
 }
 impl Default for Boot {
     fn default() -> Self {
-        Boot { mode: default_boot_mode(), kernel: None, initrd: None, cmdline: None }
+        Boot { mode: default_boot_mode(), kernel: None, initrd: None,
+               cmdline: None, firmware: default_firmware() }
     }
 }
+fn default_firmware() -> String { "uefi".into() }
 fn default_boot_mode() -> String { "bootloader".into() }
 
 /// `egress` may be either `"any"` or `["host1", "host2", ...]`.
@@ -831,6 +845,13 @@ impl Profile {
                 "tpm.mode=swtpm requires swtpm support; {} does not.",
                 caps.backend_name,
             ));
+        }
+
+        if !matches!(self.boot.firmware.as_str(), "uefi" | "bios") {
+            issues.push(format!(
+                "boot.firmware = {:?} is not recognised; expected \"uefi\" or \"bios\". \
+                 Guessing here would pick a firmware that cannot boot the guest's disk \
+                 and report it as \"no bootable device\".", self.boot.firmware));
         }
 
         // ---- pci passthrough ----

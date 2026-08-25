@@ -395,6 +395,14 @@ impl ThinDom0Plan {
             topo.e_cores.first().copied()
         };
 
+        // Computed BEFORE the literal so the paths are still borrowable:
+        // these are the controllers dom0's own root, ESP and state volume
+        // hang off, and nothing may hide them from it.
+        let dom0_reserved = dom0_reserved_pci_functions(&[
+            Some(user_root_disk.as_path()),
+            esp_device.as_deref(),
+            Some(user_root_partition.as_path()),
+        ]);
         Ok(ThinDom0Plan {
             // Refusal is the default; the operator opts out by name.
             force_unsigned: false,
@@ -417,7 +425,8 @@ impl ThinDom0Plan {
             boot_fs_uuid,
             xen_image_basename,
             guest_pci_bdfs: guest_pci_bdfs_from_dir(
-                Path::new("/etc/rotten-apple"), framebuffer_gpu_bdf().as_deref()),
+                Path::new("/etc/rotten-apple"), framebuffer_gpu_bdf().as_deref(),
+                &dom0_reserved),
             framebuffer_gpu_bdf: framebuffer_gpu_bdf(),
             esp_device,
             esp_fs_uuid,
@@ -1047,6 +1056,85 @@ fn framebuffer_gpu_bdf() -> Option<String> {
         .map(|g| g.bdf)
 }
 
+/// The PCI function of the controller a block device hangs off, e.g.
+/// `/dev/nvme0n1` -> `0000:02:00.0`.
+///
+/// Walks sysfs, not udev: `/sys/block/<name>/device` is a symlink into
+/// the device tree, and the PCI function is the ancestor whose name
+/// parses as a BDF. dom0 is udev-less, so `/dev/disk/by-*` does not
+/// exist there and this is the only route.
+///
+/// Returns `None` when the device is not behind PCI at all (loop, virtio-
+/// blk, USB) — deliberately distinguishable from "the answer is some
+/// other BDF", because the caller uses this to REFUSE and must not treat
+/// "couldn't tell" as "cleared".
+pub fn pci_function_of_block_device(dev: &Path) -> Option<String> {
+    let name = dev.file_name()?.to_str()?;
+    // Partition -> whole disk: nvme0n1p2 -> nvme0n1, sda3 -> sda. Only
+    // the disk carries the `device` link.
+    let link = [format!("/sys/block/{name}/device"),
+                format!("/sys/class/block/{name}/device")]
+        .into_iter()
+        .map(PathBuf::from)
+        .find_map(|p| std::fs::canonicalize(&p).ok())
+        .or_else(|| {
+            let disk = whole_disk_name(name)?;
+            std::fs::canonicalize(PathBuf::from(format!("/sys/block/{disk}/device"))).ok()
+        })?;
+    // Nearest PCI ancestor. nvme sits one level below its function
+    // (.../0000:02:00.0/nvme/nvme0); sd sits several below a host.
+    link.ancestors()
+        .filter_map(|a| a.file_name()?.to_str())
+        .find_map(rotten_apple_manifest::normalize_bdf)
+}
+
+/// `nvme0n1p2` -> `nvme0n1`; `sda3` -> `sda`. `None` when `name` is
+/// already a whole disk.
+///
+/// Deliberately pattern-matched per naming scheme rather than "strip
+/// trailing digits": that shortcut turns `nvme0n1` — a whole disk — into
+/// `nvme0n`, which is not a device at all. The two schemes disagree about
+/// what a trailing digit MEANS, so a rule that ignores the difference is
+/// wrong for one of them.
+fn whole_disk_name(name: &str) -> Option<String> {
+    // nvme/mmcblk: partitions are `<disk>p<N>`, and the disk itself ends
+    // in a digit — which is exactly why the generic rule fails here.
+    if name.starts_with("nvme") || name.starts_with("mmcblk") {
+        let i = name.rfind('p')?;
+        let (disk, part) = (&name[..i], &name[i + 1..]);
+        return (!part.is_empty()
+                && part.chars().all(|c| c.is_ascii_digit())
+                && disk.chars().next_back().is_some_and(|c| c.is_ascii_digit()))
+            .then(|| disk.to_string());
+    }
+    // sd/vd/hd: partitions are `<letters><N>`, disk never ends in a digit.
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    (trimmed != name && !trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// PCI functions that dom0 MUST KEEP — the controllers its own root, ESP
+/// and state volume hang off.
+///
+/// The unbind step makes /init able to take a device away from a live
+/// driver. That is required (nvme has already claimed every controller by
+/// the time the bind runs) and it is a loaded gun: unbinding nvme from
+/// dom0's own controller removes its root, ESP and state volume mid-boot.
+/// Nothing upstream prevents it — `claimed_pci_functions` checks syntax
+/// and double-claims, and the guest filter only excludes the framebuffer
+/// GPU. One wrong hex digit is the whole distance between a Windows guest
+/// and an unbootable dom0.
+pub fn dom0_reserved_pci_functions(devices: &[Option<&Path>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in devices {
+        if let Some(bdf) = d.and_then(pci_function_of_block_device)
+            && !out.contains(&bdf)
+        {
+            out.push(bdf);
+        }
+    }
+    out
+}
+
 /// PCI functions that guest manifests claim, minus the framebuffer GPU.
 ///
 /// THE EXCLUSION IS LOAD-BEARING, not tidiness. The framebuffer GPU is
@@ -1061,6 +1149,20 @@ pub fn guest_claimed_pci_bdfs(
     profiles: &[rotten_apple_manifest::Profile],
     framebuffer_gpu: Option<&str>,
 ) -> Vec<String> {
+    guest_claimed_pci_bdfs_excluding(profiles, framebuffer_gpu, &[])
+}
+
+/// As above, plus functions dom0 must keep (see
+/// [`dom0_reserved_pci_functions`]). A reserved function is DROPPED, not
+/// merely skipped quietly: it never reaches the cmdline, so /init can
+/// never unbind dom0's own storage. The guest that wanted it refuses to
+/// start on its own, naming the device — a legible failure instead of a
+/// dom0 that loses its root partition halfway through boot.
+pub fn guest_claimed_pci_bdfs_excluding(
+    profiles: &[rotten_apple_manifest::Profile],
+    framebuffer_gpu: Option<&str>,
+    reserved: &[String],
+) -> Vec<String> {
     let fb = framebuffer_gpu.and_then(rotten_apple_manifest::normalize_bdf);
     let mut out: Vec<String> = Vec::new();
     for p in profiles {
@@ -1072,6 +1174,7 @@ pub fn guest_claimed_pci_bdfs(
         let Ok(claimed) = p.claimed_pci_functions() else { continue };
         for bdf in claimed {
             if Some(&bdf) == fb.as_ref() { continue }
+            if reserved.contains(&bdf) { continue }
             if !out.contains(&bdf) { out.push(bdf); }
         }
     }
@@ -1082,7 +1185,11 @@ pub fn guest_claimed_pci_bdfs(
 /// they claim. Unreadable or unparseable files are skipped: this runs
 /// while building a boot cmdline, where refusing to boot over a stray
 /// file in a config directory is the worse failure.
-pub fn guest_pci_bdfs_from_dir(dir: &Path, framebuffer_gpu: Option<&str>) -> Vec<String> {
+pub fn guest_pci_bdfs_from_dir(
+    dir: &Path,
+    framebuffer_gpu: Option<&str>,
+    reserved: &[String],
+) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
@@ -1091,7 +1198,7 @@ pub fn guest_pci_bdfs_from_dir(dir: &Path, framebuffer_gpu: Option<&str>) -> Vec
     let profiles: Vec<_> = paths.iter()
         .filter_map(|p| rotten_apple_manifest::Profile::load(p).ok())
         .collect();
-    guest_claimed_pci_bdfs(&profiles, framebuffer_gpu)
+    guest_claimed_pci_bdfs_excluding(&profiles, framebuffer_gpu, reserved)
 }
 
 /// The kernel driver bound to the framebuffer GPU on this host (e.g.
@@ -3026,7 +3133,7 @@ mod guest_pci_claim_tests {
     fn a_host_with_no_manifests_claims_nothing() {
         assert!(guest_claimed_pci_bdfs(&[], Some("0000:00:02.0")).is_empty());
         assert!(guest_pci_bdfs_from_dir(
-            Path::new("/nonexistent/rotten-apple"), None).is_empty());
+            Path::new("/nonexistent/rotten-apple"), None, &[]).is_empty());
     }
 
     #[test]
@@ -3054,7 +3161,115 @@ mod guest_pci_claim_tests {
             [[pci_passthrough]]
             device = "0000:03:00.0"
         "#)).unwrap();
-        assert_eq!(guest_pci_bdfs_from_dir(d.path(), None),
+        assert_eq!(guest_pci_bdfs_from_dir(d.path(), None, &[]),
                    vec!["0000:03:00.0".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod dom0_reserved_pci_tests {
+    use super::*;
+    use rotten_apple_manifest::Profile;
+
+    fn claiming(bdf: &str) -> Profile {
+        Profile::from_str(&format!(r#"
+            [profile]
+            name = "g"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "pci-passthrough" }}
+            [[pci_passthrough]]
+            device = "{bdf}"
+        "#)).unwrap()
+    }
+
+    #[test]
+    fn a_guest_may_not_claim_the_controller_dom0_boots_from() {
+        // THE LOADED GUN. /init can now take a device away from a live
+        // driver, which it must — nvme has already claimed every
+        // controller by the time the bind runs. Unbinding nvme from
+        // dom0's OWN controller removes its root, ESP and state volume
+        // mid-boot. One wrong hex digit (02 for 03) is the entire
+        // distance between a Windows guest and an unbootable dom0, and
+        // nothing upstream catches it: claimed_pci_functions checks
+        // syntax and double-claims, and the guest filter only knew about
+        // the framebuffer GPU.
+        let reserved = vec!["0000:02:00.0".to_string()];
+        let ps = vec![claiming("0000:02:00.0")];
+        assert!(guest_claimed_pci_bdfs_excluding(&ps, None, &reserved).is_empty(),
+                "dom0's own storage controller must never reach the cmdline");
+
+        // Short form must be caught too — the comparison is canonical.
+        let ps = vec![claiming("02:00.0")];
+        assert!(guest_claimed_pci_bdfs_excluding(&ps, None, &reserved).is_empty());
+    }
+
+    #[test]
+    fn the_neighbouring_controller_is_still_allowed() {
+        // The guard must not be so broad it blocks the actual use case:
+        // on this machine dom0 boots off 0000:02:00.0 and Windows wants
+        // 0000:03:00.0, one function apart.
+        let reserved = vec!["0000:02:00.0".to_string()];
+        let ps = vec![claiming("0000:03:00.0")];
+        assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &reserved),
+                   vec!["0000:03:00.0".to_string()]);
+    }
+
+    #[test]
+    fn whole_disk_name_strips_partitions_both_spellings() {
+        assert_eq!(whole_disk_name("nvme0n1p2").as_deref(), Some("nvme0n1"));
+        assert_eq!(whole_disk_name("nvme0n1p13").as_deref(), Some("nvme0n1"));
+        assert_eq!(whole_disk_name("sda3").as_deref(),       Some("sda"));
+        assert_eq!(whole_disk_name("sda"),                   None);
+        // nvme0n1 is a WHOLE DISK. A trailing-digit rule turns it into
+        // "nvme0n", which is not a device — the bug this test caught.
+        assert_eq!(whole_disk_name("nvme0n1"),               None);
+        assert_eq!(whole_disk_name("mmcblk0p1").as_deref(),  Some("mmcblk0"));
+        assert_eq!(whole_disk_name("mmcblk0"),               None);
+        assert_eq!(whole_disk_name("vdb2").as_deref(),       Some("vdb"));
+    }
+
+    #[test]
+    fn a_device_not_behind_pci_yields_none_not_a_guess() {
+        // "couldn't tell" must stay distinguishable from "some other
+        // BDF": the caller uses this to REFUSE, and a None silently read
+        // as cleared is defect 60bc15db wearing a new hat.
+        assert_eq!(pci_function_of_block_device(Path::new("/dev/loop0")), None);
+        assert_eq!(pci_function_of_block_device(Path::new("/dev/does-not-exist")), None);
+    }
+
+    #[test]
+    fn reserved_list_is_empty_when_nothing_resolves() {
+        assert!(dom0_reserved_pci_functions(&[None, Some(Path::new("/dev/nope"))]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod live_machine_derivation {
+    use super::*;
+
+    #[test]
+    fn derives_this_machines_storage_controller_when_present() {
+        // Not a unit test — a MEASUREMENT, and skipped rather than failed
+        // on any other machine. The stranger audit's lesson is that this
+        // machine's shape hides defects; the counter-lesson is that facts
+        // the code cannot contain still have to be checked against it.
+        if !Path::new("/sys/block/nvme0n1").exists() { return }
+        let got = pci_function_of_block_device(Path::new("/dev/nvme0n1"));
+        eprintln!("MEASURED: /dev/nvme0n1 -> {got:?}");
+        assert!(got.is_some(), "sysfs walk found no PCI parent for nvme0n1");
+        // Whatever it is, a partition of it must resolve identically.
+        if Path::new("/sys/block/nvme0n1/nvme0n1p1").exists() {
+            assert_eq!(pci_function_of_block_device(Path::new("/dev/nvme0n1p1")), got,
+                       "a partition must resolve to the same controller as its disk");
+        }
     }
 }

@@ -858,10 +858,43 @@ if [ -n "$HIDE_PCI" ]; then
     for bdf in $HIDE_PCI; do
         IFS="$OLD_IFS"
         [ -n "$bdf" ] || continue
+        # ORDER IS LOAD-BEARING, and this is the step that was missing:
+        #
+        #   new_slot  tells pciback it may own this slot. Must come FIRST
+        #             or the later bind is refused.
+        #   unbind    releases the device from whatever driver holds it.
+        #             REQUIRED, not defensive: `modprobe nvme` runs far
+        #             earlier in this script (it has to — without it dom0
+        #             has no block devices, no ESP and no state volume),
+        #             and nvme claims EVERY controller it sees including
+        #             the one destined for a guest. Binding to pciback
+        #             while another driver owns the device simply fails,
+        #             and the symptom lands much later as libxl "device
+        #             not assignable" — the same string a missing cmdline
+        #             produced in 2026-05-07, with a different cause.
+        #   bind      hands it to pciback for real.
+        #
+        # A device with no driver has no `driver/unbind` node; that is the
+        # normal case for a GPU on a headless dom0, so its absence is not
+        # a failure and is not reported as one.
         try "pciback new_slot $bdf" \
             sh -c "echo '$bdf' > /sys/bus/pci/drivers/pciback/new_slot"
+        if [ -e "/sys/bus/pci/devices/$bdf/driver/unbind" ]; then
+            cur=$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")
+            stage "releasing $bdf from $cur"
+            try "unbind $bdf from $cur" \
+                sh -c "echo '$bdf' > /sys/bus/pci/devices/$bdf/driver/unbind"
+        fi
         try "pciback bind $bdf" \
             sh -c "echo '$bdf' > /sys/bus/pci/drivers/pciback/bind"
+        # Say plainly whether it worked. Without this the only evidence is
+        # a libxl error at guest-create time, minutes later and in a
+        # different log.
+        if [ -e "/sys/bus/pci/drivers/pciback/$bdf" ]; then
+            stage "pciback owns $bdf"
+        else
+            stage "WARN: $bdf did NOT reach pciback — a guest claiming it will not start"
+        fi
         IFS=,
     done
     IFS="$OLD_IFS"

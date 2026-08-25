@@ -1694,6 +1694,16 @@ fn bundle_gpu_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
 fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
     -> Result<(usize, usize), RootfsError>
 {
+    copy_referenced_firmware_narrowed(driver, kernel_release, dst_root, &[])
+}
+
+/// As [`copy_referenced_firmware`], restricted to the firmware families
+/// the kernel actually loaded. An empty `families` means "could not tell"
+/// and copies everything — see [`loaded_firmware_families`].
+fn copy_referenced_firmware_narrowed(
+    driver: &str, kernel_release: &str, dst_root: &Path, families: &[String],
+) -> Result<(usize, usize), RootfsError>
+{
     use std::process::Command;
     let referenced: Vec<String> = match Command::new("modinfo")
         .arg("-k").arg(kernel_release)
@@ -1718,6 +1728,15 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
         ];
         let mut sources: Vec<PathBuf> =
             candidates.into_iter().filter(|p| p.exists()).take(1).collect();
+        // Skip blobs belonging to a radio this machine does not have.
+        // modinfo enumerates every family the DRIVER supports; the host
+        // has one card. Applied before the family expansion below, so a
+        // miss in a foreign family costs nothing rather than dragging in
+        // that whole family.
+        sources.retain(|p| firmware_wanted(p, driver, families));
+        if sources.is_empty() && !firmware_wanted(&base, driver, families) {
+            continue;
+        }
         if sources.is_empty() {
             // modinfo declares the NEWEST firmware API the driver supports
             // (iwlwifi-so-a0-gf-a0-100.ucode), but the distro often ships
@@ -1727,6 +1746,7 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
             // exact-name miss bundled the family's .pnvm but zero .ucode,
             // so dom0 had no wlan0 and guests NATed nowhere.
             sources = firmware_family_variants(&base);
+            sources.retain(|p| firmware_wanted(p, driver, families));
         }
         for src in sources {
             let dst_rel = src.strip_prefix(fw_root).unwrap_or_else(|_| Path::new(rel));
@@ -1748,6 +1768,77 @@ fn copy_referenced_firmware(driver: &str, kernel_release: &str, dst_root: &Path)
         }
     }
     Ok((referenced.len(), copied))
+}
+
+/// Firmware family stems the RUNNING kernel actually LOADED for `driver`,
+/// e.g. `["so-a0-gf-a0"]` for iwlwifi on this laptop.
+///
+/// WHY THE KERNEL'S OWN RECORD AND NOT THE PCI ID. `modinfo -F firmware
+/// iwlwifi` lists 62 blobs spanning ~30 families, because iwlwifi backs
+/// dozens of radios — but a machine has one card. Deriving the family
+/// from the card's PCI ID means carrying an ID->family table, which is a
+/// hardcoded vendor matrix by another name and goes stale exactly like
+/// every other one. The kernel already did the work and wrote down the
+/// answer; asking it is both cheaper and authoritative.
+///
+/// This is not hypothetical precision. The card here is [8086:51f0], and
+/// an ID-based inference named `so-a0-hr-b0` — a real family, 10 files,
+/// on disk, and WRONG. The kernel log says `so-a0-gf-a0`. Shipping the
+/// inferred one would have left dom0 with no radio: the third metal boot
+/// lost to this same wound.
+///
+/// EMPTY MEANS "COULD NOT TELL", NEVER "NONE NEEDED" — the caller must
+/// fall back to shipping everything. A radio that fails leaves dom0 with
+/// no uplink and every guest NATed nowhere (metal boots 2026-07-16 and
+/// 2026-07-17), so the safe direction of error is fat, not narrow.
+fn loaded_firmware_families(driver: &str) -> Vec<String> {
+    use std::process::Command;
+    let Ok(out) = Command::new("journalctl").args(["-k", "--no-pager"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() { return Vec::new() }
+    parse_loaded_firmware_families(&String::from_utf8_lossy(&out.stdout), driver)
+}
+
+/// The pure half of [`loaded_firmware_families`] — parses kernel log text
+/// so the parsing is testable without a journal.
+fn parse_loaded_firmware_families(log: &str, driver: &str) -> Vec<String> {
+    let mut fams: Vec<String> = Vec::new();
+    for line in log.lines() {
+        if !line.contains(driver) { continue }
+        for tok in line.split_whitespace() {
+            let Some(stem) = tok.strip_suffix(".ucode") else { continue };
+            // `so-a0-gf-a0-89` -> `so-a0-gf-a0`. A token with no trailing
+            // `-<digits>` is not a family member; skip rather than guess.
+            let Some((fam, ver)) = stem.rsplit_once('-') else { continue };
+            if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) { continue }
+            let fam = fam.to_string();
+            if !fam.is_empty() && !fams.contains(&fam) { fams.push(fam); }
+        }
+    }
+    fams.sort();
+    fams
+}
+
+/// Should this firmware file be bundled, given the families the kernel
+/// actually loaded?
+///
+/// `families` empty => everything, because empty means "could not tell".
+/// Otherwise keep a file when EITHER it belongs to a loaded family, OR it
+/// carries no family-version shape at all — the second arm keeps shared
+/// and unclassifiable blobs (`.pnvm` and friends) that we cannot prove
+/// are unneeded. Conservative on purpose: dropping a needed blob costs a
+/// dead radio, keeping a spare one costs a megabyte.
+fn firmware_wanted(path: &Path, driver: &str, families: &[String]) -> bool {
+    if families.is_empty() { return true }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return true };
+    if families.iter().any(|f| name.starts_with(&format!("{driver}-{f}"))) {
+        return true;
+    }
+    // No `<stem>-<digits>.<ext>` shape => not a family member => keep.
+    let Some((before_ext, _)) = name.split_once('.') else { return true };
+    let Some((_, ver)) = before_ext.rsplit_once('-') else { return true };
+    !(!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// All on-disk members of a versioned firmware family, for when the exact
@@ -1810,11 +1901,33 @@ fn bundle_wifi_firmware(spec: &RootfsSpec) -> Result<(), RootfsError> {
     std::fs::create_dir_all(&dst_root).map_err(|e| RootfsError::Step {
         step: "mkdir /lib/firmware", detail: e.to_string(),
     })?;
-    let (referenced_n, copied) =
-        copy_referenced_firmware(driver, &spec.kernel_release, &dst_root)?;
+    // Narrow to the radio this machine HAS. iwlwifi backs dozens of cards
+    // and modinfo names every family it supports; the host has one. The
+    // family comes from the kernel's own record of what it loaded, not
+    // from a PCI-ID table — same doctrine as GPU_MODULE_DIRS' "DERIVED,
+    // never hardcoded" (2e08a612), which was learned for GPUs and never
+    // carried across to radios.
+    let families = loaded_firmware_families(driver);
+    if families.is_empty() {
+        log(format!("{driver}: kernel log names no loaded firmware family — \
+                     bundling every family modinfo references (fat, not narrow: \
+                     a dead radio costs dom0 its uplink and NATs every guest \
+                     nowhere)"));
+    } else {
+        log(format!("{driver}: kernel loaded family {} — bundling only that",
+                    families.join(", ")));
+    }
+    let (referenced_n, copied) = copy_referenced_firmware_narrowed(
+        driver, &spec.kernel_release, &dst_root, &families)?;
     if referenced_n == 0 {
         log(format!("{driver}: modinfo lists no firmware — nothing to bundle"));
         return Ok(());
+    }
+    if copied == 0 {
+        // Narrowing to zero is indistinguishable from a broken filter, and
+        // the cost lands a boot later as a radio that never associates.
+        log(format!("{driver}: WARNING — narrowing left ZERO blobs of {referenced_n} \
+                     referenced. dom0 will have no {driver} firmware."));
     }
     log(format!(
         "→ /lib/firmware for {driver}: {copied} blobs for {referenced_n} referenced names"));
@@ -4254,5 +4367,118 @@ mod tests {
 
         // A name with no trailing -<digits> version has nothing to widen to.
         assert!(firmware_family_variants(&fw.join("iwlwifi-so-a0-gf-a0.pnvm")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wifi_firmware_narrowing_tests {
+    use super::*;
+
+    fn fams(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn an_empty_family_list_keeps_everything() {
+        // Empty means "could not tell", never "none needed". A radio that
+        // fails leaves dom0 with no uplink and every guest NATed nowhere
+        // — two metal boots already went to that. Fat, not narrow.
+        for n in ["iwlwifi-so-a0-gf-a0-89.ucode.zst",
+                  "iwlwifi-ty-a0-gf-a0-77.ucode",
+                  "regulatory.db"] {
+            assert!(firmware_wanted(Path::new(&format!("/lib/firmware/{n}")),
+                                    "iwlwifi", &[]),
+                    "{n} must survive an unknown family list");
+        }
+    }
+
+    #[test]
+    fn a_foreign_family_is_dropped_and_the_loaded_one_kept() {
+        let f = fams(&["so-a0-gf-a0"]);
+        let keep = |n: &str| firmware_wanted(
+            Path::new(&format!("/lib/firmware/{n}")), "iwlwifi", &f);
+        assert!(keep("iwlwifi-so-a0-gf-a0-89.ucode.zst"));
+        assert!(keep("iwlwifi-so-a0-gf-a0-72.ucode.zst"));
+        // Different radios the same driver backs. This machine has one card.
+        assert!(!keep("iwlwifi-ty-a0-gf-a0-77.ucode.zst"));
+        assert!(!keep("iwlwifi-bz-b0-hr-b0-92.ucode.zst"));
+        assert!(!keep("iwlwifi-QuZ-a0-jf-b0-77.ucode"));
+    }
+
+    #[test]
+    fn the_nearly_identical_neighbouring_family_is_dropped() {
+        // THE ONE THAT MATTERS. An ID-based inference named so-a0-hr-b0
+        // for this card: a real family, on disk, 10 files — and wrong.
+        // The kernel says so-a0-gf-a0. Two stems differing by four
+        // characters, and shipping the wrong one is a dead radio.
+        let f = fams(&["so-a0-gf-a0"]);
+        let keep = |n: &str| firmware_wanted(
+            Path::new(&format!("/lib/firmware/{n}")), "iwlwifi", &f);
+        assert!( keep("iwlwifi-so-a0-gf-a0-89.ucode.zst"));
+        assert!(!keep("iwlwifi-so-a0-hr-b0-89.ucode.zst"));
+    }
+
+    #[test]
+    fn unversioned_and_shared_blobs_survive_narrowing() {
+        // Anything without a `-<digits>.<ext>` shape is not a family
+        // member we can classify, so we cannot prove it is unneeded.
+        // Dropping a needed blob costs a dead radio; keeping a spare
+        // costs a megabyte.
+        let f = fams(&["so-a0-gf-a0"]);
+        let keep = |n: &str| firmware_wanted(
+            Path::new(&format!("/lib/firmware/{n}")), "iwlwifi", &f);
+        assert!(keep("regulatory.db"));
+        assert!(keep("regulatory.db.p7s"));
+        assert!(keep("iwlwifi-so-a0-gf-a0.pnvm"));
+    }
+
+    #[test]
+    fn the_parser_reads_real_kernel_log_lines() {
+        // Verbatim from this machine's journal, both spellings the driver
+        // emits (they differ: "loaded firmware version" vs "Loaded
+        // firmware version:").
+        let log = "\
+Aug 20 09:26:04 precision kernel: iwlwifi 0000:00:14.3: loaded firmware version 89.123cf747.0 so-a0-gf-a0-89.ucode op_mode iwlmvm
+Aug 24 16:28:38 precision kernel: iwlwifi 0000:00:14.3: Loaded firmware version: 89.123cf747.0 so-a0-gf-a0-89.ucode
+Aug 24 16:28:38 precision kernel: ath11k_pci 0000:04:00.0: loaded firmware bogus-3.ucode
+";
+        assert_eq!(parse_loaded_firmware_families(log, "iwlwifi"),
+                   vec!["so-a0-gf-a0".to_string()],
+                   "one family, deduped across both log spellings");
+        // Another driver's line must not leak in.
+        assert_eq!(parse_loaded_firmware_families(log, "ath11k_pci"),
+                   vec!["bogus".to_string()]);
+        assert!(parse_loaded_firmware_families(log, "rtw89").is_empty());
+    }
+
+    #[test]
+    fn the_parser_skips_tokens_it_cannot_classify() {
+        // A .ucode token with no trailing -<digits> is not a family
+        // member. Skipping beats guessing a stem — a wrong stem narrows
+        // to the wrong family, which is the failure this change exists
+        // to prevent.
+        let log = "kernel: iwlwifi 0000:00:14.3: loaded firmware iwlwifi.ucode\n\
+kernel: iwlwifi 0000:00:14.3: loaded firmware so-a0-gf-a0-.ucode\n\
+kernel: iwlwifi 0000:00:14.3: loaded firmware so-a0-gf-a0-xx.ucode\n";
+        assert!(parse_loaded_firmware_families(log, "iwlwifi").is_empty(),
+                "no token here names a family; the result must be empty, \
+                 which the caller reads as \"could not tell\" and ships everything");
+    }
+
+    #[test]
+    fn derives_this_machines_actual_wifi_family_from_the_kernel() {
+        // A MEASUREMENT, skipped elsewhere. This is the whole point of the
+        // change: not what the card's PCI ID suggests, but what the kernel
+        // wrote down that it loaded.
+        if !Path::new("/sys/class/net").exists() { return }
+        let got = loaded_firmware_families("iwlwifi");
+        if got.is_empty() { return }   // no journal access, or no iwlwifi here
+        eprintln!("MEASURED: iwlwifi loaded families = {got:?}");
+        assert!(got.iter().all(|f| !f.is_empty() && !f.ends_with('-')),
+                "a parsed family must be a clean stem: {got:?}");
+        // Whatever it is, its own blobs must survive the filter it feeds.
+        for f in &got {
+            let n = format!("/lib/firmware/iwlwifi-{f}-89.ucode.zst");
+            assert!(firmware_wanted(Path::new(&n), "iwlwifi", &got),
+                    "the loaded family must survive its own filter: {n}");
+        }
     }
 }

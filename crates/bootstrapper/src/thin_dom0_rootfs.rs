@@ -1441,20 +1441,36 @@ const DEAD_WEIGHT: &[&str] = &[
     "usr/lib/x86_64-linux-gnu/perl-base",
 ];
 
-/// Paths that LOOK like dead weight and are deliberately NOT pruned yet:
+/// Paths that LOOK like dead weight and are deliberately NOT pruned:
 /// `usr/lib/locale` (8.48 MiB) and `usr/lib/x86_64-linux-gnu/gconv`
-/// (7.82 MiB).
+/// (7.74 MiB, 253 modules).
 ///
-/// Both are loaded by glibc BY PATH AT RUNTIME, not by any recorded
-/// dependency — so no ELF closure over the staged binaries can prove they
-/// are unreachable, and their absence produces failures far from the
-/// cause (iconv returning EINVAL, setlocale silently falling back). They
-/// belong to the same class as the NSS modules: reachable, invisible to
-/// the obvious instrument.
+/// GCONV IS SETTLED AND IT IS REACHABLE (ruling 02896a1a). The measurement
+/// is worth stating because its first half is confidently wrong:
 ///
-/// 16 MiB is not worth guessing about when the symptom would be dom0
-/// misbehaving in a way that names neither locale nor gconv. Left for the
-/// dependency-closure work, which has to reason about dlopen anyway.
+///   every file of every staged package — 1,404 files, 438 ELF —
+///   imports iconv_open / iconv / __gconv  ......................  ZERO
+///
+/// On that evidence gconv is dead, and that is exactly where a deletion
+/// would have been made. The transitive closure says otherwise:
+///
+///   libglib-2.0 / libgio-2.0  <- /usr/bin/swtpm
+///   libpsl / libunistring     <- every tpm2_* in tpm2-tools
+///
+/// Those are not passengers. swtpm and tpm2-tools ride every lift on
+/// purpose (see `packages()`): swtpm backs per-guest vTPMs (#6),
+/// tpm2-tools drives the physical TPM for sealed unseal (#7) and node-key
+/// sealing. The "obviously dead" megabytes belong to the TPM stack.
+///
+/// Whether those importers ever ask for a charset outside glibc's BUILT-IN
+/// set (ASCII, UTF-8, ISO-8859-1, UCS-*) — which needs no external module
+/// — was NOT established, and does not change the answer. The asymmetry
+/// decides it: keeping costs 7.74 MiB; being wrong costs an iconv failing
+/// silently inside glib, naming neither gconv nor swtpm nor this file, in
+/// an image that costs a reboot to test.
+///
+/// `usr/lib/locale` stays for the same reason at one remove: glibc opens
+/// it BY PATH, so no NEEDED closure can see it at all.
 const NOT_PRUNED_PENDING_CLOSURE: &[&str] = &[
     "usr/lib/locale",
     "usr/lib/x86_64-linux-gnu/gconv",
@@ -4541,14 +4557,17 @@ mod dead_weight_tests {
 
     #[test]
     fn glibc_runtime_loaded_paths_stay_out_of_the_prune() {
-        // THIS TEST IS WHY THE LIST EXISTS. locale and gconv are opened by
-        // glibc BY PATH at runtime, so no ELF dependency closure can show
-        // they are unreachable — the same blind spot as NSS modules. Their
-        // absence surfaces as iconv failing or setlocale silently falling
-        // back, far from the cause and naming neither.
+        // THIS TEST IS WHY THE LIST EXISTS, and gconv is now MEASURED
+        // rather than merely suspected (ruling 02896a1a): zero of the 438
+        // staged ELF files import iconv, but libglib/libgio reach it from
+        // swtpm and libpsl/libunistring from every tpm2_* binary — the two
+        // packages staged precisely because #6 and #7 need them.
         //
-        // 16 MiB is not worth guessing about. If someone later adds them
-        // for the easy win, this fails and points at the reasoning.
+        // locale stays on the same grounds at one remove: glibc opens it
+        // by path, invisible to any NEEDED closure.
+        //
+        // If someone later takes these for the easy 16 MiB, this fails and
+        // points at the reasoning instead of at a boot.
         for p in NOT_PRUNED_PENDING_CLOSURE {
             assert!(!DEAD_WEIGHT.contains(p),
                     "{p} is loaded by glibc at runtime, invisible to a NEEDED \

@@ -1236,8 +1236,11 @@ pub fn guest_claimed_pci_bdfs_excluding(
     framebuffer_gpu: Option<&str>,
     reserved: &[String],
 ) -> Vec<String> {
+    use std::collections::{BTreeMap, BTreeSet};
     let fb = framebuffer_gpu.and_then(rotten_apple_manifest::normalize_bdf);
     let mut out: Vec<String> = Vec::new();
+    let mut claimants: BTreeMap<String, String> = BTreeMap::new();
+    let mut conflicted: BTreeSet<String> = BTreeSet::new();
     for p in profiles {
         // A malformed BDF is refused loudly at manifest validate and at
         // plan time. Here — assembling a BOOT cmdline — skipping it is the
@@ -1247,10 +1250,40 @@ pub fn guest_claimed_pci_bdfs_excluding(
         let Ok(claimed) = p.claimed_pci_functions() else { continue };
         for bdf in claimed {
             if Some(&bdf) == fb.as_ref() { continue }
-            if reserved.contains(&bdf) { continue }
+            if reserved.contains(&bdf) {
+                eprintln!("    [plan] REFUSED: profile {:?} claims {bdf}, which is a \
+                           controller dom0 boots from — dropping it. That guest will \
+                           not start.", p.name());
+                continue;
+            }
+            // Only a DIFFERENT guest is a conflict. The same manifest
+            // appearing twice in a directory listing is a filesystem
+            // accident, not two claimants, and dropping a device over it
+            // would be a self-inflicted outage.
+            if let Some(first) = claimants.get(&bdf).filter(|f| *f != p.name()) {
+                // A CONFLICT, NOT A DUPLICATE. Deduping here produces ONE
+                // hide_pci entry and TWO guests each believing they own
+                // the card; the second one to start fails inside libxl
+                // with a message about neither manifest. The schema cannot
+                // catch this — it is a fact about a SET of files, and
+                // load_examples.rs asserts it only for the two we ship,
+                // which is exactly the coverage that stops at our own
+                // manifests (Ptah IX, babc02d7).
+                eprintln!("    [plan] CONFLICT: {bdf} is claimed by BOTH {first:?} and \
+                           {:?}. One physical function cannot go to two guests — \
+                           dropping it from the cmdline; neither guest will start \
+                           until the manifests are fixed.", p.name());
+                conflicted.insert(bdf.clone());
+                continue;
+            }
+            claimants.insert(bdf.clone(), p.name().to_string());
             if !out.contains(&bdf) { out.push(bdf); }
         }
     }
+    // A conflicted function must reach NO guest. Leaving it with whichever
+    // profile happened to be read first would resolve the operator's
+    // ambiguity by directory order.
+    out.retain(|b| !conflicted.contains(b));
     out
 }
 
@@ -1268,8 +1301,19 @@ pub fn guest_pci_bdfs_from_dir(
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
         .collect();
     paths.sort();   // deterministic cmdline across runs
+    // A manifest we cannot parse is SKIPPED — refusing to boot over a
+    // stray file in a config directory is the worse failure — but never
+    // SILENTLY: the operator otherwise gets no signal their manifest was
+    // ignored in its entirety, and the guest simply never appears.
     let profiles: Vec<_> = paths.iter()
-        .filter_map(|p| rotten_apple_manifest::Profile::load(p).ok())
+        .filter_map(|p| match rotten_apple_manifest::Profile::load(p) {
+            Ok(prof) => Some(prof),
+            Err(e) => {
+                eprintln!("    [plan] IGNORED {}: {e} — any PCI device this manifest \
+                           claims will stay with dom0", p.display());
+                None
+            }
+        })
         .collect();
     guest_claimed_pci_bdfs_excluding(&profiles, framebuffer_gpu, reserved)
 }
@@ -3388,5 +3432,73 @@ mod live_machine_derivation {
             assert_eq!(pci_function_of_block_device(Path::new("/dev/nvme0n1p1")), got,
                        "a partition must resolve to the same controller as its disk");
         }
+    }
+}
+
+#[cfg(test)]
+mod cross_profile_claim_tests {
+    use super::*;
+    use rotten_apple_manifest::Profile;
+
+    fn named(name: &str, bdf: &str) -> Profile {
+        Profile::from_str(&format!(r#"
+            [profile]
+            name = "{name}"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "pci-passthrough" }}
+            [[pci_passthrough]]
+            device = "{bdf}"
+        "#)).unwrap()
+    }
+
+    #[test]
+    fn two_profiles_claiming_one_card_is_a_conflict_not_a_duplicate() {
+        // PTAH IX, babc02d7. Deduping produced ONE hide_pci entry and TWO
+        // guests each believing they owned the card; the second to start
+        // failed inside libxl with a message naming neither manifest.
+        // The schema cannot catch this — it is a fact about a SET of
+        // files, and load_examples.rs asserts it only for the two we ship.
+        let ps = vec![named("win", "0000:03:00.0"), named("other", "03:00.0")];
+        let got = guest_claimed_pci_bdfs_excluding(&ps, None, &[]);
+        assert!(got.is_empty(),
+                "a contested function must reach NO guest, got {got:?}");
+    }
+
+    #[test]
+    fn a_conflict_does_not_poison_the_uncontested_devices() {
+        // The refusal must be surgical. Dropping every device because two
+        // profiles argued over one would take out working guests.
+        let ps = vec![named("a", "0000:03:00.0"),
+                      named("b", "0000:03:00.0"),
+                      named("c", "0000:05:00.0")];
+        assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]),
+                   vec!["0000:05:00.0".to_string()]);
+    }
+
+    #[test]
+    fn one_profile_claiming_one_card_still_works() {
+        let ps = vec![named("win", "0000:03:00.0")];
+        assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]),
+                   vec!["0000:03:00.0".to_string()]);
+    }
+
+    #[test]
+    fn the_same_profile_read_twice_is_not_a_conflict_with_itself() {
+        // Two DISTINCT guests are a conflict. The same manifest appearing
+        // twice in a directory listing is not, and treating it as one
+        // would drop a device over a filesystem accident.
+        let ps = vec![named("win", "0000:03:00.0"), named("win", "0000:03:00.0")];
+        assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]),
+                   vec!["0000:03:00.0".to_string()],
+                   "same guest named twice is not two claimants");
     }
 }

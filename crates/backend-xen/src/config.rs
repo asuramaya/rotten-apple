@@ -735,12 +735,15 @@ impl OwnedDomainConfig {
                 compat::set_device_model_version(
                     &mut dc.b_info,
                     sys::libxl_device_model_version::LIBXL_DEVICE_MODEL_VERSION_QEMU_XEN);
-                compat::set_bios(&mut dc.b_info, match plan.firmware {
-                    Some(HvmFirmware::Seabios) => sys::libxl_bios_type::LIBXL_BIOS_TYPE_SEABIOS,
-                    // Ovmf, and also the None-on-HVM case which
-                    // from_profile cannot produce — UEFI is the safe read.
-                    _ => sys::libxl_bios_type::LIBXL_BIOS_TYPE_OVMF,
-                });
+                if let Some(mut u) = compat::HvmUnion::new(&mut dc.b_info, true) {
+                    compat::set_bios(&mut u, match plan.firmware {
+                        Some(HvmFirmware::Seabios) =>
+                            sys::libxl_bios_type::LIBXL_BIOS_TYPE_SEABIOS,
+                        // Ovmf, and also the None-on-HVM case which
+                        // from_profile cannot produce — UEFI is the safe read.
+                        _ => sys::libxl_bios_type::LIBXL_BIOS_TYPE_OVMF,
+                    });
+                }
                 compat::set_device_model_stubdomain_false(&mut dc.b_info);
             }
 
@@ -960,26 +963,46 @@ impl OwnedDomainConfig {
                     dc.num_vkbs = 1;
                 }
                 DisplayPlan::HvmVnc => {
-                    sys::libxl_defbool_set(&mut dc.b_info.u.hvm.nographic, false);
-                    dc.b_info.u.hvm.vga.kind =
+                    // Allocate BEFORE taking the union witness: the error
+                    // path needs `&mut dc` for dispose, which the witness
+                    // would be borrowing.
+                    let listen = match strdup("127.0.0.1") {
+                        Ok(p) => p,
+                        Err(e) => { sys::libxl_domain_config_dispose(&mut dc); return Err(e) }
+                    };
+                    let keymap = match strdup("en-us") {
+                        Ok(p) => p,
+                        Err(e) => {
+                            libc::free(listen as *mut libc::c_void);
+                            sys::libxl_domain_config_dispose(&mut dc);
+                            return Err(e)
+                        }
+                    };
+                    // THE WITNESS COMES FROM `mode`, NOT FROM `display`.
+                    // These write union members, and the union's state was
+                    // decided by init_type from `mode`. Selecting them on
+                    // `display` — a separate public field — meant the
+                    // pairing lived only in pick_display_plan, 340 lines
+                    // away, and `DomainConfigPlan { mode: Pvh, display:
+                    // HvmVnc }` compiled (Ptah IX, 22d9854a).
+                    let is_hvm = matches!(plan.mode, XenDomainMode::Hvm);
+                    let Some(mut u) = compat::HvmUnion::new(&mut dc.b_info, is_hvm) else {
+                        libc::free(listen as *mut libc::c_void);
+                        libc::free(keymap as *mut libc::c_void);
+                        sys::libxl_domain_config_dispose(&mut dc);
+                        return Err(BackendError::insufficient_resources(format!(
+                            "display plan HvmVnc on a {} domain: these are HVM union \
+                             members and the union is not in HVM state", plan.mode)));
+                    };
+                    let b = u.raw();
+                    sys::libxl_defbool_set(&mut b.u.hvm.nographic, false);
+                    b.u.hvm.vga.kind =
                         sys::libxl_vga_interface_type::LIBXL_VGA_INTERFACE_TYPE_STD;
-                    sys::libxl_defbool_set(&mut dc.b_info.u.hvm.vnc.enable, true);
-                    sys::libxl_defbool_set(&mut dc.b_info.u.hvm.vnc.findunused, true);
-                    dc.b_info.u.hvm.vnc.listen = match strdup("127.0.0.1") {
-                        Ok(p) => p,
-                        Err(e) => {
-                            sys::libxl_domain_config_dispose(&mut dc);
-                            return Err(e);
-                        }
-                    };
-                    dc.b_info.u.hvm.keymap = match strdup("en-us") {
-                        Ok(p) => p,
-                        Err(e) => {
-                            sys::libxl_domain_config_dispose(&mut dc);
-                            return Err(e);
-                        }
-                    };
-                    sys::libxl_defbool_set(&mut dc.b_info.u.hvm.vkb_device, true);
+                    sys::libxl_defbool_set(&mut b.u.hvm.vnc.enable, true);
+                    sys::libxl_defbool_set(&mut b.u.hvm.vnc.findunused, true);
+                    b.u.hvm.vnc.listen = listen;
+                    b.u.hvm.keymap = keymap;
+                    sys::libxl_defbool_set(&mut b.u.hvm.vkb_device, true);
                 }
             }
 

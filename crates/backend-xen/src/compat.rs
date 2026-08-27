@@ -91,6 +91,47 @@ pub unsafe fn set_build_info_type(
     b_info.type_ = ty;
 }
 
+/// PROOF that a `libxl_domain_build_info`'s per-type union is in its HVM
+/// state, and the only way to reach `b_info.u.hvm` in this crate.
+///
+/// The union's state is decided by `libxl_domain_build_info_init_type`.
+/// Writing `u.hvm.*` on a build info initialised as PV or PVH scribbles
+/// over a different member — a memory hazard, not a logic slip.
+///
+/// The previous shape documented that precondition and enforced it at one
+/// call site out of two. `set_bios` was gated on `plan.mode`; the display
+/// writes were selected by `plan.display`, a SEPARATE public field, with
+/// the pairing guaranteed 340 lines away in `pick_display_plan` and
+/// nowhere in the type. `DomainConfigPlan { mode: Pvh, display: HvmVnc }`
+/// compiled (Ptah IX, ruling 22d9854a). Now it cannot be written at all:
+/// there is no path to `u.hvm` without a witness, and the witness exists
+/// only where the mode was checked.
+///
+/// This is 361bf7fc's ask — make the precondition unrepresentable rather
+/// than remembered.
+pub struct HvmUnion<'a>(&'a mut sys::libxl_domain_build_info);
+
+impl<'a> HvmUnion<'a> {
+    /// `Some` only when `mode` is HVM, i.e. when `init_type` put the union
+    /// in the state these writes require.
+    ///
+    /// # Safety
+    ///
+    /// `b_info` must have been initialised by
+    /// `libxl_domain_build_info_init_type` with the domain type `mode`
+    /// describes — the caller's own mode field, not a guess.
+    pub unsafe fn new(
+        b_info: &'a mut sys::libxl_domain_build_info,
+        is_hvm: bool,
+    ) -> Option<Self> {
+        is_hvm.then_some(HvmUnion(b_info))
+    }
+
+    /// # Safety
+    /// The union is in HVM state by construction of `self`.
+    pub unsafe fn raw(&mut self) -> &mut sys::libxl_domain_build_info { self.0 }
+}
+
 /// Set the device model implementation. Named explicitly rather than left
 /// to libxl's default so a create stays reproducible if a future libxl
 /// changes what "default" resolves to — the traditional device model is
@@ -109,23 +150,12 @@ pub unsafe fn set_device_model_version(
 
 /// Set the guest firmware (OVMF vs SeaBIOS).
 ///
-/// `bios` lives INSIDE the per-type union (`b_info.u.hvm`), not at the top
-/// level — which is exactly the class of field this module exists to
-/// isolate, since union member names are the likeliest thing to drift
-/// between libxl minors.
-///
-/// # Safety
-///
-/// As [`set_device_model_version`], AND the union must currently be in its
-/// HVM state — i.e. `libxl_domain_build_info_init_type` was called with
-/// `LIBXL_DOMAIN_TYPE_HVM`. Writing this field on a PV or PVH build info
-/// scribbles over a different member. The only caller is gated on
-/// `XenDomainMode::Hvm`, after that init.
-pub unsafe fn set_bios(
-    b_info: &mut sys::libxl_domain_build_info,
-    b: sys::libxl_bios_type,
-) {
-    b_info.u.hvm.bios = b;
+/// Set the guest firmware. `bios` lives INSIDE the per-type union, so this
+/// takes an [`HvmUnion`] — the precondition is carried by the argument
+/// rather than by a comment.
+pub fn set_bios(u: &mut HvmUnion<'_>, b: sys::libxl_bios_type) {
+    // SAFETY: HvmUnion exists only where the union is in HVM state.
+    unsafe { u.raw().u.hvm.bios = b; }
 }
 
 /// Pin `device_model_stubdomain` to FALSE.

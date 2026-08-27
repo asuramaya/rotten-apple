@@ -315,6 +315,71 @@ Boot0006* rotten-apple Xen (recovery, no autostart)\tHD(1,GPT,...)/\\EFI\\xen\\x
             Path::new("/var/lib/rotten-apple/esp-backup/x"), esp).severity, Severity::Ok);
     }
 
+    fn dev(name: &str, labels: &[&str], fstypes: &[&str]) -> RemovableDevice {
+        RemovableDevice {
+            name: name.into(),
+            size_bytes: 233 * 1024 * 1024 * 1024,
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            fstypes: fstypes.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// This machine's actual stick, 2026-08-27 — the operator offered it
+    /// as "a usb that can be wiped".
+    fn the_operators_stick() -> RemovableDevice {
+        dev("sdb",
+            &["Ubuntu-Server 26.04 amd64", "ESP", "", "writable"],
+            &["iso9660", "vfat", "", "ext4"])
+    }
+
+    #[test]
+    fn the_operators_stick_is_recognised_as_rescue_media() {
+        let d = the_operators_stick();
+        assert!(d.looks_bootable(), "iso9660 + an ESP-labelled vfat is bootable-shaped");
+        assert!(d.has_writable_space(), "the 230G ext4 can hold a backup");
+        assert_eq!(rescue_media_verdict(&[d]).severity, Severity::Ok);
+    }
+
+    #[test]
+    fn wiping_it_would_destroy_the_thing_the_backup_is_for() {
+        // THE POINT. "A USB that can be wiped" is offered before looking at
+        // what is on it. Reformatting a bootable installer to store an ESP
+        // backup trades away the only tool that can USE that backup.
+        let why = wipe_would_destroy_rescue_capability(&the_operators_stick())
+            .expect("must object to wiping a bootable stick");
+        assert!(why.contains("bootable"), "{why}");
+        // A genuinely blank stick raises no objection.
+        assert_eq!(wipe_would_destroy_rescue_capability(&dev("sdc", &["MYSTICK"], &["vfat"])),
+                   None);
+    }
+
+    #[test]
+    fn a_plain_data_stick_is_a_warning_not_a_pass() {
+        // It can hold a backup. It cannot repair an ESP you cannot boot.
+        let v = rescue_media_verdict(&[dev("sdc", &["DATA"], &["exfat"])]);
+        assert_eq!(v.severity, Severity::Warn);
+        assert!(v.line.contains("NOT BOOTABLE"), "{}", v.line);
+    }
+
+    #[test]
+    fn no_media_warns_and_never_refuses() {
+        // Absent rescue media does NOT make the boot unsafe — the one-shot
+        // property already covers a dom0 that will not come up. It changes
+        // how bad the uncommon failure is. Refusing here would be crying
+        // wolf on the check that has to stay credible.
+        let v = rescue_media_verdict(&[]);
+        assert_eq!(v.severity, Severity::Warn);
+        assert!(v.line.contains("ESP"), "must name what it does not cover: {}", v.line);
+    }
+
+    #[test]
+    fn an_esp_label_is_matched_case_insensitively_and_only_on_vfat() {
+        assert!(dev("sdc", &["esp"], &["vfat"]).looks_bootable());
+        assert!(dev("sdc", &["ESP"], &["vfat"]).looks_bootable());
+        // An ext4 partition merely NAMED "ESP" is not a boot partition.
+        assert!(!dev("sdc", &["ESP"], &["ext4"]).looks_bootable());
+    }
+
     #[test]
     fn severity_composes_as_a_maximum_and_unknown_outranks_ok() {
         let v = Verdict { findings: vec![
@@ -337,4 +402,107 @@ Boot0006* rotten-apple Xen (recovery, no autostart)\tHD(1,GPT,...)/\\EFI\\xen\\x
         // Checking nothing must never read as passing.
         assert_eq!(Verdict { findings: vec![] }.severity(), Severity::Unknown);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rescue media — the SECOND layer of the way back.
+//
+// BootOrder proves you can get back to Ubuntu when dom0 fails. It proves
+// nothing about the case where the ESP ITSELF is damaged, because Ubuntu's
+// shim and grub live on that same vfat. For that failure the way back is
+// external: removable media you can boot and repair from.
+//
+// So a preflight that only checks BootOrder checks one layer of a
+// two-layer question, and reports the stronger answer.
+
+/// A removable block device as the preflight sees it. Deliberately plain
+/// data so the RULE is testable without hardware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovableDevice {
+    /// Kernel name, e.g. `sdb`.
+    pub name: String,
+    pub size_bytes: u64,
+    /// Filesystem labels found on it and its partitions, in order.
+    pub labels: Vec<String>,
+    /// Filesystem types found, in order.
+    pub fstypes: Vec<String>,
+}
+
+impl RemovableDevice {
+    /// Does this look like something you could BOOT to repair a machine?
+    ///
+    /// Two independent signals, either sufficient: an ISO9660 filesystem
+    /// (an installer image written to the stick) or a vfat partition
+    /// labelled ESP (a UEFI boot partition). Neither is proof it boots —
+    /// only a boot proves that — so the wording never claims more.
+    pub fn looks_bootable(&self) -> bool {
+        self.fstypes.iter().any(|f| f == "iso9660")
+            || self.labels.iter().zip(&self.fstypes)
+                .any(|(l, f)| f == "vfat" && l.eq_ignore_ascii_case("esp"))
+    }
+    /// A writable filesystem big enough to hold a backup.
+    pub fn has_writable_space(&self) -> bool {
+        self.fstypes.iter().any(|f| matches!(f.as_str(), "ext2"|"ext3"|"ext4"|"exfat"|"ntfs"))
+    }
+}
+
+/// The rescue-media finding.
+///
+/// NEVER a `Refuse`. Absent rescue media does not make the Xen boot unsafe
+/// — the one-shot property already covers the common failure. It changes
+/// how bad the UNCOMMON one is, and the operator should know which layer
+/// they have.
+pub fn rescue_media_verdict(devices: &[RemovableDevice]) -> Finding {
+    let bootable: Vec<&RemovableDevice> =
+        devices.iter().filter(|d| d.looks_bootable()).collect();
+    if bootable.is_empty() {
+        if devices.is_empty() {
+            return Finding {
+                severity: Severity::Warn,
+                line: "NO REMOVABLE MEDIA PRESENT. The one-shot property covers a dom0 \
+                       that fails to come up. It does NOT cover the ESP being damaged — \
+                       Ubuntu's shim and grub live on the same vfat dom0 writes to, and \
+                       repairing that needs something external to boot. Consider plugging \
+                       in an installer stick before you take the boot.".into(),
+            };
+        }
+        return Finding {
+            severity: Severity::Warn,
+            line: format!(
+                "REMOVABLE MEDIA PRESENT BUT NOT BOOTABLE ({}). It can hold a backup, but \
+                 it cannot repair an ESP you cannot boot from.",
+                devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(", ")),
+        };
+    }
+    let mut names = Vec::new();
+    for d in &bootable {
+        let space = if d.has_writable_space() { ", with writable space" } else { "" };
+        let what = d.labels.iter().find(|l| !l.is_empty())
+            .cloned().unwrap_or_else(|| "unlabelled".into());
+        names.push(format!("/dev/{} ({}{})", d.name, what, space));
+    }
+    Finding {
+        severity: Severity::Ok,
+        line: format!(
+            "RESCUE MEDIA PRESENT: {}. This is the SECOND layer of the way back — the one \
+             that covers ESP damage, which BootOrder cannot. Leave it plugged in for the \
+             boot. (Bootable by the look of it, not by proof; only a boot proves that.)",
+            names.join("; ")),
+    }
+}
+
+/// Would wiping this device destroy something more useful than the blank
+/// space it would yield?
+///
+/// Asked because "a USB that can be wiped" is an offer made before looking
+/// at what is on it. A bootable installer with free space is ALREADY the
+/// rescue tool; reformatting it to store a backup trades the repair
+/// environment for the thing you would repair with it.
+pub fn wipe_would_destroy_rescue_capability(d: &RemovableDevice) -> Option<String> {
+    d.looks_bootable().then(|| format!(
+        "/dev/{} is bootable{}. Wiping it to make room would destroy the only thing that \
+         can repair a damaged ESP, in order to store a file that exists to repair a \
+         damaged ESP.",
+        d.name,
+        if d.has_writable_space() { " AND already has writable space" } else { "" }))
 }

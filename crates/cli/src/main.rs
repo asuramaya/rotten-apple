@@ -1386,6 +1386,15 @@ fn cmd_preflight(esp: Option<PathBuf>, backup_to: Option<PathBuf>, no_backup: bo
     // ---- ESP headroom: the one path from our failure to Ubuntu's ----
     v.findings.push(esp_headroom_verdict(esp_free_bytes(&esp), NEED));
 
+    // ---- rescue media: the SECOND layer, the one BootOrder cannot cover ----
+    let removable = scan_removable_devices();
+    v.findings.push(rescue_media_verdict(&removable));
+    for d in &removable {
+        if let Some(why) = wipe_would_destroy_rescue_capability(d) {
+            v.findings.push(Finding { severity: Severity::Warn, line: format!("DO NOT WIPE: {why}") });
+        }
+    }
+
     // ---- backup ----
     if no_backup {
         v.findings.push(Finding {
@@ -1423,6 +1432,44 @@ fn cmd_preflight(esp: Option<PathBuf>, backup_to: Option<PathBuf>, no_backup: bo
         Severity::Unknown => ExitCode::from(2),
         Severity::Refuse => ExitCode::from(3),
     }
+}
+
+/// Removable block devices, read from sysfs and lsblk.
+///
+/// sysfs decides what is REMOVABLE (a kernel fact); lsblk fills in labels
+/// and filesystem types. Anything that cannot be read is simply absent —
+/// this feeds a Warn-at-worst check, so a partial scan understates the
+/// way back rather than overstating it.
+fn scan_removable_devices() -> Vec<rotten_apple_signing::preflight::RemovableDevice> {
+    use rotten_apple_signing::preflight::RemovableDevice;
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/block") else { return out };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if std::fs::read_to_string(e.path().join("removable"))
+            .map(|s| s.trim() != "1").unwrap_or(true) { continue }
+        let size_bytes = std::fs::read_to_string(e.path().join("size")).ok()
+            .and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) * 512;
+        let (mut labels, mut fstypes) = (Vec::new(), Vec::new());
+        if let Ok(o) = std::process::Command::new("lsblk")
+            .args(["-rno", "LABEL,FSTYPE"]).arg(format!("/dev/{name}")).output()
+            && o.status.success()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                // -r escapes spaces as \x20; split on the LAST field so a
+                // label containing spaces stays whole.
+                let line = line.replace("\\x20", " ");
+                let (l, f) = match line.rsplit_once(' ') {
+                    Some((l, f)) => (l.to_string(), f.to_string()),
+                    None => (String::new(), line.trim().to_string()),
+                };
+                labels.push(l.trim().to_string());
+                fstypes.push(f.trim().to_string());
+            }
+        }
+        out.push(RemovableDevice { name, size_bytes, labels, fstypes });
+    }
+    out
 }
 
 /// Free bytes on the filesystem holding `p`. `None` when it cannot be

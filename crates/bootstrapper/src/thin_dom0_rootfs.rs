@@ -291,6 +291,74 @@ r#"#!/bin/busybox sh
 PERSIST_LOG=""
 TMP_LOG=/tmp/init.log
 
+# THE BOOT REPORT — a structured verdict, not a narrative.
+#
+# $PERSIST_LOG is the forensic path and stays exactly as it was: a running
+# account a human reads to work out what happened. This is the other half
+# — one line per QUESTION, so a boot answers "did pciback actually bind?"
+# without anyone interpreting prose.
+#
+# IT LIVES ON THE ESP AS PLAIN TEXT, deliberately, and not on the state
+# volume with everything else. The state volume is ext4 INSIDE a file on
+# the ESP, so reading it from a recovered Ubuntu means a loop mount; the
+# ESP itself is already mounted at /boot/efi there. After a boot that
+# hangs or blacks the screen, the operator should be able to reboot and
+# `cat` one path. Anything harder gets skipped when it matters most.
+#
+# It also survives the /boot-host release, which $PERSIST_LOG's original
+# target does not.
+#
+# BOUNDED BY CONSTRUCTION: one short line per check, a fixed set of
+# checks. dom0 writing to the ESP is the one path from "Xen boot failed"
+# to "cannot boot Ubuntu either" (ruling dc45d1ed), so this file must
+# never be able to grow into that.
+REPORT=""
+
+# verdict <NAME> <PASS|FAIL|SKIP|WARN> [detail...]
+#
+# Flushed per line. A boot that dies mid-sequence must leave a report
+# showing exactly how far it got — that is the whole point, and the
+# reason this is not buffered and summarised at the end.
+verdict() {
+    _v_name="$1"; _v_res="$2"; shift 2
+    _v_line="$(printf '%-22s %-4s %s' "$_v_name" "$_v_res" "$*")"
+    echo "[verdict] $_v_line" > /dev/console 2>/dev/null
+    echo "[verdict] $_v_line" >> "$TMP_LOG" 2>/dev/null
+    [ -n "$PERSIST_LOG" ] && echo "[verdict] $_v_line" >> "$PERSIST_LOG" 2>/dev/null
+    if [ -n "$REPORT" ]; then
+        echo "$_v_line" >> "$REPORT" 2>/dev/null
+        sync 2>/dev/null
+    fi
+}
+
+# Open the report once the ESP is claimed. Keeps ONE previous generation:
+# a failed boot's report must not be erased by the next attempt, which is
+# exactly when someone reboots to read it and then tries again.
+open_boot_report() {
+    [ -d /esp/rotten-apple ] || return 1
+    REPORT=/esp/rotten-apple/boot-report.txt
+    [ -f "$REPORT" ] && cp "$REPORT" "$REPORT.prev" 2>/dev/null
+    {
+        echo "rotten-apple ThinDom0 boot report"
+        echo "kernel: $(uname -r 2>/dev/null)   cmdline: $(cat /proc/cmdline 2>/dev/null)"
+        echo "previous boot's report, if any: boot-report.txt.prev"
+        echo "----------------------------------------------------------------"
+    } > "$REPORT" 2>/dev/null
+    # REPLAY WHAT WAS DECIDED BEFORE THIS FILE COULD EXIST.
+    #
+    # The report cannot open until the ESP is found, and finding the ESP
+    # needs block devices — so the FIRST question of the boot ("does dom0
+    # have any storage?") is precisely the one that would never reach the
+    # report. The most important verdict was the unrecordable one. Every
+    # verdict also goes to $TMP_LOG from the first line of /init, so the
+    # earlier ones are replayed here in order.
+    if [ -f "$TMP_LOG" ]; then
+        sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$REPORT" 2>/dev/null
+    fi
+    sync 2>/dev/null
+    stage "boot report -> $REPORT (readable from Ubuntu at /boot/efi/rotten-apple/)"
+}
+
 # dom0's home on the ESP (see mount_esp_state). Loop devices are FIXED, not
 # `losetup -f`: the guest manifest is rendered at INSTALL time and must name
 # a device that will exist at BOOT time. ThinDom0 is a closed world — dom0
@@ -454,6 +522,8 @@ mount_esp_state() {
         if [ -f /esp/EFI/xen/xen.efi ]; then
             _found=1
             stage "ESP: $dev (carries the xen.efi we booted)"
+            open_boot_report
+            verdict esp PASS "$dev"
             break
         fi
         # Not ours (a Windows ESP, a stray vfat) — release the CANDIDATE and
@@ -583,6 +653,14 @@ stage "spawning recovery shell on tty2"
 # PID 1 stalls past kernel.hung_task_timeout).
 try "modprobe nvme_core" timeout 10 modprobe nvme_core
 try "modprobe nvme"      timeout 10 modprobe nvme
+# FIRST QUESTION OF THE BOOT: does dom0 have block devices at all? Without
+# this nothing downstream can work, and every later failure is a
+# consequence rather than a cause.
+if ls /dev/nvme*n* /dev/sd* /dev/vd* >/dev/null 2>&1; then
+    verdict storage PASS "$(ls -d /dev/nvme*n[0-9] /dev/sd[a-z] /dev/vd[a-z] 2>/dev/null | tr '\n' ' ')"
+else
+    verdict storage FAIL "no block devices after modprobe nvme — nothing below can work"
+fi
 # Nested QEMU/Xen bring-up uses a virtio scratch disk for persistent
 # logs. On real hardware these are usually absent and modprobe simply
 # logs FAIL without hurting boot; in the simulator they are the
@@ -890,10 +968,14 @@ if [ -n "$HIDE_PCI" ]; then
         # Say plainly whether it worked. Without this the only evidence is
         # a libxl error at guest-create time, minutes later and in a
         # different log.
+        # THE QUESTION 1e25b79 EXISTS TO ANSWER. Before that fix this bind
+        # could never take a device (nvme had already claimed it and there
+        # was no unbind), and the only evidence was a libxl error minutes
+        # later in a different log. Now the boot says so directly.
         if [ -e "/sys/bus/pci/drivers/pciback/$bdf" ]; then
-            stage "pciback owns $bdf"
+            verdict "pciback:$bdf" PASS "bound"
         else
-            stage "WARN: $bdf did NOT reach pciback — a guest claiming it will not start"
+            verdict "pciback:$bdf" FAIL "did NOT reach pciback — a guest claiming it will not start"
         fi
         IFS=,
     done
@@ -964,6 +1046,14 @@ stage "xenstore ready=$xs_ready (waited ${xs_i}s)"
 XEN_INIT_DOM0=$(ls /usr/lib/xen-*/bin/xen-init-dom0 2>/dev/null | head -1)
 if [ -n "$XEN_INIT_DOM0" ]; then
     try "xen-init-dom0 (seed Domain-0 + Pool-0)" timeout 10 "$XEN_INIT_DOM0"
+    # Five metal boots went to this: libxl looks Pool-0 up BY NAME on its
+    # first create validation, so an unseeded xenstore fails with
+    # ERROR_INVAL before it ever reads the guest config.
+    if timeout 5 xenstore-read /local/pool/0/name >/dev/null 2>&1; then
+        verdict xenstore PASS "/local/pool/0/name present (guest create can validate)"
+    else
+        verdict xenstore FAIL "/local/pool/0/name MISSING — guest create will fail ERROR_INVAL"
+    fi
 fi
 if ! xenstore-exists /local/pool/0/name 2>/dev/null; then
     try "seed xenstore dom0 identity by hand" timeout 10 xenstore-write \
@@ -1113,6 +1203,16 @@ fi
 # NIC (built-in, USB adapter, dock) is brought up and DHCP'd alongside
 # wlan0 — on a laptop with no ethernet jack the USB dongle is the debug
 # lifeline when the radio fights (metal 2026-07-18). Per-interface
+# Did dom0 get an uplink? Not fatal — dom0 boots without one — but it
+# decides whether guests can egress at all, and two metal boots were lost
+# to a radio that came up with no wlan0 and no error. Recorded rather than
+# inferred from a later NAT failure.
+if [ -n "$UPLINK" ]; then
+    verdict uplink PASS "$UPLINK selected (lease is async; see dhclient log)"
+else
+    verdict uplink WARN "no uplink selected — dom0 boots, guests NAT nowhere"
+fi
+
 # pidfiles keep the dhclients from clobbering each other; the NAT rule
 # below is source-scoped, so guests egress via whichever uplink holds a
 # default route.
@@ -1298,6 +1398,27 @@ stage "cockpit stderr -> $COCKPIT_ERRLOG (libxl detail lands there)"
 # own — a boot marker keeps a forensic read from chasing another boot's
 # fossils (2026-07-16: three-day-old create failures read as live bugs).
 echo "===== boot $(date '+%Y%m%d-%H%M%S') — cockpit stderr =====" >> "$COCKPIT_ERRLOG"
+
+# /init IS DONE. Everything after this is cockpit's, including the guest.
+#
+# Saying so explicitly matters more than it looks: with autostart on, the
+# guest takes the panel moments from here, and a failure that happens
+# THERE is otherwise indistinguishable from a boot that never finished.
+# This line is the seam. If the report ends here, /init completed and the
+# problem is downstream.
+verdict init-complete PASS "handing tty1 to cockpit"
+if [ -n "$REPORT" ]; then
+    {
+        echo "----------------------------------------------------------------"
+        echo "/init is finished. Guest creation is cockpit's and is NOT recorded"
+        echo "above. For it, read (on the state volume, loop-mount state.img):"
+        echo "    /var/lib/rotten-apple/log/libxl.log      libxl's own FILE*,"
+        echo "                                             immune to TUI stderr"
+        echo "    /var/lib/rotten-apple/log/cockpit.err    cockpit stderr"
+        echo "A report that ENDS at init-complete means /init did its job."
+    } >> "$REPORT" 2>/dev/null
+    sync 2>/dev/null
+fi
 
 # Cockpit on tty1 in a respawn loop. If the cockpit binary itself is
 # broken (missing libs, etc.), respawning helps nothing — fall through
@@ -4587,5 +4708,79 @@ mod dead_weight_tests {
                     "{p} is absolute — joined onto workdir this deletes from the host");
             assert!(!p.contains(".."), "{p} contains .. — same escape by another route");
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_report_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_lives_on_the_esp_as_plain_text() {
+        let s = render_init_script();
+        // NOT on the state volume with everything else: that is ext4
+        // inside a file, so reading it from a recovered Ubuntu needs a
+        // loop mount. The ESP is already mounted at /boot/efi there. After
+        // a boot that hangs or blacks the screen, the operator should be
+        // able to reboot and `cat` one path.
+        assert!(s.contains("REPORT=/esp/rotten-apple/boot-report.txt"),
+                "the boot report must land on the ESP itself: {s}");
+    }
+
+    #[test]
+    fn every_verdict_is_flushed_not_buffered() {
+        // A boot that dies mid-sequence must leave a report showing how
+        // far it got. Summarising at the end loses exactly the boots worth
+        // reporting on.
+        let s = render_init_script();
+        let f = s.split("verdict() {").nth(1).expect("verdict fn");
+        let body = &f[..f.len().min(700)];
+        assert!(body.contains("sync"), "each verdict must flush: {body}");
+    }
+
+    #[test]
+    fn verdicts_decided_before_the_esp_is_found_are_replayed() {
+        // THE ORDERING GAP, caught by executing the mechanism rather than
+        // reading it. The report cannot open until the ESP is found, and
+        // finding the ESP needs block devices — so `storage`, the FIRST
+        // question of the boot, was the one verdict that could never reach
+        // the report. The most important one was the unrecordable one.
+        let s = render_init_script();
+        assert!(s.contains(r#"sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$REPORT""#),
+                "open_boot_report must replay earlier verdicts from TMP_LOG: {s}");
+    }
+
+    #[test]
+    fn a_failed_boots_report_survives_the_next_attempt() {
+        // Someone reboots to read it and then tries again — which is
+        // exactly when overwriting it would destroy the evidence.
+        let s = render_init_script();
+        assert!(s.contains("cp \"$REPORT\" \"$REPORT.prev\""),
+                "one generation must be rotated: {s}");
+    }
+
+    #[test]
+    fn the_questions_this_boot_must_answer_are_all_asked() {
+        let s = render_init_script();
+        for name in ["verdict storage", "verdict esp", "verdict xenstore",
+                     "verdict uplink", "verdict init-complete"] {
+            assert!(s.contains(name), "missing check: {name}");
+        }
+        // pciback is per-BDF, so it is interpolated rather than literal.
+        assert!(s.contains("verdict \"pciback:$bdf\""), "per-device pciback verdict");
+    }
+
+    #[test]
+    fn the_report_names_where_guest_evidence_lives_instead_of_pretending_to_have_it() {
+        // With autostart on, the guest takes the panel moments after
+        // init-complete, and a failure THERE is otherwise indistinguishable
+        // from a boot that never finished. The report marks the seam and
+        // points at libxl's own log rather than implying it covered the
+        // guest.
+        let s = render_init_script();
+        assert!(s.contains("/var/lib/rotten-apple/log/libxl.log"),
+                "the report must name where guest-create evidence is: {s}");
+        assert!(s.contains("A report that ENDS at init-complete"),
+                "and say what ending there means");
     }
 }

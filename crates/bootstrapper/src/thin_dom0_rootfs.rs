@@ -321,7 +321,21 @@ REPORT=""
 # reason this is not buffered and summarised at the end.
 verdict() {
     _v_name="$1"; _v_res="$2"; shift 2
-    _v_line="$(printf '%-22s %-4s %s' "$_v_name" "$_v_res" "$*")"
+    # SQUASH NEWLINES HERE, NOT AT THE CALL SITES.
+    #
+    # The replay path reads the report back with `sed -n 's/^\[verdict\] //p'`,
+    # which matches per LINE — so a multi-line detail would render
+    # differently depending on whether it was written live or replayed:
+    # full text one way, first line only the other. Same input, two
+    # renderings, and the divergence appears only on the path taken when
+    # something already went wrong.
+    #
+    # Today exactly one call site interpolates command output and it
+    # already pipes through `tr`, so the invariant holds — but it holds at
+    # a CALL SITE, where the next person to add a detail string cannot see
+    # it (Ptah IX, 2098f175). Enforcing it in the writer makes it
+    # unbreakable from outside.
+    _v_line="$(printf '%-22s %-4s %s' "$_v_name" "$_v_res" "$*" | tr '\n' ' ')"
     echo "[verdict] $_v_line" > /dev/console 2>/dev/null
     echo "[verdict] $_v_line" >> "$TMP_LOG" 2>/dev/null
     [ -n "$PERSIST_LOG" ] && echo "[verdict] $_v_line" >> "$PERSIST_LOG" 2>/dev/null
@@ -334,16 +348,75 @@ verdict() {
 # Open the report once the ESP is claimed. Keeps ONE previous generation:
 # a failed boot's report must not be erased by the next attempt, which is
 # exactly when someone reboots to read it and then tries again.
+# Where the report can live, best first. THE ESP IS PREFERRED, NOT
+# REQUIRED.
+#
+# The first version opened the report only inside the ESP-claimed branch,
+# so a boot with no ESP carrying xen.efi produced NO REPORT AT ALL — and
+# that is not a rare branch: the same condition is what makes
+# xen_efi_present false on the BIOS/multiboot2 path, so an entire
+# supported boot mode never wrote one (Ptah IX, 2098f175).
+#
+# The replay fixed "decided before the ESP was claimed". This is "the ESP
+# was never claimed", which is the failure the report exists for. The
+# justification for the ESP was that a recovered Ubuntu can cat one path
+# instead of loop-mounting state.img — and on an ESP-less boot there was
+# no path to cat at all, which is strictly worse than a slightly harder
+# one.
+#
+# /boot-host is the fallback: the host's own /boot, ext4, and readable
+# from a recovered Ubuntu with no loop mount either. It is released later
+# in the boot, so the report there is partial by construction — it says
+# so in its own header rather than looking complete.
 open_boot_report() {
-    [ -d /esp/rotten-apple ] || return 1
-    REPORT=/esp/rotten-apple/boot-report.txt
-    [ -f "$REPORT" ] && cp "$REPORT" "$REPORT.prev" 2>/dev/null
+    if [ -d /esp/rotten-apple ]; then
+        REPORT=/esp/rotten-apple/boot-report.txt
+    elif [ -d /boot-host/rotten-apple ]; then
+        REPORT=/boot-host/rotten-apple/boot-report.txt
+    elif [ -d /boot-host/boot/rotten-apple ]; then
+        REPORT=/boot-host/boot/rotten-apple/boot-report.txt
+    else
+        stage "WARN: no ESP and no /boot-host — verdicts go to the console and \
+               $TMP_LOG only, and $TMP_LOG is tmpfs. Nothing survives this boot."
+        return 1
+    fi
+    # ROTATE ONLY IF THE ROTATION ACTUALLY WORKED.
+    #
+    # The order used to be `cp; > $REPORT`, with the cp's failure silenced.
+    # On a FULL ESP that cp fails and the truncating redirect then
+    # SUCCEEDS — truncation releases space rather than needing it. So the
+    # previous boot's report, the one someone rebooted specifically to
+    # read, was destroyed while .prev held something two boots old or
+    # nothing at all. The rotation lost the artifact it exists to
+    # preserve, in precisely the condition it was meant to survive
+    # (Ptah IX, 2098f175).
+    #
+    # Write the new report to a sibling and RENAME over the old one:
+    # rename is atomic, so the previous report survives intact until the
+    # new one is complete, and a failure anywhere leaves the old one
+    # readable rather than truncated.
+    _rep_new="$REPORT.new"
+    _rep_rotated=0
+    if [ -f "$REPORT" ]; then
+        if cp "$REPORT" "$REPORT.prev" 2>/dev/null; then
+            _rep_rotated=1
+        else
+            stage "WARN: could not rotate the boot report (ESP full?) — the previous \
+                   boot's report is being KEPT, this boot appends to it"
+        fi
+    fi
     {
-        echo "rotten-apple ThinDom0 boot report"
+        echo "rotten-apple ThinDom0 boot report  ($REPORT)"
+        case "$REPORT" in
+          /boot-host/*) echo "NOTE: written to /boot-host, not the ESP — /boot-host is"
+                        echo "      RELEASED later in the boot, so this report stops"
+                        echo "      early BY CONSTRUCTION. Verdicts after the release"
+                        echo "      are in the console and the persistent log." ;;
+        esac
         echo "kernel: $(uname -r 2>/dev/null)   cmdline: $(cat /proc/cmdline 2>/dev/null)"
         echo "previous boot's report, if any: boot-report.txt.prev"
         echo "----------------------------------------------------------------"
-    } > "$REPORT" 2>/dev/null
+    } > "$_rep_new" 2>/dev/null
     # REPLAY WHAT WAS DECIDED BEFORE THIS FILE COULD EXIST.
     #
     # The report cannot open until the ESP is found, and finding the ESP
@@ -353,7 +426,20 @@ open_boot_report() {
     # verdict also goes to $TMP_LOG from the first line of /init, so the
     # earlier ones are replayed here in order.
     if [ -f "$TMP_LOG" ]; then
-        sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$REPORT" 2>/dev/null
+        sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$_rep_new" 2>/dev/null
+    fi
+    sync 2>/dev/null
+    # Only now replace the old report — and only if the new one exists and
+    # is non-empty. A rename that fails leaves the PREVIOUS report in
+    # place, which is the right thing to lose last.
+    if [ -s "$_rep_new" ] && mv "$_rep_new" "$REPORT" 2>/dev/null; then
+        [ "$_rep_rotated" = 1 ] || stage "boot report written (no .prev — first boot, \
+                                          or rotation was refused)"
+    else
+        rm -f "$_rep_new" 2>/dev/null
+        stage "WARN: could not write a fresh boot report — keeping the previous one. \
+               Verdicts below go to the console and the persistent log only."
+        REPORT=""
     fi
     sync 2>/dev/null
     stage "boot report -> $REPORT (readable from Ubuntu at /boot/efi/rotten-apple/)"
@@ -522,7 +608,7 @@ mount_esp_state() {
         if [ -f /esp/EFI/xen/xen.efi ]; then
             _found=1
             stage "ESP: $dev (carries the xen.efi we booted)"
-            open_boot_report
+            open_boot_report          # preferred location; may be re-tried
             verdict esp PASS "$dev"
             break
         fi
@@ -715,6 +801,13 @@ if mount_host_boot; then
         ls -la /dev/nvme* /dev/sd* /dev/mmcblk* /dev/vd* /dev/xvd* 2>/dev/null
     } >> "$PERSIST_LOG" 2>/dev/null
     stage "persistent log: $PERSIST_LOG"
+    # LAST CHANCE FOR THE REPORT. The ESP attempt ran earlier and may have
+    # found nothing — on the BIOS/multiboot2 path there is no xen.efi on
+    # an ESP to find, and that whole boot mode used to produce no report
+    # at all. /boot-host is ext4 and readable from a recovered Ubuntu with
+    # no loop mount, so it is a real fallback rather than a gesture.
+    # Guarded: if the ESP already opened one, leave it alone.
+    [ -n "$REPORT" ] || open_boot_report
 
     # Stage the guest kernel: the user-desktop guest direct-boots the
     # host's OWN kernel + initrd (this python-less rootfs cannot run
@@ -4715,6 +4808,22 @@ mod dead_weight_tests {
 mod boot_report_tests {
     use super::*;
 
+    /// The body of a shell function in the rendered /init.
+    ///
+    /// These tests used to slice a FIXED BYTE WINDOW after the opening
+    /// brace — 700 bytes, 1400 bytes — which is a fixture wearing a
+    /// different hat: adding a comment to the function under test broke
+    /// tests that were asserting nothing about the comment. Find the
+    /// closing brace instead.
+    fn shell_fn_body<'a>(script: &'a str, name: &str) -> &'a str {
+        let open = format!("{name}() {{");
+        let start = script.find(&open).unwrap_or_else(|| panic!("no {name}() in /init"))
+            + open.len();
+        let rest = &script[start..];
+        let end = rest.find("\n}").unwrap_or_else(|| panic!("{name}() never closes"));
+        &rest[..end]
+    }
+
     #[test]
     fn the_report_lives_on_the_esp_as_plain_text() {
         let s = render_init_script();
@@ -4724,7 +4833,12 @@ mod boot_report_tests {
         // a boot that hangs or blacks the screen, the operator should be
         // able to reboot and `cat` one path.
         assert!(s.contains("REPORT=/esp/rotten-apple/boot-report.txt"),
-                "the boot report must land on the ESP itself: {s}");
+                "the ESP must be the PREFERRED location: {s}");
+        // Preferred, not required — see the /boot-host fallback test.
+        let body = shell_fn_body(&s, "open_boot_report");
+        assert!(body.find("/esp/rotten-apple").unwrap()
+                    < body.find("/boot-host").unwrap(),
+                "the ESP must be tried FIRST: {body}");
     }
 
     #[test]
@@ -4733,8 +4847,7 @@ mod boot_report_tests {
         // far it got. Summarising at the end loses exactly the boots worth
         // reporting on.
         let s = render_init_script();
-        let f = s.split("verdict() {").nth(1).expect("verdict fn");
-        let body = &f[..f.len().min(700)];
+        let body = shell_fn_body(&s, "verdict");
         assert!(body.contains("sync"), "each verdict must flush: {body}");
     }
 
@@ -4746,8 +4859,63 @@ mod boot_report_tests {
         // question of the boot, was the one verdict that could never reach
         // the report. The most important one was the unrecordable one.
         let s = render_init_script();
-        assert!(s.contains(r#"sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$REPORT""#),
+        assert!(s.contains(r#"sed -n 's/^\[verdict\] //p' "$TMP_LOG" >> "$_rep_new""#),
                 "open_boot_report must replay earlier verdicts from TMP_LOG: {s}");
+    }
+
+    #[test]
+    fn the_rotation_never_truncates_what_it_failed_to_copy() {
+        // PTAH IX, 2098f175, MEDIUM AND DESTRUCTIVE. The order was
+        // `cp; > $REPORT`, with the cp silenced. On a FULL ESP the cp
+        // fails and the truncating redirect SUCCEEDS — truncation
+        // releases space rather than needing it. So the previous boot's
+        // report, the one someone rebooted specifically to read, was
+        // destroyed while .prev held something two boots old. The
+        // rotation lost the artifact it exists to preserve, in exactly
+        // the condition it was meant to survive.
+        //
+        // Verified by execution under busybox ash against a write-denied
+        // directory: boot 2's report survived boot 3's failed attempt.
+        let s = render_init_script();
+        assert!(s.contains("_rep_new=\"$REPORT.new\""),
+                "the new report must be built beside the old one: {s}");
+        assert!(s.contains("mv \"$_rep_new\" \"$REPORT\""),
+                "and renamed over it, so the old survives until the new is complete");
+        assert!(!s.contains("} > \"$REPORT\" 2>/dev/null"),
+                "nothing may truncate $REPORT directly");
+    }
+
+    #[test]
+    fn a_boot_with_no_esp_still_writes_a_report_somewhere() {
+        // The bigger half of the same finding. open_boot_report sat
+        // inside the ESP-claimed branch, so a boot with no xen.efi on an
+        // ESP produced NO REPORT AT ALL — and that is the BIOS/multiboot2
+        // path, an entire supported boot mode. The replay fixed "decided
+        // before the ESP was claimed"; this is "the ESP was never
+        // claimed", which is the failure the report exists for.
+        let s = render_init_script();
+        assert!(s.contains("/boot-host/rotten-apple/boot-report.txt"),
+                "a /boot-host fallback location must exist: {s}");
+        assert!(s.contains("[ -n \"$REPORT\" ] || open_boot_report"),
+                "and be attempted when the ESP path found nothing: {s}");
+        // It is partial by construction — /boot-host is released later —
+        // and must say so rather than looking complete.
+        assert!(s.contains("RELEASED later in the boot"),
+                "a /boot-host report must declare that it stops early: {s}");
+    }
+
+    #[test]
+    fn the_newline_invariant_lives_in_the_writer_not_the_callers() {
+        // The replay reads back with a per-LINE sed, so a multi-line
+        // detail would render differently live vs replayed — full text
+        // one way, first line only the other. Same input, two renderings,
+        // diverging only on the path taken when something already went
+        // wrong. Enforcing it in verdict() makes it unbreakable from a
+        // call site, where the next person to add a detail cannot see it.
+        let s = render_init_script();
+        let body = shell_fn_body(&s, "verdict");
+        assert!(body.contains("tr '\\n' ' '"),
+                "verdict() itself must squash newlines: {body}");
     }
 
     #[test]

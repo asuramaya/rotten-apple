@@ -1270,9 +1270,33 @@ pub fn pci_function_of(dev: &Path) -> PciFunctionOf {
     // not know at all is the genuine inability — an unplugged disk, a path
     // we cannot resolve.
     let disk = whole_disk_name(name);
-    let known = [Some(name.to_string()), disk.clone()].into_iter().flatten()
-        .any(|n| Path::new(&format!("/sys/block/{n}")).exists()
-              || Path::new(&format!("/sys/class/block/{n}")).exists());
+    // symlink_metadata, NOT exists(): `Path::exists()` returns false on
+    // ANY io error, so an unreadable /sys would report "sysfs does not
+    // know this device" when the truth is "I could not look". That falls
+    // safe here — !known yields Undetermined, which refuses — and it is
+    // near-unreachable for root on a 0755 /sys. It is fixed anyway
+    // because it is the SAME shape corrected twice in three days one
+    // layer up (Ptah IX, 2098f175): a call that cannot tell "no" from "I
+    // could not tell", reporting "no". Making the third instance
+    // impossible beats it happening to land safe.
+    let sysfs_says = |n: &str| -> Option<bool> {
+        for base in ["/sys/block", "/sys/class/block"] {
+            match std::fs::symlink_metadata(format!("{base}/{n}")) {
+                Ok(_) => return Some(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,   // could not look — not the same as absent
+            }
+        }
+        Some(false)
+    };
+    let mut known = false;
+    for n in [Some(name.to_string()), disk.clone()].into_iter().flatten() {
+        match sysfs_says(&n) {
+            Some(true) => { known = true; break }
+            Some(false) => {}
+            None => return PciFunctionOf::Undetermined,   // an inability, said so
+        }
+    }
     if !known {
         return PciFunctionOf::Undetermined;
     }

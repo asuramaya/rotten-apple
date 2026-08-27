@@ -2047,6 +2047,16 @@ fn copy_referenced_firmware_narrowed(
 /// Firmware family stems the RUNNING kernel actually LOADED for `driver`,
 /// e.g. `["so-a0-gf-a0"]` for iwlwifi on this laptop.
 ///
+/// SCOPE, because both this and [`firmware_wanted`] are named generally
+/// and READ as general: THE NARROWING IS IWLWIFI-SPECIFIC IN PRACTICE.
+/// It keys on a `.ucode` token in the kernel log, and ath11k, ath10k,
+/// mediatek and brcm ship no `.ucode` files at all — so on those drivers
+/// this returns empty, the caller ships everything, and the ~33 MiB
+/// saving simply does not appear. That is correct behaviour and not a
+/// defect, but someone extending this to another radio will find no
+/// saving and would not learn why from either docstring (Ptah IX,
+/// e44536a5).
+///
 /// WHY THE KERNEL'S OWN RECORD AND NOT THE PCI ID. `modinfo -F firmware
 /// iwlwifi` lists 62 blobs spanning ~30 families, because iwlwifi backs
 /// dozens of radios — but a machine has one card. Deriving the family
@@ -2109,9 +2119,41 @@ fn firmware_wanted(path: &Path, driver: &str, families: &[String]) -> bool {
     if families.iter().any(|f| name.starts_with(&format!("{driver}-{f}"))) {
         return true;
     }
-    // No `<stem>-<digits>.<ext>` shape => not a family member => keep.
-    let Some((before_ext, _)) = name.split_once('.') else { return true };
-    let Some((_, ver)) = before_ext.rsplit_once('-') else { return true };
+    // THE `-<digits>` DROP APPLIES ONLY TO `.ucode` NAMES.
+    //
+    // The shape test cannot tell "family version suffix" from "a filename
+    // that merely ends in -digits", and the difference is a working radio.
+    // Measured on real names with a non-empty families list (Ptah IX,
+    // ruling e44536a5):
+    //
+    //     DROP  board-2.bin       <- REQUIRED ath10k/ath11k board file
+    //     DROP  firmware-5.bin    <- likewise
+    //     KEEP  amss.bin, m3.bin, regdb.bin, wlanmdsp.mbn
+    //
+    // Dropping board-2.bin is a radio that probes and never associates —
+    // the exact failure this narrowing exists to prevent, arriving by the
+    // other door.
+    //
+    // IT WAS UNREACHABLE, AND FOR A REASON STATED IN NEITHER FUNCTION.
+    // `parse_loaded_firmware_families` only collects a family from a
+    // `.ucode` token, and ath11k/ath10k/mediatek/brcm ship zero .ucode
+    // files — so `families` is necessarily empty for every non-Intel
+    // driver, the early return fires, and this heuristic never runs. A
+    // real trap held shut by an ambient coupling.
+    //
+    // Scoping the drop to the extension the families were DERIVED from
+    // makes that coupling explicit and costs one condition, which is
+    // cheaper than rediscovering it as a dead radio when someone extends
+    // this to another driver.
+    let Some((before_ext, ext)) = name.rsplit_once('.') else { return true };
+    if ext != "ucode" {
+        // Compressed forms: iwlwifi-...-89.ucode.zst
+        let is_compressed_ucode = matches!(ext, "zst" | "xz" | "gz")
+            && before_ext.rsplit_once('.').is_some_and(|(_, e)| e == "ucode");
+        if !is_compressed_ucode { return true }
+    }
+    let stem = before_ext.strip_suffix(".ucode").unwrap_or(before_ext);
+    let Some((_, ver)) = stem.rsplit_once('-') else { return true };
     !(!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -4688,6 +4730,33 @@ mod wifi_firmware_narrowing_tests {
             Path::new(&format!("/lib/firmware/{n}")), "iwlwifi", &f);
         assert!( keep("iwlwifi-so-a0-gf-a0-89.ucode.zst"));
         assert!(!keep("iwlwifi-so-a0-hr-b0-89.ucode.zst"));
+    }
+
+    #[test]
+    fn a_required_board_file_is_not_mistaken_for_a_family_version() {
+        // PTAH IX, e44536a5. The shape test cannot tell "family version
+        // suffix" from "a filename that merely ends in -digits", and
+        // board-2.bin is a REQUIRED ath10k/ath11k board file. Dropping it
+        // is a radio that probes and never associates — the exact failure
+        // this narrowing exists to prevent, by the other door.
+        //
+        // It was unreachable, and for a reason stated in neither
+        // function: the parser only collects families from `.ucode`
+        // tokens, and ath11k/ath10k/mediatek/brcm ship zero of those, so
+        // `families` is necessarily empty for them. A real trap held shut
+        // by an ambient coupling. Now the drop is scoped to the extension
+        // the families were DERIVED from.
+        let f = fams(&["so-a0-gf-a0"]);
+        let keep = |n: &str| firmware_wanted(
+            Path::new(&format!("/lib/firmware/{n}")), "iwlwifi", &f);
+        assert!(keep("board-2.bin"),    "board-2.bin is required, not a family member");
+        assert!(keep("firmware-5.bin"), "same shape, same requirement");
+        assert!(keep("amss.bin"));
+        assert!(keep("wlanmdsp.mbn"));
+        // The real family drop still works, plain and compressed.
+        assert!(!keep("iwlwifi-so-a0-hr-b0-83.ucode"));
+        assert!(!keep("iwlwifi-so-a0-hr-b0-83.ucode.zst"));
+        assert!( keep("iwlwifi-so-a0-gf-a0-89.ucode.zst"));
     }
 
     #[test]

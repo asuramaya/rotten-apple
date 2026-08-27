@@ -173,7 +173,7 @@ pub fn set_bios(u: &mut HvmUnion<'_>, b: sys::libxl_bios_type) {
 pub unsafe fn set_device_model_stubdomain_false(
     b_info: &mut sys::libxl_domain_build_info,
 ) {
-    sys::libxl_defbool_set(&mut b_info.device_model_stubdomain, false);
+    unsafe { sys::libxl_defbool_set(&mut b_info.device_model_stubdomain, false) };
 }
 
 // ---------------------------------------------------------------------------

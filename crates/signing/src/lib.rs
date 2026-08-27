@@ -99,6 +99,7 @@ pub mod authenticode;
 /// permission and a surface and this needs neither.
 pub mod bootcheck;
 pub mod enroll;
+pub mod preflight;
 pub mod sign;
 pub mod sshsig;
 pub mod testkit;

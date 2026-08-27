@@ -161,6 +161,26 @@ enum Commands {
         boot: Option<PathBuf>,
     },
 
+    /// PROVE the way back before spending a Xen boot, and back up Ubuntu's
+    /// own boot files so the one real failure path is recoverable.
+    ///
+    /// Read-only apart from the backup, which is written OUTSIDE the ESP.
+    /// Exit code is the verdict: 0 clear, 1 warnings, 2 something could not
+    /// be checked, 3 do not boot.
+    Preflight {
+        /// ESP mount point (default: /boot/efi).
+        #[arg(long, value_name = "PATH")]
+        esp: Option<PathBuf>,
+        /// Where to write the backup (default: /var/lib/rotten-apple).
+        /// Refused if it lives on the ESP — the failure this guards
+        /// against is damage to that filesystem.
+        #[arg(long, value_name = "PATH")]
+        backup_to: Option<PathBuf>,
+        /// Check only; write no backup.
+        #[arg(long)]
+        no_backup: bool,
+    },
+
     /// Print what `lift` WOULD do on this host, without touching anything.
     /// Reads /proc/self/mountinfo, /dev/disk/by-uuid, and the host's
     /// running kernel to fill in the install plan, then renders it.
@@ -653,6 +673,8 @@ fn main() -> ExitCode {
             cmd_node_info(key_path, node_id_path, full_pubkey),
         Commands::LiftReadiness => cmd_lift_readiness(),
         Commands::CheckBoot { esp, boot } => cmd_check_boot(esp, boot),
+        Commands::Preflight { esp, backup_to, no_backup } =>
+            cmd_preflight(esp, backup_to, no_backup),
         Commands::PlanLift => cmd_plan_lift(),
         Commands::Lift { execute, grub_only, emit_init } => match emit_init {
             Some(path) => cmd_emit_init(&path),
@@ -1310,6 +1332,149 @@ fn cmd_node_info(
 /// cannot catch the case where nobody thinks to ask before a reseal — is what
 /// the seal-path refusal and the apt hook are for. Those are now improvements
 /// on a working instrument rather than preconditions for having one.
+/// `preflight` — prove the way back, then protect it.
+///
+/// Ordered deliberately: every REFUSAL is reported before any backup is
+/// attempted, so an operator whose Ubuntu boot path is already broken
+/// learns that first rather than after a copy that could not have helped.
+fn cmd_preflight(esp: Option<PathBuf>, backup_to: Option<PathBuf>, no_backup: bool)
+    -> ExitCode
+{
+    use rotten_apple_signing::preflight::*;
+    use std::process::Command;
+
+    let esp = esp.unwrap_or_else(|| PathBuf::from("/boot/efi"));
+    let state = backup_to.unwrap_or_else(|| PathBuf::from("/var/lib/rotten-apple"));
+    // 128 MiB: the ESP promote path has been observed to want ~161M, so
+    // this is a floor below which dom0 has no room to work at all.
+    const NEED: u64 = 128 * 1024 * 1024;
+
+    println!("rotten-apple v{} — preflight: is the way back proven?\n",
+             env!("CARGO_PKG_VERSION"));
+
+    let mut v = Verdict { findings: Vec::new() };
+
+    // ---- boot order: the property that makes this a one-shot ----
+    let nvram = Command::new("efibootmgr").output().ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    match &nvram {
+        Some(out) => {
+            let ours = our_boot_entry_ids(out, "rotten-apple");
+            let order = out.lines().find_map(|l| l.strip_prefix("BootOrder: "));
+            v.findings.push(boot_order_verdict(order, &ours));
+            if ours.is_empty() {
+                v.findings.push(Finding {
+                    severity: Severity::Warn,
+                    line: "No rotten-apple entry in NVRAM — the firmware boot menu will \
+                           not offer Xen at all. Not a danger; you simply cannot take the \
+                           boot yet.".into(),
+                });
+            }
+        }
+        None => v.findings.push(Finding {
+            severity: Severity::Unknown,
+            line: "efibootmgr unavailable or failed (root is usually required). The \
+                   one-shot property is UNVERIFIED — which is not the same as absent."
+                .into(),
+        }),
+    }
+
+    // ---- Ubuntu's own boot path ----
+    v.findings.extend(ubuntu_files_verdict(&esp));
+
+    // ---- ESP headroom: the one path from our failure to Ubuntu's ----
+    v.findings.push(esp_headroom_verdict(esp_free_bytes(&esp), NEED));
+
+    // ---- backup ----
+    if no_backup {
+        v.findings.push(Finding {
+            severity: Severity::Warn,
+            line: "--no-backup: Ubuntu's boot files were NOT copied. dom0 writes to the \
+                   same vfat they live on.".into(),
+        });
+    } else {
+        let stamp = std::fs::read_to_string("/proc/uptime").ok()
+            .and_then(|s| s.split_whitespace().next().map(str::to_string))
+            .unwrap_or_else(|| "unknown".into());
+        let dest = backup_dir_for(&state, &format!("boot-{}", stamp.replace('.', "-")));
+        let dv = backup_destination_verdict(&dest, &esp);
+        let refused = dv.severity == Severity::Refuse;
+        v.findings.push(dv);
+        if !refused {
+            v.findings.push(copy_ubuntu_boot_files(&esp, &dest));
+        }
+    }
+
+    for f in &v.findings {
+        let tag = match f.severity {
+            Severity::Ok => "  ok    ",
+            Severity::Warn => "  warn  ",
+            Severity::Unknown => "  ?     ",
+            Severity::Refuse => "  REFUSE",
+        };
+        println!("{tag} {}\n", f.line);
+    }
+    println!("verdict: {}", v.headline());
+
+    match v.severity() {
+        Severity::Ok => ExitCode::SUCCESS,
+        Severity::Warn => ExitCode::from(1),
+        Severity::Unknown => ExitCode::from(2),
+        Severity::Refuse => ExitCode::from(3),
+    }
+}
+
+/// Free bytes on the filesystem holding `p`. `None` when it cannot be
+/// determined — deliberately distinguishable from "plenty".
+fn esp_free_bytes(p: &std::path::Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .args(["-B1", "--output=avail"]).arg(p).output().ok()?;
+    if !out.status.success() { return None }
+    String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
+}
+
+/// Copy Ubuntu's boot files off the ESP. Best effort per file, but the
+/// RESULT is honest: a partial copy reports as partial, because a backup
+/// believed complete and isn't is worse than no backup at all.
+fn copy_ubuntu_boot_files(esp: &std::path::Path, dest: &std::path::Path)
+    -> rotten_apple_signing::preflight::Finding
+{
+    use rotten_apple_signing::preflight::{Finding, Severity, UBUNTU_BOOT_FILES};
+    let mut copied = Vec::new();
+    let mut failed = Vec::new();
+    for rel in UBUNTU_BOOT_FILES {
+        let src = esp.join(rel);
+        if !src.exists() { continue }
+        let dst = dest.join(rel);
+        let ok = dst.parent().map(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or(false)
+            && std::fs::copy(&src, &dst).is_ok();
+        if ok { copied.push(*rel) } else { failed.push(*rel) }
+    }
+    if copied.is_empty() {
+        return Finding {
+            severity: Severity::Refuse,
+            line: format!("BACKUP FAILED: nothing could be copied to {} (root is usually \
+                           required). The ESP damage path is unprotected.", dest.display()),
+        };
+    }
+    if failed.is_empty() {
+        Finding {
+            severity: Severity::Ok,
+            line: format!("Backed up {} of Ubuntu's boot files to {} — if dom0 damages the \
+                           ESP, these restore the default boot path.",
+                          copied.len(), dest.display()),
+        }
+    } else {
+        Finding {
+            severity: Severity::Warn,
+            line: format!("PARTIAL BACKUP to {}: copied {:?}, FAILED {:?}. Treat this as \
+                           incomplete — a backup believed whole and isn't is worse than \
+                           none.", dest.display(), copied, failed),
+        }
+    }
+}
+
 fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
     use rotten_apple_signing::bootcheck::{check, Severity};
 

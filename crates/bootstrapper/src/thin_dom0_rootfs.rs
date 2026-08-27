@@ -1471,6 +1471,9 @@ const DEAD_WEIGHT: &[&str] = &[
 ///
 /// `usr/lib/locale` stays for the same reason at one remove: glibc opens
 /// it BY PATH, so no NEEDED closure can see it at all.
+// Read only by the test that keeps these OUT of DEAD_WEIGHT — which is the
+// entire job of the list. Dead in a release build, load-bearing in CI.
+#[cfg_attr(not(test), allow(dead_code))]
 const NOT_PRUNED_PENDING_CLOSURE: &[&str] = &[
     "usr/lib/locale",
     "usr/lib/x86_64-linux-gnu/gconv",

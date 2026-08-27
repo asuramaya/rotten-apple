@@ -1,0 +1,340 @@
+//! `preflight` — PROVE the way back before spending a boot.
+//!
+//! The operator's blocker on the Xen boot was never effort; it was risk:
+//! "if it doesn't come back cleanly I lose my working environment"
+//! (ruling dc45d1ed). Everything else on the board waits behind that, so
+//! reducing the cost of being wrong is worth more than another feature.
+//!
+//! WHAT THE MEASUREMENT FOUND, and it is better than it feels: the Xen
+//! boot is ALREADY a one-shot that self-reverts. Ubuntu is first in
+//! BootOrder and the bootstrapper keeps it there on purpose
+//! (`boot_order_with_entry_second`, Sacred Ubuntu — "an unattended reboot
+//! must never land in Xen"). Nothing sets BootNext. Xen is reached only by
+//! an explicit F12 selection, so a dom0 that hangs, panics or blacks the
+//! screen is answered by holding the power button.
+//!
+//! THE ONE REAL FAILURE PATH IS THE SHARED ESP. dom0's persistent home is
+//! `state.img` on the ESP, and dom0 WRITES there — to the same vfat that
+//! holds Ubuntu's `shimx64.efi` and `grubx64.efi`. A crash mid-write, or a
+//! full ESP, can damage the filesystem Ubuntu's own boot path lives on.
+//! That is the only route from "Xen boot failed" to "cannot boot Ubuntu
+//! either", and it is what the backup half of this exists for.
+//!
+//! Read-only except for the backup, which writes OUTSIDE the ESP.
+
+use std::path::{Path, PathBuf};
+
+/// How bad a single finding is. Composes as a MAXIMUM, like `bootcheck`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    /// The way back is proven for this check.
+    Ok,
+    /// Could not tell. NEVER folded into Ok — the whole point of a
+    /// preflight is that an inability to verify is not a verification.
+    Unknown,
+    /// Proven, but degraded — worth knowing before you commit.
+    Warn,
+    /// The way back is NOT proven. Do not spend the boot.
+    Refuse,
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub severity: Severity,
+    pub line: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Verdict {
+    pub findings: Vec<Finding>,
+}
+
+impl Verdict {
+    pub fn severity(&self) -> Severity {
+        self.findings.iter().map(|f| f.severity).max().unwrap_or(Severity::Unknown)
+    }
+    /// One line the operator can act on, derived from the worst finding.
+    pub fn headline(&self) -> &'static str {
+        match self.severity() {
+            Severity::Ok => "CLEAR — the way back is proven. The Xen entry is a one-shot; \
+                             a failed boot is answered by the power button.",
+            Severity::Warn => "CLEAR WITH WARNINGS — the way back holds, but read the \
+                              warnings before you commit.",
+            Severity::Unknown => "UNPROVEN — something could not be checked. That is not \
+                                  the same as a pass; decide deliberately.",
+            Severity::Refuse => "DO NOT BOOT — the way back is not proven.",
+        }
+    }
+}
+
+/// Is the firmware's default boot entry something OTHER than ours?
+///
+/// This is the property that makes the Xen boot survivable: an unattended
+/// reboot must land in Ubuntu. `order` is BootOrder's comma list, `ours`
+/// the `Boot####` ids belonging to rotten-apple entries.
+///
+/// Pure so the rule is testable without NVRAM — the rule is the part worth
+/// pinning, and it is one string comparison away from being wrong.
+pub fn default_entry_is_not_ours(order: &str, ours: &[String]) -> Option<bool> {
+    let first = order.split(',').map(str::trim).find(|s| !s.is_empty())?;
+    Some(!ours.iter().any(|o| o.trim() == first))
+}
+
+/// `Boot####` ids for entries whose label marks them as ours.
+pub fn our_boot_entry_ids(efibootmgr_output: &str, marker: &str) -> Vec<String> {
+    efibootmgr_output.lines()
+        .filter(|l| l.contains(marker))
+        .filter_map(|l| {
+            let rest = l.strip_prefix("Boot")?;
+            let id: String = rest.chars().take(4).collect();
+            (id.len() == 4 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+        })
+        .collect()
+}
+
+/// The files Ubuntu's own boot path depends on, relative to the ESP root.
+///
+/// Deliberately NOT a glob: these are named because losing any one of them
+/// is what "cannot boot Ubuntu" actually means, and a glob would silently
+/// start covering something else when the layout changes.
+pub const UBUNTU_BOOT_FILES: &[&str] = &[
+    "EFI/ubuntu/shimx64.efi",
+    "EFI/ubuntu/grubx64.efi",
+    "EFI/ubuntu/mmx64.efi",
+    "EFI/ubuntu/BOOTX64.CSV",
+    "EFI/ubuntu/grub.cfg",
+    "EFI/BOOT/BOOTX64.EFI",
+    "EFI/BOOT/fbx64.efi",
+    "EFI/BOOT/mmx64.efi",
+];
+
+/// Bytes free on the ESP, and whether that is enough headroom for dom0 to
+/// write its state without filling the filesystem Ubuntu boots from.
+///
+/// `None` = could not determine, which is `Unknown`, never `Ok`.
+pub fn esp_headroom_verdict(free_bytes: Option<u64>, need_bytes: u64) -> Finding {
+    match free_bytes {
+        None => Finding {
+            severity: Severity::Unknown,
+            line: "ESP FREE SPACE UNKNOWN: could not stat the ESP filesystem. dom0 writes \
+                   state.img to the same partition Ubuntu boots from, so a full ESP is the \
+                   one way a failed Xen boot can take Ubuntu with it. Not verified is not \
+                   the same as fine.".into(),
+        },
+        Some(free) if free < need_bytes => Finding {
+            severity: Severity::Refuse,
+            line: format!(
+                "ESP TOO FULL: {} free, at least {} wanted. dom0's state.img lives on the \
+                 SAME vfat as Ubuntu's shimx64.efi and grubx64.efi. Filling it mid-write is \
+                 the only path I can find from \"Xen boot failed\" to \"cannot boot Ubuntu \
+                 either\". Free space before booting.",
+                human(free), human(need_bytes)),
+        },
+        Some(free) => Finding {
+            severity: Severity::Ok,
+            line: format!("ESP headroom {} free (want {}+) — dom0 has room to write \
+                           state.img without crowding Ubuntu's boot files.",
+                          human(free), human(need_bytes)),
+        },
+    }
+}
+
+fn human(b: u64) -> String {
+    const M: u64 = 1024 * 1024;
+    if b >= 1024 * M { format!("{:.1}G", b as f64 / (1024.0 * M as f64)) }
+    else { format!("{}M", b / M) }
+}
+
+/// The boot-order finding, from the pure rule above.
+pub fn boot_order_verdict(order: Option<&str>, ours: &[String]) -> Finding {
+    let Some(order) = order else {
+        return Finding {
+            severity: Severity::Unknown,
+            line: "BOOT ORDER UNKNOWN: efibootmgr gave no BootOrder. The property that \
+                   makes this boot survivable is that the DEFAULT entry is not ours — an \
+                   unattended reboot must land in Ubuntu. Unverified.".into(),
+        };
+    };
+    match default_entry_is_not_ours(order, ours) {
+        None => Finding {
+            severity: Severity::Unknown,
+            line: format!("BOOT ORDER UNREADABLE: {order:?} has no first entry to check."),
+        },
+        Some(true) => Finding {
+            severity: Severity::Ok,
+            line: format!(
+                "ONE-SHOT CONFIRMED: BootOrder is {order} and the first entry is NOT ours. \
+                 Xen is reached only by an explicit firmware boot-menu selection, and \
+                 nothing sets BootNext — so a dom0 that hangs, panics or blacks the screen \
+                 is answered by holding the power button. The next boot is Ubuntu."),
+        },
+        Some(false) => Finding {
+            severity: Severity::Refuse,
+            line: format!(
+                "OURS IS THE DEFAULT ENTRY: BootOrder is {order} and it starts with one of \
+                 ours. An unattended reboot would land in Xen, and a dom0 that fails to \
+                 come up would do so on every subsequent boot. This violates the Sacred \
+                 Ubuntu rule the bootstrapper enforces elsewhere. Fix with efibootmgr -o \
+                 before booting."),
+        },
+    }
+}
+
+/// Presence/readability of Ubuntu's own boot files.
+pub fn ubuntu_files_verdict(esp: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut missing_critical = Vec::new();
+    for rel in UBUNTU_BOOT_FILES {
+        let p = esp.join(rel);
+        // shim and grub are the two whose absence IS "cannot boot Ubuntu".
+        // The rest are recovery aids; note them, do not refuse over them.
+        let critical = rel.ends_with("shimx64.efi") || rel.ends_with("grubx64.efi");
+        match std::fs::metadata(&p) {
+            Ok(m) if m.len() > 0 => {}
+            _ if critical => missing_critical.push(*rel),
+            _ => out.push(Finding {
+                severity: Severity::Warn,
+                line: format!("{rel} absent or empty — not fatal on its own, but it is one \
+                               fewer way back."),
+            }),
+        }
+    }
+    if missing_critical.is_empty() {
+        out.insert(0, Finding {
+            severity: Severity::Ok,
+            line: "Ubuntu's shim and grub are present and non-empty on the ESP — the \
+                   default boot path is intact.".into(),
+        });
+    } else {
+        out.insert(0, Finding {
+            severity: Severity::Refuse,
+            line: format!(
+                "UBUNTU'S BOOT PATH IS ALREADY BROKEN: {} missing or empty. This is not a \
+                 Xen risk, it is a present fact — the machine may not survive its NEXT \
+                 reboot regardless of what you boot. Fix before anything else.",
+                missing_critical.join(", ")),
+        });
+    }
+    out
+}
+
+/// Where a backup of Ubuntu's boot files should live.
+///
+/// OUTSIDE the ESP, always. A backup on the filesystem it protects is not
+/// a backup — the failure being guarded against is damage to that vfat.
+pub fn backup_dir_for(state_dir: &Path, stamp: &str) -> PathBuf {
+    state_dir.join("esp-backup").join(stamp)
+}
+
+/// Does this backup destination actually protect anything?
+pub fn backup_destination_verdict(dest: &Path, esp: &Path) -> Finding {
+    if dest.starts_with(esp) {
+        return Finding {
+            severity: Severity::Refuse,
+            line: format!(
+                "BACKUP DESTINATION IS ON THE ESP ({}): the failure this guards against is \
+                 damage to that filesystem, so a copy living on it protects nothing.",
+                dest.display()),
+        };
+    }
+    Finding {
+        severity: Severity::Ok,
+        line: format!("Backup destination {} is off the ESP.", dest.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn this_machines_real_boot_order_is_a_one_shot() {
+        // Verbatim from this laptop, 2026-08-27. Ubuntu is 0003; ours are
+        // 0004 (native EFI) and 0006 (recovery).
+        let order = "0003,0004,0006,0000,0002,0005,0001";
+        assert_eq!(default_entry_is_not_ours(order, &ids(&["0004", "0006"])), Some(true));
+    }
+
+    #[test]
+    fn ours_first_is_refused_however_many_of_ours_follow() {
+        // The Sacred Ubuntu violation. Refusing here is the whole point:
+        // an unattended reboot landing in a dom0 that cannot come up would
+        // do so on EVERY subsequent boot, which is the actual trap.
+        assert_eq!(default_entry_is_not_ours("0004,0003", &ids(&["0004"])), Some(false));
+        assert_eq!(default_entry_is_not_ours("0006,0004,0003", &ids(&["0004", "0006"])),
+                   Some(false));
+    }
+
+    #[test]
+    fn an_unreadable_order_is_none_not_a_pass() {
+        // "Could not tell" must never render as "the way back is proven".
+        assert_eq!(default_entry_is_not_ours("", &ids(&["0004"])), None);
+        assert_eq!(default_entry_is_not_ours("  ,  ", &ids(&["0004"])), None);
+        assert_eq!(boot_order_verdict(None, &ids(&["0004"])).severity, Severity::Unknown);
+    }
+
+    #[test]
+    fn whitespace_in_boot_order_does_not_defeat_the_comparison() {
+        // firmware and efibootmgr both emit spacing variants; a false
+        // "not ours" here would report a one-shot that is not one.
+        assert_eq!(default_entry_is_not_ours(" 0004 , 0003 ", &ids(&[" 0004 "])),
+                   Some(false));
+    }
+
+    #[test]
+    fn our_ids_are_pulled_off_real_efibootmgr_lines() {
+        let out = "\
+BootOrder: 0003,0004,0006
+Boot0003* Ubuntu\tHD(1,GPT,...)/\\EFI\\ubuntu\\shimx64.efi
+Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,...)/\\EFI\\xen\\xen.efi
+Boot0006* rotten-apple Xen (recovery, no autostart)\tHD(1,GPT,...)/\\EFI\\xen\\xen.efi
+";
+        assert_eq!(our_boot_entry_ids(out, "rotten-apple"), ids(&["0004", "0006"]));
+        // And the whole rule end to end against that text.
+        let ours = our_boot_entry_ids(out, "rotten-apple");
+        assert_eq!(boot_order_verdict(Some("0003,0004,0006"), &ours).severity, Severity::Ok);
+    }
+
+    #[test]
+    fn a_full_esp_is_a_refusal_and_unknown_is_not() {
+        const M: u64 = 1024 * 1024;
+        assert_eq!(esp_headroom_verdict(Some(20 * M), 100 * M).severity, Severity::Refuse);
+        assert_eq!(esp_headroom_verdict(Some(600 * M), 100 * M).severity, Severity::Ok);
+        // The distinction that matters: unmeasured is not spacious.
+        assert_eq!(esp_headroom_verdict(None, 100 * M).severity, Severity::Unknown);
+    }
+
+    #[test]
+    fn a_backup_on_the_esp_protects_nothing_and_is_refused() {
+        let esp = Path::new("/boot/efi");
+        assert_eq!(backup_destination_verdict(
+            &esp.join("rotten-apple/backup"), esp).severity, Severity::Refuse);
+        assert_eq!(backup_destination_verdict(
+            Path::new("/var/lib/rotten-apple/esp-backup/x"), esp).severity, Severity::Ok);
+    }
+
+    #[test]
+    fn severity_composes_as_a_maximum_and_unknown_outranks_ok() {
+        let v = Verdict { findings: vec![
+            Finding { severity: Severity::Ok, line: "a".into() },
+            Finding { severity: Severity::Unknown, line: "b".into() },
+        ]};
+        assert_eq!(v.severity(), Severity::Unknown);
+        assert!(v.headline().starts_with("UNPROVEN"));
+
+        let v = Verdict { findings: vec![
+            Finding { severity: Severity::Warn, line: "a".into() },
+            Finding { severity: Severity::Refuse, line: "b".into() },
+        ]};
+        assert_eq!(v.severity(), Severity::Refuse);
+        assert!(v.headline().starts_with("DO NOT BOOT"));
+    }
+
+    #[test]
+    fn an_empty_verdict_is_unknown_not_clear() {
+        // Checking nothing must never read as passing.
+        assert_eq!(Verdict { findings: vec![] }.severity(), Severity::Unknown);
+    }
+}

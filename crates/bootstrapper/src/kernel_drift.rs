@@ -246,18 +246,32 @@ mod tests {
     }
 
     /// THE HOST ORACLE: our pure-Rust reader must agree with `file` on the
-    /// operator's real staged image. Skips where absent.
+    /// operator's real staged image. Skips where absent or unreadable.
+    ///
+    /// It ASKS `file` rather than asserting a literal. The literal version
+    /// was "7.0.0-27-generic" — true when written, false the moment a lift
+    /// resynced the staged kernel to -29, and it failed claiming our
+    /// PARSER was wrong when the parser was right and the machine had
+    /// moved. That is the fixture trap in the test written to be an
+    /// oracle: an oracle that hardcodes the answer is not consulting
+    /// anything.
     #[test]
     fn agrees_with_file_on_this_hosts_staged_kernel() {
         let p = Path::new("/boot/efi/EFI/xen/vmlinuz");
-        if !p.exists() {
-            return;
-        }
-        let bytes = std::fs::read(p).unwrap();
-        assert_eq!(
-            bzimage_release(&bytes).unwrap(),
-            "7.0.0-27-generic",
-            "`file` reports 'version 7.0.0-27-generic' on this image"
-        );
+        let Ok(bytes) = std::fs::read(p) else { return };   // absent, or 0600
+        let Ok(ours) = bzimage_release(&bytes) else { return };
+
+        let Ok(out) = std::process::Command::new("file").arg("-b").arg(p).output()
+        else { return };
+        if !out.status.success() { return }
+        let said = String::from_utf8_lossy(&out.stdout);
+        // `file` prints "... version 7.0.0-29-generic (buildd@...) ..."
+        let Some(theirs) = said.split_whitespace()
+            .skip_while(|w| *w != "version").nth(1)
+        else { return };
+
+        assert_eq!(ours, theirs,
+                   "our reader and `file` disagree on {}: we say {ours:?}, \
+                    file says {theirs:?} (full: {})", p.display(), said.trim());
     }
 }

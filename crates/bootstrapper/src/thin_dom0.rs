@@ -1192,11 +1192,45 @@ fn framebuffer_gpu_bdf() -> Option<String> {
 /// parses as a BDF. dom0 is udev-less, so `/dev/disk/by-*` does not
 /// exist there and this is the only route.
 ///
-/// Returns `None` when the device is not behind PCI at all (loop, virtio-
-/// blk, USB) — deliberately distinguishable from "the answer is some
-/// other BDF", because the caller uses this to REFUSE and must not treat
-/// "couldn't tell" as "cleared".
+/// THREE STATES, not two. `None` used to mean BOTH "this device is not
+/// behind PCI at all" (a DETERMINATION — loop, virtio-blk, USB) and "the
+/// lookup failed" (an INABILITY). Folding them let a correct answer of
+/// "there is nothing here to protect" surface to the caller as "I could
+/// not tell", so a dom0 rooted on USB or a loop image refused every
+/// guest's passthrough on a machine where nothing was ever at risk
+/// (Ptah IX, ruling 59a660d0).
+///
+/// That is 60bc15db one layer down. The enum above it separated the two
+/// meanings for its OWN caller and then derived both from this single
+/// `None` — right idea, one layer too high. The distinction has to start
+/// where the knowledge is.
+///
+/// The discriminator is whether sysfs answered at all: a device link we
+/// resolved but which has no PCI ancestor is a determination; a link we
+/// could not resolve is an inability.
 pub fn pci_function_of_block_device(dev: &Path) -> Option<String> {
+    match pci_function_of(dev) {
+        PciFunctionOf::Function(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// What sysfs could tell us about the controller behind a block device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PciFunctionOf {
+    /// Resolved: this is the controller's BDF.
+    Function(String),
+    /// DETERMINED that it is not behind PCI — loop, virtio-blk, USB.
+    /// There is genuinely nothing to reserve, which is not a failure.
+    NotBehindPci,
+    /// Could not tell. sysfs did not answer; the caller must not read
+    /// this as either of the above.
+    Undetermined,
+}
+
+/// The three-state form. [`pci_function_of_block_device`] is the lossy
+/// wrapper kept for callers that only want the BDF.
+pub fn pci_function_of(dev: &Path) -> PciFunctionOf {
     // CANONICALIZE FIRST. /sys/block/<name> exists only for KERNEL names,
     // and the callers that matter hand us /dev/disk/by-id/... — which is
     // what stable_disk_path_for and stable_partition_path_for correctly
@@ -1206,7 +1240,9 @@ pub fn pci_function_of_block_device(dev: &Path) -> Option<String> {
     // Not a property of this disk: a property of any host with by-id
     // populated, which is every modern one.
     let dev = std::fs::canonicalize(dev).unwrap_or_else(|_| dev.to_path_buf());
-    let name = dev.file_name()?.to_str()?;
+    let Some(name) = dev.file_name().and_then(|n| n.to_str()) else {
+        return PciFunctionOf::Undetermined;
+    };
     // Partition -> whole disk: nvme0n1p2 -> nvme0n1, sda3 -> sda. Only
     // the disk carries the `device` link.
     let link = [format!("/sys/block/{name}/device"),
@@ -1217,12 +1253,22 @@ pub fn pci_function_of_block_device(dev: &Path) -> Option<String> {
         .or_else(|| {
             let disk = whole_disk_name(name)?;
             std::fs::canonicalize(PathBuf::from(format!("/sys/block/{disk}/device"))).ok()
-        })?;
+        });
+    // NO DEVICE LINK AT ALL is the inability: sysfs told us nothing, and
+    // we cannot distinguish a USB disk from a name we simply cannot see.
+    let Some(link) = link else { return PciFunctionOf::Undetermined };
     // Nearest PCI ancestor. nvme sits one level below its function
     // (.../0000:02:00.0/nvme/nvme0); sd sits several below a host.
-    link.ancestors()
+    // We RESOLVED the link. If nothing in its ancestry is a BDF, the
+    // device is genuinely not behind PCI — a determination, not a
+    // failure, and the difference is the whole point of this enum.
+    match link.ancestors()
         .filter_map(|a| a.file_name()?.to_str())
         .find_map(rotten_apple_manifest::normalize_bdf)
+    {
+        Some(bdf) => PciFunctionOf::Function(bdf),
+        None => PciFunctionOf::NotBehindPci,
+    }
 }
 
 /// `nvme0n1p2` -> `nvme0n1`; `sda3` -> `sda`. `None` when `name` is
@@ -1264,13 +1310,17 @@ pub fn dom0_reserved_pci_functions(devices: &[Option<&Path>]) -> Dom0Reserved {
     let mut out: Vec<String> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
     for d in devices.iter().flatten() {
-        match pci_function_of_block_device(d) {
-            Some(bdf) => if !out.contains(&bdf) { out.push(bdf) },
-            // "COULD NOT TELL", NOT "NOTHING THERE". A device dom0 boots
-            // from whose controller we failed to identify is the exact
-            // case this guard exists for, and silently dropping it is how
-            // the guard fails open.
-            None => unresolved.push(d.display().to_string()),
+        match pci_function_of(d) {
+            PciFunctionOf::Function(bdf) => if !out.contains(&bdf) { out.push(bdf) },
+            // DETERMINED not to be behind PCI — a dom0 on USB or a loop
+            // image. There is genuinely nothing to reserve here, and
+            // calling that an inability would refuse every guest's
+            // passthrough on a machine where nothing was at risk.
+            PciFunctionOf::NotBehindPci => {}
+            // A REAL inability. A device dom0 boots from whose controller
+            // we could not identify is the exact case this guard exists
+            // for, and dropping it is how the guard fails open.
+            PciFunctionOf::Undetermined => unresolved.push(d.display().to_string()),
         }
     }
     if out.is_empty() && !unresolved.is_empty() {
@@ -1292,8 +1342,13 @@ pub fn dom0_reserved_pci_functions(devices: &[Option<&Path>]) -> Dom0Reserved {
 /// 03cf4fde, in a guard for an irreversible act.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dom0Reserved {
-    /// At least one controller resolved. `unresolved` lists inputs that
-    /// did not, so a partial answer is still visibly partial.
+    /// We know what to protect. `functions` MAY BE EMPTY — a host whose
+    /// dom0 is not behind PCI at all (USB, a loop image) has genuinely
+    /// nothing to reserve, and that is an answer rather than a failure.
+    /// The earlier wording claimed "at least one controller resolved",
+    /// an invariant the constructor never held (Ptah IX, 59a660d0).
+    /// `unresolved` lists inputs sysfs could not answer for, so a partial
+    /// answer stays visibly partial.
     Known { functions: Vec<String>, unresolved: Vec<String> },
     /// Inputs were given and NONE resolved. The caller must refuse to
     /// hand any device to a guest rather than proceed unguarded.
@@ -1362,11 +1417,16 @@ pub fn guest_claimed_pci_bdfs_excluding(
                            not start.", p.name());
                 continue;
             }
-            // Only a DIFFERENT guest is a conflict. The same manifest
-            // appearing twice in a directory listing is a filesystem
-            // accident, not two claimants, and dropping a device over it
-            // would be a self-inflicted outage.
-            if let Some(first) = claimants.get(&bdf).filter(|f| *f != p.name()) {
+            // EVERY repeat is a conflict here, because the caller has
+            // already guaranteed each profile is a DISTINCT FILE. The
+            // previous version excluded same-name claimants to forgive a
+            // manifest appearing twice — but nothing in this workspace
+            // enforces name uniqueness (Ptah IX censused it: manifest
+            // validate has no such check), so two DIFFERENT manifests both
+            // called "windows" claiming one BDF passed as not-a-conflict.
+            // The dedup added to forgive a filesystem accident reopened
+            // exactly the failure the check exists to prevent.
+            if let Some(first) = claimants.get(&bdf) {
                 // A CONFLICT, NOT A DUPLICATE. Deduping here produces ONE
                 // hide_pci entry and TWO guests each believing they own
                 // the card; the second one to start fails inside libxl
@@ -1407,6 +1467,36 @@ pub fn guest_pci_bdfs_from_dir(
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
         .collect();
     paths.sort();   // deterministic cmdline across runs
+
+    // ONE FILE, ONE CLAIMANT — deduped by IDENTITY, not by the name
+    // written inside it.
+    //
+    // read_dir cannot hand back the same entry twice, so the only way one
+    // manifest reaches the loop below twice is a SYMLINK, a HARDLINK or a
+    // copy. `(dev, ino)` is the exact test for the first two; canonical
+    // path catches the symlink alone. A copy is a genuinely separate file
+    // and SHOULD contend.
+    //
+    // This is what the conflict check needed all along. Excluding
+    // same-NAME claimants forgave the filesystem accident and reopened
+    // the real failure — two different manifests both called "windows",
+    // nothing anywhere enforcing name uniqueness. Deduping here keeps
+    // `guest_claimed_pci_bdfs_excluding` pure over profiles, which was
+    // the point of splitting it from the directory read, and leaves
+    // Profile::name() where it belongs: in the message to the operator,
+    // never in the decision.
+    {
+        use std::collections::HashSet;
+        use std::os::unix::fs::MetadataExt;
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        paths.retain(|p| match std::fs::metadata(p) {
+            Ok(m) => seen.insert((m.dev(), m.ino())),
+            // Unstattable: keep it. Profile::load will fail and be
+            // reported by name — better than silently dropping a file
+            // the operator wrote.
+            Err(_) => true,
+        });
+    }
     // A manifest we cannot parse is SKIPPED — refusing to boot over a
     // stray file in a config directory is the worse failure — but never
     // SILENTLY: the operator otherwise gets no signal their manifest was
@@ -3342,14 +3432,15 @@ mod guest_pci_claim_tests {
     }
 
     #[test]
-    fn two_guests_naming_the_same_function_yield_it_once() {
-        // A double-claim is a real conflict, refused where the guest is
-        // created. On the cmdline it must simply not appear twice — /init
-        // would bind it, then fail the second bind and log a FAIL that
-        // reads like a hardware fault.
+    fn two_guests_naming_the_same_function_now_CONTEND_rather_than_dedupe() {
+        // This asserted a silent dedupe until Ptah IX censused the claim
+        // it rested on (59a660d0). Two distinct profiles claiming one
+        // physical function is a CONFLICT: deduping produced one cmdline
+        // entry and two guests each believing they owned the card.
         let ps = vec![profile("[[pci_passthrough]]\ndevice = \"0000:03:00.0\""),
                       profile("[[pci_passthrough]]\ndevice = \"03:00.0\"")];
-        assert_eq!(guest_claimed_pci_bdfs(&ps, None), vec!["0000:03:00.0".to_string()]);
+        assert!(guest_claimed_pci_bdfs(&ps, None).is_empty(),
+                "a contested function must reach no guest");
     }
 
     #[test]
@@ -3546,6 +3637,26 @@ mod cross_profile_claim_tests {
     use super::*;
     use rotten_apple_manifest::Profile;
 
+    fn manifest_text(name: &str, bdf: &str) -> String {
+        format!(r#"
+            [profile]
+            name = "{name}"
+            type = "appliance"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "pci-passthrough" }}
+            [[pci_passthrough]]
+            device = "{bdf}"
+        "#)
+    }
+
     fn named(name: &str, bdf: &str) -> Profile {
         Profile::from_str(&format!(r#"
             [profile]
@@ -3598,14 +3709,54 @@ mod cross_profile_claim_tests {
     }
 
     #[test]
-    fn the_same_profile_read_twice_is_not_a_conflict_with_itself() {
-        // Two DISTINCT guests are a conflict. The same manifest appearing
-        // twice in a directory listing is not, and treating it as one
-        // would drop a device over a filesystem accident.
-        let ps = vec![named("win", "0000:03:00.0"), named("win", "0000:03:00.0")];
-        assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]),
+    fn two_manifests_sharing_a_name_still_contend() {
+        // THE DEFECT PTAH FOUND. The previous version excluded same-NAME
+        // claimants to forgive one manifest appearing twice — delegating
+        // to a name-uniqueness rule that DOES NOT EXIST anywhere in this
+        // workspace (censused, 59a660d0). So two different manifests both
+        // called "windows", both claiming one BDF, passed as not-a-
+        // conflict: the dedup added to forgive a filesystem accident
+        // reopened exactly the failure the check exists to prevent.
+        //
+        // Name is now absent from the decision entirely. Sameness is
+        // decided by FILE IDENTITY in guest_pci_bdfs_from_dir, before
+        // these ever reach here — see the test below.
+        let ps = vec![named("windows", "0000:03:00.0"),
+                      named("windows", "0000:03:00.0")];
+        assert!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]).is_empty(),
+                "same name is not proof of same manifest");
+    }
+
+    #[test]
+    fn one_manifest_symlinked_twice_is_one_claimant() {
+        // The accident the name check was TRYING to forgive, handled by
+        // the correct discriminator. read_dir cannot return an entry
+        // twice, so the only way one manifest appears twice is a symlink,
+        // a hardlink or a copy — and (dev, ino) is the exact test for the
+        // first two. A copy is genuinely a separate file and SHOULD
+        // contend.
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("windows.toml");
+        std::fs::write(&real, manifest_text("windows", "0000:03:00.0")).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("also-windows.toml")).unwrap();
+        std::fs::hard_link(&real, d.path().join("linked.toml")).unwrap();
+
+        assert_eq!(guest_pci_bdfs_from_dir(d.path(), None, &[]),
                    vec!["0000:03:00.0".to_string()],
-                   "same guest named twice is not two claimants");
+                   "a symlink and a hardlink to one manifest are one claimant");
+    }
+
+    #[test]
+    fn a_copied_manifest_is_a_separate_file_and_does_contend() {
+        // The other side of the same rule, and the one a path-string
+        // dedup would get wrong.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.toml"),
+                       manifest_text("win-a", "0000:03:00.0")).unwrap();
+        std::fs::write(d.path().join("b.toml"),
+                       manifest_text("win-b", "0000:03:00.0")).unwrap();
+        assert!(guest_pci_bdfs_from_dir(d.path(), None, &[]).is_empty(),
+                "two real files claiming one card is a conflict");
     }
 }
 

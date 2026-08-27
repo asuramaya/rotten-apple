@@ -424,9 +424,31 @@ impl ThinDom0Plan {
             has_separate_boot,
             boot_fs_uuid,
             xen_image_basename,
-            guest_pci_bdfs: guest_pci_bdfs_from_dir(
-                Path::new("/etc/rotten-apple"), framebuffer_gpu_bdf().as_deref(),
-                &dom0_reserved),
+            guest_pci_bdfs: match &dom0_reserved {
+                // WE COULD NOT WORK OUT WHICH CONTROLLERS ARE dom0's, so we
+                // hand NOTHING to any guest. Fails safe in the direction
+                // that matters: nothing is unbound from dom0, dom0 boots,
+                // and a guest wanting passthrough refuses to start naming
+                // the device it wanted. The opposite default — proceed
+                // unguarded — risks dom0 losing root, ESP and state volume
+                // mid-boot, which is not recoverable in place.
+                Dom0Reserved::Undetermined(inputs) => {
+                    eprintln!("    [plan] REFUSING all guest PCI passthrough: could not \
+                               determine dom0's own storage controllers from {inputs:?}. \
+                               dom0 will boot; guests claiming a device will not start.");
+                    Vec::new()
+                }
+                Dom0Reserved::Known { unresolved, .. } => {
+                    if !unresolved.is_empty() {
+                        eprintln!("    [plan] WARNING: dom0 controller unresolved for \
+                                   {unresolved:?} — the reserve list may be incomplete");
+                    }
+                    guest_pci_bdfs_from_dir(
+                        Path::new("/etc/rotten-apple"),
+                        framebuffer_gpu_bdf().as_deref(),
+                        dom0_reserved.functions())
+                }
+            },
             framebuffer_gpu_bdf: framebuffer_gpu_bdf(),
             esp_device,
             esp_fs_uuid,
@@ -1069,6 +1091,15 @@ fn framebuffer_gpu_bdf() -> Option<String> {
 /// other BDF", because the caller uses this to REFUSE and must not treat
 /// "couldn't tell" as "cleared".
 pub fn pci_function_of_block_device(dev: &Path) -> Option<String> {
+    // CANONICALIZE FIRST. /sys/block/<name> exists only for KERNEL names,
+    // and the callers that matter hand us /dev/disk/by-id/... — which is
+    // what stable_disk_path_for and stable_partition_path_for correctly
+    // return for their own purposes. Measured on this host:
+    //   /dev/nvme0n1                      -> 0000:02:00.0
+    //   /dev/disk/by-id/nvme-eui...-part1 -> None
+    // Not a property of this disk: a property of any host with by-id
+    // populated, which is every modern one.
+    let dev = std::fs::canonicalize(dev).unwrap_or_else(|_| dev.to_path_buf());
     let name = dev.file_name()?.to_str()?;
     // Partition -> whole disk: nvme0n1p2 -> nvme0n1, sda3 -> sda. Only
     // the disk carries the `device` link.
@@ -1123,16 +1154,58 @@ fn whole_disk_name(name: &str) -> Option<String> {
 /// and double-claims, and the guest filter only excludes the framebuffer
 /// GPU. One wrong hex digit is the whole distance between a Windows guest
 /// and an unbootable dom0.
-pub fn dom0_reserved_pci_functions(devices: &[Option<&Path>]) -> Vec<String> {
+pub fn dom0_reserved_pci_functions(devices: &[Option<&Path>]) -> Dom0Reserved {
     let mut out: Vec<String> = Vec::new();
-    for d in devices {
-        if let Some(bdf) = d.and_then(pci_function_of_block_device)
-            && !out.contains(&bdf)
-        {
-            out.push(bdf);
+    let mut unresolved: Vec<String> = Vec::new();
+    for d in devices.iter().flatten() {
+        match pci_function_of_block_device(d) {
+            Some(bdf) => if !out.contains(&bdf) { out.push(bdf) },
+            // "COULD NOT TELL", NOT "NOTHING THERE". A device dom0 boots
+            // from whose controller we failed to identify is the exact
+            // case this guard exists for, and silently dropping it is how
+            // the guard fails open.
+            None => unresolved.push(d.display().to_string()),
         }
     }
-    out
+    if out.is_empty() && !unresolved.is_empty() {
+        return Dom0Reserved::Undetermined(unresolved);
+    }
+    Dom0Reserved::Known { functions: out, unresolved }
+}
+
+/// The controllers dom0 must keep — or an honest admission that we could
+/// not work them out.
+///
+/// This is an enum and not a `Vec` because the empty vector was load-
+/// bearing in the wrong direction: it meant BOTH "dom0 has no PCI storage
+/// to protect" and "every input failed to resolve", and the caller could
+/// not tell them apart. `pci_function_of_block_device`'s own docstring
+/// warned about precisely this — "the caller uses this to REFUSE and must
+/// not treat 'couldn't tell' as 'cleared'" — and its only caller did it
+/// anyway, fifty lines below (Ptah IX, ruling 6d9c74f8). Same shape as
+/// 03cf4fde, in a guard for an irreversible act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dom0Reserved {
+    /// At least one controller resolved. `unresolved` lists inputs that
+    /// did not, so a partial answer is still visibly partial.
+    Known { functions: Vec<String>, unresolved: Vec<String> },
+    /// Inputs were given and NONE resolved. The caller must refuse to
+    /// hand any device to a guest rather than proceed unguarded.
+    Undetermined(Vec<String>),
+}
+
+impl Dom0Reserved {
+    /// The functions to exclude. `Undetermined` yields none — callers must
+    /// branch on the variant, never call this and hope.
+    pub fn functions(&self) -> &[String] {
+        match self {
+            Dom0Reserved::Known { functions, .. } => functions,
+            Dom0Reserved::Undetermined(_) => &[],
+        }
+    }
+    pub fn is_undetermined(&self) -> bool {
+        matches!(self, Dom0Reserved::Undetermined(_))
+    }
 }
 
 /// PCI functions that guest manifests claim, minus the framebuffer GPU.
@@ -3247,8 +3320,52 @@ mod dom0_reserved_pci_tests {
     }
 
     #[test]
-    fn reserved_list_is_empty_when_nothing_resolves() {
-        assert!(dom0_reserved_pci_functions(&[None, Some(Path::new("/dev/nope"))]).is_empty());
+    fn nothing_resolving_is_UNDETERMINED_not_an_empty_reserve_list() {
+        // PTAH IX, 6d9c74f8, HIGH. The empty Vec meant BOTH "dom0 has no
+        // PCI storage to protect" and "every input failed to resolve",
+        // and the caller could not tell them apart — so it proceeded
+        // unguarded. pci_function_of_block_device's own docstring warned
+        // about exactly this and its only caller did it anyway.
+        let r = dom0_reserved_pci_functions(&[None, Some(Path::new("/dev/nope"))]);
+        assert!(r.is_undetermined(), "must refuse, not report an empty reserve: {r:?}");
+        assert!(r.functions().is_empty());
+    }
+
+    #[test]
+    fn no_inputs_at_all_is_known_empty_not_undetermined() {
+        // A host genuinely without PCI storage to protect is a different
+        // state from one we failed to inspect. Collapsing them is the bug.
+        let r = dom0_reserved_pci_functions(&[None, None]);
+        assert!(!r.is_undetermined(), "no inputs is not a failed inspection: {r:?}");
+    }
+
+    #[test]
+    fn by_id_paths_resolve_the_same_as_kernel_names() {
+        // THE DEFECT ITSELF. dom0_reserved_pci_functions is fed by-id
+        // paths — stable_disk_path_for / stable_partition_path_for return
+        // them correctly for their own purpose — but /sys/block/<name>
+        // exists only for KERNEL names, so both storage inputs resolved to
+        // None and the guard ran on the ESP input alone. That input is
+        // filtered on xen_efi_present, which is FALSE on a first lift:
+        // the guard went inert exactly when a fresh manifest is most
+        // likely to carry a wrong BDF.
+        //
+        // Measured here rather than asserted: skipped on a host without
+        // by-id, and it compares the two spellings rather than pinning a
+        // BDF this machine happens to have.
+        let Ok(rd) = std::fs::read_dir("/dev/disk/by-id") else { return };
+        for e in rd.flatten() {
+            let by_id = e.path();
+            let Ok(kernel) = std::fs::canonicalize(&by_id) else { continue };
+            if !kernel.to_string_lossy().contains("nvme") { continue }
+            let via_kernel = pci_function_of_block_device(&kernel);
+            if via_kernel.is_none() { continue }
+            let via_by_id = pci_function_of_block_device(&by_id);
+            assert_eq!(via_by_id, via_kernel,
+                       "{} and {} name the same device and must resolve alike",
+                       by_id.display(), kernel.display());
+            return;
+        }
     }
 }
 

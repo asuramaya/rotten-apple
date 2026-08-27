@@ -1434,6 +1434,84 @@ fn cmd_preflight(esp: Option<PathBuf>, backup_to: Option<PathBuf>, no_backup: bo
     }
 }
 
+/// The DEVICE behind the ESP mountpoint, for the restore note.
+///
+/// The note previously printed the mountpoint — "/boot/efi" — directly
+/// above a sentence telling the reader not to trust the disk letter. To
+/// someone stranded in a live environment that is worse than saying
+/// nothing: it names a path that does not exist in their world, in the
+/// place they most need a real device. Falls back to the mountpoint with
+/// an explicit admission rather than inventing one.
+fn esp_device_of(mountpoint: &std::path::Path) -> String {
+    let want = mountpoint.to_string_lossy().to_string();
+    std::fs::read_to_string("/proc/mounts").ok()
+        .and_then(|m| m.lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(&want))
+            .and_then(|l| l.split_whitespace().next().map(str::to_string)))
+        .unwrap_or_else(|| format!("(unknown; mounted at {want})"))
+}
+
+/// Drop a RESTORE.txt beside the backup.
+///
+/// A backup nobody knows how to use is not protection. The person reading
+/// this is, by construction, booted into a live environment after a
+/// failed boot — no shell history, no notes, possibly not the person who
+/// made the backup. Everything they need has to be in the directory
+/// itself, including which device the ESP was, because the kernel renames
+/// removable disks between boots (this stick was /dev/sdb and came back
+/// as /dev/sda within one session).
+fn write_restore_note(dest: &std::path::Path, esp: &std::path::Path, copied: &[&str])
+    -> String
+{
+    let files = copied.iter().map(|f| format!("    {f}\n")).collect::<String>();
+    let body = format!(
+"HOW TO PUT THIS BACK
+===================
+
+These are copies of the files Ubuntu's own boot path needs, taken from
+this machine's EFI System Partition while it was healthy.
+
+YOU PROBABLY DO NOT NEED THEM. The rotten-apple Xen entry is a one-shot:
+Ubuntu is first in the firmware's BootOrder, nothing sets BootNext, and
+Xen is only reached by choosing it in the boot menu. If a Xen boot hangs
+or blacks the screen, HOLD THE POWER BUTTON — the next boot is Ubuntu.
+
+These exist for the narrower case: the ESP itself was damaged, so Ubuntu
+will not boot either. dom0 writes its state to that same partition, which
+is the one way a failed Xen boot can take Ubuntu with it.
+
+TO RESTORE, from a live environment (this stick boots one):
+
+  1. Find the ESP. It is the small vfat partition on the internal disk:
+         lsblk -o NAME,SIZE,FSTYPE,PARTTYPENAME
+     It was {esp_dev} when this backup was made, but DO NOT trust that
+     name — the kernel renumbers disks between boots (the stick you are
+     probably booted from moved from /dev/sdb to /dev/sda inside a single
+     session). Confirm by the filesystem type and size, not the letter.
+
+  2. Mount it and copy these back:
+         sudo mkdir -p /mnt/esp && sudo mount /dev/<the-esp> /mnt/esp
+         sudo cp -r ./EFI/. /mnt/esp/EFI/
+         sudo sync && sudo umount /mnt/esp
+
+  3. If the firmware has forgotten the entry as well:
+         sudo efibootmgr -c -d /dev/<the-disk> -p <esp-partition-number> \\
+              -L Ubuntu -l '\\EFI\\ubuntu\\shimx64.efi'
+
+WHAT IS HERE
+{files}
+If a file above is missing from this directory, it was missing or
+unreadable on the ESP when the backup ran — the backup reports partial
+copies as partial rather than claiming to be whole.
+",
+        esp_dev = esp_device_of(esp), files = files);
+    match std::fs::write(dest.join("RESTORE.txt"), body) {
+        Ok(()) => " RESTORE.txt written beside them.".to_string(),
+        Err(e) => format!(" (could not write RESTORE.txt: {e} — the files are there, \
+                            but nothing beside them says how to use them)"),
+    }
+}
+
 /// Removable block devices, read from sysfs and lsblk.
 ///
 /// sysfs decides what is REMOVABLE (a kernel fact); lsblk fills in labels
@@ -1506,10 +1584,11 @@ fn copy_ubuntu_boot_files(esp: &std::path::Path, dest: &std::path::Path)
         };
     }
     if failed.is_empty() {
+        let note = write_restore_note(dest, esp, &copied);
         Finding {
             severity: Severity::Ok,
             line: format!("Backed up {} of Ubuntu's boot files to {} — if dom0 damages the \
-                           ESP, these restore the default boot path.",
+                           ESP, these restore the default boot path.{note}",
                           copied.len(), dest.display()),
         }
     } else {

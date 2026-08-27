@@ -92,13 +92,26 @@ description = "Toshiba XG5 NVMe controller — Windows boot disk. Alone in IOMMU
 # consults the ESP, so the guest would halt at "no bootable device" —
 # a symptom naming nothing about firmware.
 #
-# OPEN RISK, thread ad4b4c9c: OVMF here appears to have NO PERSISTENT
-# UEFI VARIABLE STORE. libxl carries no pflash/nvram/varstore path,
-# hvmloader loads OVMF as a blob, and Debian ships the exact file libxl
-# hardcodes marked "for TESTING PURPOSES ... not for production VMs".
-# If that holds, Windows' boot entry does not survive a reboot and
-# BitLocker's TPM measurement changes every boot. Cannot be confirmed
-# without a Xen boot; the first Windows start will confirm it for free.
+# OPEN RISK, thread ad4b4c9c, NOW MUCH SMALLER: OVMF here appears to have
+# NO PERSISTENT UEFI VARIABLE STORE. libxl carries no pflash/nvram/
+# varstore path, hvmloader loads OVMF as a blob, and Debian ships the
+# exact file libxl hardcodes marked "for TESTING PURPOSES ... not for
+# production VMs".
+#
+# The BitLocker half is gone (see [tpm] below). What remains is that
+# Windows' NVRAM boot entry would not survive a reboot — and THIS DISK
+# ALREADY CARRIES THE ANSWER TO THAT. Firmware auto-created an entry for
+# it pointing at \EFI\Boot\BootX64.efi on its partition 3, which is the
+# UEFI removable-media FALLBACK PATH: the one firmware tries when it has
+# no entry to follow. A guest whose variable store resets every boot still
+# finds that.
+#
+# NOT PROVEN: that the binary at the fallback path boots WINDOWS. On most
+# installs it is a copy of the Windows Boot Manager; vendors sometimes put
+# a recovery tool there instead. It cannot be read from here — 03:00.0 is
+# bound to vfio-pci, so neither dom0 nor the host can mount that ESP.
+# "A bootloader is present" and "Windows boots" are different claims and
+# only the first is established.
 [boot]
 firmware = "uefi"
 
@@ -139,10 +152,12 @@ mode = "none"
 # so the manifest validates today rather than declaring a device that does
 # not exist yet.
 #
-# IF THIS DISK IS BITLOCKER-ENCRYPTED, that changes: the guest will demand
-# a TPM that isn't there, and the recovery key becomes the only way in.
-# Confirm before first boot. swtpm (#6) is the fix, and it forces HVM —
-# which this guest already is, so nothing else moves.
+# ANSWERED 2026-08-27 (decision 2d148ee5): THE OPERATOR CONFIRMS THIS DISK
+# IS NOT BITLOCKER-ENCRYPTED. So `none` is the correct value here, not a
+# placeholder chosen to make the manifest validate. There is no sealed
+# measurement to break, which also removes the worse half of the varstore
+# risk below — a variable store that resets every boot cannot cost a
+# recovery key when nothing is sealed to it.
 [tpm]
 mode = "none"
 

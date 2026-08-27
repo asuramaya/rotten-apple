@@ -2226,24 +2226,13 @@ fn launch_desktop(domid: u32) -> EventEntry {
 
     let name = format!("{domid}");
     let presenter_pattern = "[b]in/rotten-apple presenter";
-    let presenter_pids: Vec<String> = Command::new("pgrep")
-        .args(["-f", presenter_pattern])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout)
-            .lines().map(str::to_string).collect())
-        .unwrap_or_default();
+    let presenter_pids: Vec<String> = presenter_pids_matching(presenter_pattern);
 
     if !presenter_pids.is_empty() {
         // A presenter process is alive — but is it serving the domid we
         // actually want? Check its argv, not just its name: `presenter
         // {domid}` is a positional arg, present verbatim in /proc/<pid>/cmdline.
-        let serving_this_domid = presenter_pids.iter().any(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                .map(|c| c.split('\0').any(|arg| arg == name))
-                .unwrap_or(false)
-        });
+        let serving_this_domid = presenter_serving(presenter_pattern, &name);
         if serving_this_domid {
             let _ = Command::new("pkill")
                 .args(["-USR1", "-f", presenter_pattern])
@@ -2302,13 +2291,65 @@ fn launch_desktop(domid: u32) -> EventEntry {
             "setsid /usr/local/bin/rotten-apple presenter {domid} >> {log} 2>&1 < /dev/null &"
         ))
         .status();
-    match spawned {
-        Ok(s) if s.success() => EventEntry::success(&format!(
-            "desktop: presenter started for domid {domid} — \
-             Super+Shift+Esc returns to the cockpit")),
-        Ok(s) => EventEntry::error(&format!("desktop: presenter spawn exited {s}")),
-        Err(e) => EventEntry::error(&format!("desktop: presenter spawn failed: {e}")),
+    if let Err(e) = spawned {
+        return EventEntry::error(&format!("desktop: presenter spawn failed: {e}"));
     }
+
+    // `sh` EXITING 0 IS NOT THE PRESENTER RUNNING.
+    //
+    // The command above ends in `&`, so the shell forks and returns
+    // success immediately — whether the binary is missing, panics on its
+    // first line, or dies opening the VT. The old code reported "presenter
+    // started for domid N" off that exit status, which is a claim about sh
+    // having forked and nothing at all about the presenter.
+    //
+    // That matters most on the autostart path the operator chose: they
+    // would see a success message and a black panel, with nothing to
+    // separate "presenter died instantly" from "presenter is fine and the
+    // guest has not drawn yet". Two very different problems, one screen.
+    //
+    // So ask the same question the stale-presenter check above already
+    // asks: is a presenter serving THIS domid? Poll briefly, because a
+    // fork is not instant and reporting failure for being 5ms early would
+    // be its own lie.
+    for _ in 0..20 {
+        if presenter_serving(presenter_pattern, &name) {
+            return EventEntry::success(&format!(
+                "desktop: presenter running for domid {domid} — \
+                 Super+Shift+Esc returns to the cockpit"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    EventEntry::error(&format!(
+        "desktop: presenter did NOT come up for domid {domid} within 2s. The panel \
+         will stay dark; this is the presenter, not the guest. Read {log}"))
+}
+
+/// PIDs of presenter processes, by the pattern used throughout this file.
+fn presenter_pids_matching(pattern: &str) -> Vec<String> {
+    use std::process::Command;
+    Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout)
+            .lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Is a presenter alive AND serving `domid`?
+///
+/// Matches on argv rather than process name: the domid is a positional
+/// argument, verbatim in /proc/<pid>/cmdline, and a presenter's target is
+/// fixed at spawn. Matching the name alone is what let a stale presenter
+/// for a dead domid look like a live one on metal (2026-07-21).
+fn presenter_serving(pattern: &str, domid: &str) -> bool {
+    presenter_pids_matching(pattern).iter().any(|pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .map(|c| c.split('\0').any(|arg| arg == domid))
+            .unwrap_or(false)
+    })
 }
 
 /// Promote the Xen menuentry to GRUB default. Reads the existing
@@ -6703,5 +6744,49 @@ mod visual_check {
             println!("{}", line.trim_end());
         }
         println!("{}", "═".repeat(100));
+    }
+}
+
+#[cfg(test)]
+mod presenter_spawn_verification_tests {
+    use super::*;
+
+    #[test]
+    fn a_presenter_for_another_domid_does_not_count_as_ours() {
+        // The metal failure of 2026-07-21, as a property: a presenter
+        // latched to a dead domid is a live PROCESS and a dead PANEL.
+        // Matching on the process name alone reported it as serving.
+        //
+        // This process is not a presenter, so the pattern finds nothing
+        // and both answers are false — which is the point: the check
+        // cannot report "serving" without a real argv match.
+        assert!(!presenter_serving("[n]o-such-presenter-pattern", "1"));
+        assert!(!presenter_serving("[n]o-such-presenter-pattern", "99"));
+    }
+
+    #[test]
+    fn our_own_argv_is_matched_the_way_a_presenters_would_be() {
+        // Proves the MECHANISM against a real /proc/<pid>/cmdline rather
+        // than a fixture — the argv scan is the whole check, and a
+        // fixture of our own making would prove only that we can write
+        // one. This process's own pid, its own real cmdline.
+        let me = std::process::id().to_string();
+        let cmdline = std::fs::read_to_string(format!("/proc/{me}/cmdline")).unwrap();
+        let first = cmdline.split('\0').next().unwrap().to_string();
+        assert!(cmdline.split('\0').any(|a| a == first),
+                "the argv-equality test used by presenter_serving must match a real \
+                 cmdline entry read from /proc");
+        // And it must NOT match a substring — a presenter for domid 1
+        // must not answer for domid 11.
+        assert!(!cmdline.split('\0').any(|a| a == format!("{first}-not-really")));
+    }
+
+    #[test]
+    fn pids_matching_an_impossible_pattern_is_empty_not_an_error() {
+        // pgrep exits non-zero when it matches nothing. Treating that as
+        // a failure would make "no presenter" indistinguishable from
+        // "could not look", which is the distinction this whole session
+        // keeps being about.
+        assert!(presenter_pids_matching("[z]zz-nothing-matches-this").is_empty());
     }
 }

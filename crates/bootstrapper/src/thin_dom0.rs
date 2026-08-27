@@ -617,6 +617,31 @@ impl ThinDom0Plan {
         eprintln!("    GRUB entry:       {:?}", self.grub_entry_name);
         eprintln!();
 
+        // Step -1: PRESERVE BEFORE ANYTHING WRITES.
+        //
+        // ORDERING IS THE ENTIRE MECHANISM. This first sat next to the
+        // kernel copy, which reads later than it looks: the rootfs build
+        // (step 1) packs STRAIGHT ONTO /boot/rotten-apple/thin-dom0.cpio.gz,
+        // so by the time a step-2 preserve ran, the old image was already
+        // gone and it would have copied the NEW one aside — reporting
+        // success while destroying exactly what it exists to protect. A
+        // preservation that runs after the overwrite is worse than none,
+        // because it claims a safety it does not provide. Caught in the
+        // dry-run output before it ever ran for real.
+        if let Some(dir) = self.kernel_path.parent() {
+            match preserve_staged_assets(dir, self.dry_run)? {
+                Preserved::NothingStaged =>
+                    eprintln!("    [preserve] nothing staged yet — first lift"),
+                // RESTORABLE, not bootable: the boot path reads the ESP
+                // and these are kept in /boot/rotten-apple, so falling
+                // back means copying them over the ESP's copies first.
+                Preserved::Kept(paths) => eprintln!(
+                    "    [preserve] {} fallback asset(s) kept BEFORE any write. To fall \
+                     back: copy them over /boot/efi/EFI/xen/{{vmlinuz,initrd.cpio.gz}} — \
+                     RESTORABLE, not directly bootable.", paths.len()),
+            }
+        }
+
         // Step 0: ensure the rootfs builder's tools are installed. The
         // user wants "ready to reboot" — no surprise dependency walls
         // mid-install. apt-get install is idempotent and quiet.
@@ -736,25 +761,9 @@ impl ThinDom0Plan {
         build_rootfs(&spec, self.dry_run).map_err(|e| ThinDom0Error::PreFlight(
             format!("build rootfs: {e}")))?;
 
-        // Step 2: copy host kernel — but PRESERVE what is staged first.
-        // A rebuild is right; destroying the fallback with it is a
-        // separate act nobody chose. See preserve_staged_assets.
-        if let Some(dir) = self.kernel_path.parent() {
-            match preserve_staged_assets(dir, self.dry_run)? {
-                Preserved::NothingStaged =>
-                    eprintln!("    [preserve] nothing staged yet — first lift"),
-                // RESTORABLE, not bootable. The boot path loads from the
-                // ESP, and these are kept in /boot/rotten-apple — so
-                // falling back means copying them over the ESP's copies
-                // first. Saying "still bootable" would be an overclaim
-                // the operator only discovers while trying to recover.
-                Preserved::Kept(paths) => eprintln!(
-                    "    [preserve] {} fallback asset(s) kept. To fall back: copy them \
-                     over /boot/efi/EFI/xen/{{vmlinuz,initrd.cpio.gz}} — they are \
-                     RESTORABLE, not directly bootable, because the boot path reads the \
-                     ESP.", paths.len()),
-            }
-        }
+        // Step 2: copy host kernel. Preservation already ran BEFORE the
+        // rootfs build — see the comment there for why the ordering is
+        // the whole point.
         copy_kernel(&self.kernel_source, &self.kernel_path, self.dry_run)?;
 
         // Step 2.5: native-EFI boot path — stage xen.efi + kernel +
@@ -3677,6 +3686,37 @@ mod preserve_staged_tests {
         std::fs::write(d.path().join("vmlinuz"), b"not a bzImage").unwrap();
         preserve_staged_assets(d.path(), false).unwrap();
         assert!(d.path().join("vmlinuz.unknown-release").exists());
+    }
+
+    #[test]
+    fn preserving_a_cpio_that_was_already_overwritten_keeps_the_wrong_bytes() {
+        // THE ORDERING BUG, pinned as a property rather than a comment.
+        //
+        // The rootfs build packs STRAIGHT ONTO thin-dom0.cpio.gz. My first
+        // version ran the preserve next to the kernel copy, which is AFTER
+        // that pack — so it copied the NEW image aside and reported
+        // success while the old one was already gone. A preservation that
+        // runs after the overwrite is worse than none: it claims a safety
+        // it does not provide.
+        //
+        // This test does not exercise `execute` (that needs root and a
+        // mirror); it demonstrates the property that makes the ordering
+        // load-bearing — preserve reads whatever is on disk AT THE TIME.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vmlinuz"), fake_bzimage("7.0.0-27-generic")).unwrap();
+        std::fs::write(d.path().join("thin-dom0.cpio.gz"), b"THE OLD IMAGE").unwrap();
+
+        // Simulate the build having already run: the file is now the new one.
+        std::fs::write(d.path().join("thin-dom0.cpio.gz"), b"the new image").unwrap();
+        preserve_staged_assets(d.path(), false).unwrap();
+
+        let kept = std::fs::read(
+            d.path().join("thin-dom0.cpio.gz.7.0.0-27-generic")).unwrap();
+        assert_eq!(kept, b"the new image",
+                   "preserve copies what is on disk NOW — which is exactly why it must \
+                    run before the build, not after it");
+        assert_ne!(kept, b"THE OLD IMAGE",
+                   "and this is what is lost when the ordering is wrong");
     }
 
     #[test]

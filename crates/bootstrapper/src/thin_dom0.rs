@@ -736,7 +736,25 @@ impl ThinDom0Plan {
         build_rootfs(&spec, self.dry_run).map_err(|e| ThinDom0Error::PreFlight(
             format!("build rootfs: {e}")))?;
 
-        // Step 2: copy host kernel.
+        // Step 2: copy host kernel — but PRESERVE what is staged first.
+        // A rebuild is right; destroying the fallback with it is a
+        // separate act nobody chose. See preserve_staged_assets.
+        if let Some(dir) = self.kernel_path.parent() {
+            match preserve_staged_assets(dir, self.dry_run)? {
+                Preserved::NothingStaged =>
+                    eprintln!("    [preserve] nothing staged yet — first lift"),
+                // RESTORABLE, not bootable. The boot path loads from the
+                // ESP, and these are kept in /boot/rotten-apple — so
+                // falling back means copying them over the ESP's copies
+                // first. Saying "still bootable" would be an overclaim
+                // the operator only discovers while trying to recover.
+                Preserved::Kept(paths) => eprintln!(
+                    "    [preserve] {} fallback asset(s) kept. To fall back: copy them \
+                     over /boot/efi/EFI/xen/{{vmlinuz,initrd.cpio.gz}} — they are \
+                     RESTORABLE, not directly bootable, because the boot path reads the \
+                     ESP.", paths.len()),
+            }
+        }
         copy_kernel(&self.kernel_source, &self.kernel_path, self.dry_run)?;
 
         // Step 2.5: native-EFI boot path — stage xen.efi + kernel +
@@ -877,6 +895,85 @@ impl ThinDom0Plan {
         eprintln!("    Recovery: pick 'Ubuntu' (no Xen) at GRUB to return to stock.");
         Ok(())
     }
+}
+
+/// What preserving the currently-staged dom0 assets did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preserved {
+    /// Nothing was staged yet — a first lift. Nothing to lose.
+    NothingStaged,
+    /// The existing assets were copied aside under these paths.
+    Kept(Vec<PathBuf>),
+}
+
+/// The suffix a staged asset is preserved under: the kernel RELEASE it
+/// belongs to, e.g. `7.0.0-27-generic`.
+///
+/// Self-describing on purpose. A numbered generation (`.1`, `.2`) tells a
+/// successor nothing about what it is holding, and the whole reason these
+/// files matter is that apt has already deleted the kernel they came from
+/// — the name is the last record of which one.
+pub fn preserve_suffix_for(vmlinuz: &Path) -> String {
+    std::fs::read(vmlinuz).ok()
+        .and_then(|b| crate::kernel_drift::bzimage_release(&b).ok())
+        .unwrap_or_else(|| "unknown-release".to_string())
+}
+
+/// Copy the currently-staged dom0 kernel and initrd aside BEFORE a lift
+/// overwrites them.
+///
+/// WHY THIS EXISTS. `copy_kernel` was a plain `fs::copy` onto
+/// /boot/rotten-apple/vmlinuz, and the rootfs builder writes straight
+/// over thin-dom0.cpio.gz. So a re-lift silently destroyed BOTH the only
+/// image that has ever booted this machine and — measured — the only
+/// surviving copy of its kernel: /boot has vmlinuz-7.0.0-29 and -30, and
+/// apt has already garbage-collected vmlinuz-7.0.0-27-generic. The staged
+/// copy is the last one in existence (task #35, finding 9ff89ac1).
+///
+/// A fresh build is the RIGHT move — it is the only way today's fixes
+/// reach a boot — but "rebuild" and "destroy the fallback" are separable,
+/// and only one of them was ever chosen.
+///
+/// Returns Err rather than warning when preservation fails: the caller is
+/// about to overwrite, and a failure here means the overwrite is
+/// irreversible. That is a refusal, not a note.
+pub fn preserve_staged_assets(dir: &Path, dry_run: bool) -> Result<Preserved> {
+    let vmlinuz = dir.join("vmlinuz");
+    let cpio = dir.join("thin-dom0.cpio.gz");
+    let present: Vec<&Path> = [vmlinuz.as_path(), cpio.as_path()]
+        .into_iter().filter(|p| p.exists()).collect();
+    if present.is_empty() {
+        return Ok(Preserved::NothingStaged);
+    }
+    let suffix = preserve_suffix_for(&vmlinuz);
+    let mut kept = Vec::new();
+    for src in present {
+        let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
+        let dst = dir.join(format!("{name}.{suffix}"));
+        if dst.exists() {
+            // Already preserved for this release — do NOT overwrite it
+            // with whatever is staged now. The older copy is the one that
+            // has survived longest, and clobbering it here would defeat
+            // the entire purpose on the second lift.
+            eprintln!("    [preserve] {} already exists — keeping the older copy",
+                      dst.display());
+            kept.push(dst);
+            continue;
+        }
+        if dry_run {
+            eprintln!("    [preserve] would keep {} -> {}", src.display(), dst.display());
+            kept.push(dst);
+            continue;
+        }
+        std::fs::copy(src, &dst).map_err(|e| ThinDom0Error::PreFlight(format!(
+            "REFUSING THE LIFT: could not preserve {} -> {}: {e}. The staged dom0 is \
+             about to be overwritten, and for the kernel that is irreversible — apt has \
+             already deleted the vmlinuz it came from. Free space or fix permissions \
+             first.", src.display(), dst.display())))?;
+        eprintln!("    [preserve] kept {} -> {}", src.display(), dst.display());
+        kept.push(dst);
+    }
+    Ok(Preserved::Kept(kept))
 }
 
 fn copy_kernel(src: &Path, dst: &Path, dry_run: bool) -> Result<()> {
@@ -3500,5 +3597,98 @@ mod cross_profile_claim_tests {
         assert_eq!(guest_claimed_pci_bdfs_excluding(&ps, None, &[]),
                    vec!["0000:03:00.0".to_string()],
                    "same guest named twice is not two claimants");
+    }
+}
+
+#[cfg(test)]
+mod preserve_staged_tests {
+    use super::*;
+
+    /// A minimal bzImage header carrying `release` where the kernel puts
+    /// its version string, so preserve naming can be tested without a
+    /// 17 MB kernel.
+    fn fake_bzimage(release: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        b[0x1fe] = 0x55; b[0x1ff] = 0xaa;
+        b[0x202..0x206].copy_from_slice(b"HdrS");
+        let off: u16 = 0x400 - 0x200;
+        b[0x20e..0x210].copy_from_slice(&off.to_le_bytes());
+        b[0x400..0x400 + release.len()].copy_from_slice(release.as_bytes());
+        b
+    }
+
+    #[test]
+    fn a_first_lift_has_nothing_to_preserve() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(preserve_staged_assets(d.path(), false).unwrap(),
+                   Preserved::NothingStaged);
+    }
+
+    #[test]
+    fn the_staged_kernel_and_initrd_are_kept_under_their_release() {
+        // THE DEFECT THIS CLOSES: copy_kernel was a plain fs::copy and the
+        // rootfs builder writes straight over the cpio, so a re-lift
+        // destroyed the only image that has ever booted this machine AND
+        // the last surviving copy of its kernel — apt garbage-collected
+        // vmlinuz-7.0.0-27-generic long ago.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vmlinuz"), fake_bzimage("7.0.0-27-generic")).unwrap();
+        std::fs::write(d.path().join("thin-dom0.cpio.gz"), b"old image").unwrap();
+
+        let kept = match preserve_staged_assets(d.path(), false).unwrap() {
+            Preserved::Kept(k) => k,
+            other => panic!("expected Kept, got {other:?}"),
+        };
+        assert_eq!(kept.len(), 2);
+        // Named for what they ARE, not a generation number — the name is
+        // the last record of which kernel they belong to.
+        assert!(d.path().join("vmlinuz.7.0.0-27-generic").exists());
+        assert!(d.path().join("thin-dom0.cpio.gz.7.0.0-27-generic").exists());
+        assert_eq!(std::fs::read(d.path().join("thin-dom0.cpio.gz.7.0.0-27-generic"))
+                       .unwrap(), b"old image");
+        // The originals are untouched — this preserves, it does not move.
+        assert!(d.path().join("vmlinuz").exists());
+    }
+
+    #[test]
+    fn a_second_lift_does_not_clobber_the_older_copy() {
+        // The subtle one. On the second re-lift the staged assets are
+        // whatever the FIRST re-lift wrote — newer, and not the ones worth
+        // keeping. Overwriting the existing preserve with them would
+        // defeat the whole mechanism on exactly the run where it matters.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vmlinuz"), fake_bzimage("7.0.0-27-generic")).unwrap();
+        std::fs::write(d.path().join("thin-dom0.cpio.gz"), b"NEWER image").unwrap();
+        std::fs::write(d.path().join("thin-dom0.cpio.gz.7.0.0-27-generic"),
+                       b"the original").unwrap();
+
+        preserve_staged_assets(d.path(), false).unwrap();
+        assert_eq!(std::fs::read(d.path().join("thin-dom0.cpio.gz.7.0.0-27-generic"))
+                       .unwrap(), b"the original",
+                   "the older preserved copy must survive a later lift");
+    }
+
+    #[test]
+    fn an_unreadable_kernel_still_preserves_under_a_named_suffix() {
+        // Never silently skip. A vmlinuz we cannot parse is still the only
+        // copy of something; it gets kept under a suffix that says so
+        // rather than being dropped for lack of a version string.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vmlinuz"), b"not a bzImage").unwrap();
+        preserve_staged_assets(d.path(), false).unwrap();
+        assert!(d.path().join("vmlinuz.unknown-release").exists());
+    }
+
+    #[test]
+    fn a_dry_run_reports_without_writing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vmlinuz"), fake_bzimage("7.0.0-27-generic")).unwrap();
+        let kept = match preserve_staged_assets(d.path(), true).unwrap() {
+            Preserved::Kept(k) => k,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(kept.len(), 1);
+        assert!(!d.path().join("vmlinuz.7.0.0-27-generic").exists(),
+                "a dry run must not write");
     }
 }

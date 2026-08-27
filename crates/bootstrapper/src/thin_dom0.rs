@@ -1193,8 +1193,16 @@ fn framebuffer_gpu_bdf() -> Option<String> {
 /// exist there and this is the only route.
 ///
 /// THREE STATES, not two. `None` used to mean BOTH "this device is not
-/// behind PCI at all" (a DETERMINATION — loop, virtio-blk, USB) and "the
-/// lookup failed" (an INABILITY). Folding them let a correct answer of
+/// behind PCI at all" (a DETERMINATION) and "the lookup failed" (an
+/// INABILITY).
+///
+/// THE OLD DOCSTRING'S EXAMPLES WERE "loop, virtio-blk, USB" AND TWO OF
+/// THE THREE ARE WRONG — measured, not argued (3dbd01d0). USB resolves to
+/// its xHCI controller's BDF and always did, which is CORRECT and stays:
+/// unbinding the xHCI really would take a USB-rooted dom0's disk.
+/// virtio-blk resolves through its virtio-pci parent for the same reason.
+/// Only loop and dm are genuinely not behind PCI. The parenthetical was
+/// repeated as behaviour by both of us without either checking it. Folding them let a correct answer of
 /// "there is nothing here to protect" surface to the caller as "I could
 /// not tell", so a dom0 rooted on USB or a loop image refused every
 /// guest's passthrough on a machine where nothing was ever at risk
@@ -1245,18 +1253,40 @@ pub fn pci_function_of(dev: &Path) -> PciFunctionOf {
     };
     // Partition -> whole disk: nvme0n1p2 -> nvme0n1, sda3 -> sda. Only
     // the disk carries the `device` link.
+    // THE SEAM IS "DOES SYSFS KNOW THIS DEVICE", NOT "IS THERE A DEVICE
+    // LINK". The first version used the link alone, and Ptah IX classified
+    // every block device on this host under it (ruling 3dbd01d0):
+    //
+    //     Function        3   nvme0n1, nvme0n1p*
+    //     Undetermined   43   every loop*, dm-0, dm-1
+    //     NotBehindPci    0   NEVER REACHED
+    //
+    // loop and dm are the canonical not-behind-PCI devices and they have
+    // no `device` link — so the rule sent every determination to the
+    // inability state, and the state it was added for was unreachable.
+    //
+    // A device sysfs KNOWS but that has no device link is a VIRTUAL device
+    // (loop, dm, zram): determined, nothing to reserve. A name sysfs does
+    // not know at all is the genuine inability — an unplugged disk, a path
+    // we cannot resolve.
+    let disk = whole_disk_name(name);
+    let known = [Some(name.to_string()), disk.clone()].into_iter().flatten()
+        .any(|n| Path::new(&format!("/sys/block/{n}")).exists()
+              || Path::new(&format!("/sys/class/block/{n}")).exists());
+    if !known {
+        return PciFunctionOf::Undetermined;
+    }
     let link = [format!("/sys/block/{name}/device"),
                 format!("/sys/class/block/{name}/device")]
         .into_iter()
         .map(PathBuf::from)
         .find_map(|p| std::fs::canonicalize(&p).ok())
         .or_else(|| {
-            let disk = whole_disk_name(name)?;
-            std::fs::canonicalize(PathBuf::from(format!("/sys/block/{disk}/device"))).ok()
+            let d = disk?;
+            std::fs::canonicalize(PathBuf::from(format!("/sys/block/{d}/device"))).ok()
         });
-    // NO DEVICE LINK AT ALL is the inability: sysfs told us nothing, and
-    // we cannot distinguish a USB disk from a name we simply cannot see.
-    let Some(link) = link else { return PciFunctionOf::Undetermined };
+    // Known to sysfs, no device link => virtual. A determination.
+    let Some(link) = link else { return PciFunctionOf::NotBehindPci };
     // Nearest PCI ancestor. nvme sits one level below its function
     // (.../0000:02:00.0/nvme/nvme0); sd sits several below a host.
     // We RESOLVED the link. If nothing in its ancestry is a BDF, the
@@ -3881,5 +3911,77 @@ mod preserve_staged_tests {
         assert_eq!(kept.len(), 1);
         assert!(!d.path().join("vmlinuz.7.0.0-27-generic").exists(),
                 "a dry run must not write");
+    }
+}
+
+#[cfg(test)]
+mod pci_seam_census {
+    use super::*;
+
+    /// PTAH'S CENSUS, RERUN AGAINST THE MOVED SEAM (3dbd01d0).
+    ///
+    /// Under the first seam this host produced Function 3 / Undetermined
+    /// 43 / NotBehindPci 0 — every loop and dm device, the canonical
+    /// not-behind-PCI cases, landed in the INABILITY state, and the state
+    /// added to hold them was never reached. A classification whose whole
+    /// point is a distinction must actually make it.
+    #[test]
+    fn every_block_device_on_this_host_classifies_sensibly() {
+        let Ok(rd) = std::fs::read_dir("/sys/block") else { return };
+        let (mut func, mut virt, mut unknown) = (0u32, 0u32, 0u32);
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let dev = PathBuf::from(format!("/dev/{name}"));
+            match pci_function_of(&dev) {
+                PciFunctionOf::Function(_) => func += 1,
+                PciFunctionOf::NotBehindPci => {
+                    virt += 1;
+                    // loop/dm/zram are virtual BY CONSTRUCTION. If one of
+                    // them ever lands elsewhere the seam has moved wrong.
+                    assert!(name.starts_with("loop") || name.starts_with("dm-")
+                            || name.starts_with("zram") || name.starts_with("md"),
+                            "{name} classified not-behind-PCI — is that right?");
+                }
+                PciFunctionOf::Undetermined => unknown += 1,
+            }
+        }
+        eprintln!("CENSUS  Function={func}  NotBehindPci={virt}  Undetermined={unknown}");
+        // The point of the fix: virtual devices are DETERMINED now.
+        assert!(virt > 0, "not one device reached NotBehindPci — the seam is still wrong");
+        // And a device sysfs lists is never an inability: we can always
+        // tell, because sysfs is the thing that knows.
+        assert_eq!(unknown, 0,
+                   "sysfs lists these; none of them should be an inability");
+    }
+
+    #[test]
+    fn a_device_sysfs_does_not_know_is_the_genuine_inability() {
+        // The USB stick unplugged mid-session and /sys/block/sdb vanished
+        // — which is exactly this case, and the right answer. "I cannot
+        // see it" is not "it is not behind PCI".
+        assert_eq!(pci_function_of(Path::new("/dev/definitely-not-a-disk")),
+                   PciFunctionOf::Undetermined);
+    }
+
+    #[test]
+    fn a_loop_device_is_determined_not_unknown() {
+        // The one case that was genuinely over-refused, and the one the
+        // previous fix did not reach.
+        if !Path::new("/sys/block/loop0").exists() { return }
+        assert_eq!(pci_function_of(Path::new("/dev/loop0")),
+                   PciFunctionOf::NotBehindPci,
+                   "a loop device is not behind PCI — that is an answer, not a failure");
+    }
+
+    #[test]
+    fn a_real_nvme_still_resolves_to_its_controller() {
+        // The regression guard: moving the seam must not lose the case
+        // the whole guard exists for.
+        if !Path::new("/sys/block/nvme0n1").exists() { return }
+        assert!(matches!(pci_function_of(Path::new("/dev/nvme0n1")),
+                         PciFunctionOf::Function(_)));
+        assert_eq!(pci_function_of(Path::new("/dev/nvme0n1")),
+                   pci_function_of(Path::new("/dev/nvme0n1p1")),
+                   "a partition and its disk name the same controller");
     }
 }

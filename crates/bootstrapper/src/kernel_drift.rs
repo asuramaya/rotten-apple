@@ -258,17 +258,51 @@ mod tests {
     #[test]
     fn agrees_with_file_on_this_hosts_staged_kernel() {
         let p = Path::new("/boot/efi/EFI/xen/vmlinuz");
-        let Ok(bytes) = std::fs::read(p) else { return };   // absent, or 0600
-        let Ok(ours) = bzimage_release(&bytes) else { return };
 
-        let Ok(out) = std::process::Command::new("file").arg("-b").arg(p).output()
-        else { return };
-        if !out.status.success() { return }
+        // FOUR OF THE FIVE EXITS BELOW MEAN "THE ORACLE IS UNAVAILABLE"
+        // AND ARE LEGITIMATE SKIPS. ONE MEANS "THE CODE UNDER TEST FAILED"
+        // AND MUST NOT BE (Ptah IX, 3dbd01d0).
+        //
+        // The synthetic tests prove the parser handles OUR FIXTURE. This
+        // one exists to prove it handles a REAL bzImage — the single thing
+        // a fixture cannot establish. So a parse failure HERE is the exact
+        // outcome the test was written to catch, and returning on it made
+        // the oracle green for the one reason it exists.
+        //
+        // That is the other half of the defect this test already had: the
+        // first version hardcoded the answer and could not see the machine
+        // move; the second could not see the parser break. Both are an
+        // oracle consulting nothing.
+        //
+        // Rust has no skipped state, so an unavailable oracle and a
+        // passing one look identical from the outside — which is how five
+        // exits went unnoticed. Each says so on the way out.
+        let Ok(bytes) = std::fs::read(p) else {
+            eprintln!("SKIP oracle: {} unreadable (absent, or 0600 root)", p.display());
+            return;
+        };
+        let ours = bzimage_release(&bytes).unwrap_or_else(|e| panic!(
+            "PARSER FAILED ON A REAL KERNEL: bzimage_release({}) -> {e}. This is the \
+             one failure this test exists to catch; a fixture cannot establish it.",
+            p.display()));
+
+        let Ok(out) = std::process::Command::new("file").arg("-b").arg(p).output() else {
+            eprintln!("SKIP oracle: `file` not spawnable");
+            return;
+        };
+        if !out.status.success() {
+            eprintln!("SKIP oracle: `file` exited {}", out.status);
+            return;
+        }
         let said = String::from_utf8_lossy(&out.stdout);
         // `file` prints "... version 7.0.0-29-generic (buildd@...) ..."
         let Some(theirs) = said.split_whitespace()
             .skip_while(|w| *w != "version").nth(1)
-        else { return };
+        else {
+            eprintln!("SKIP oracle: no \"version\" token in `file` output: {}", said.trim());
+            return;
+        };
+        eprintln!("ORACLE: parser {ours:?} vs file {theirs:?}");
 
         assert_eq!(ours, theirs,
                    "our reader and `file` disagree on {}: we say {ours:?}, \

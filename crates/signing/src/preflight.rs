@@ -97,6 +97,18 @@ pub fn our_boot_entry_ids(efibootmgr_output: &str, marker: &str) -> Vec<String> 
 /// Deliberately NOT a glob: these are named because losing any one of them
 /// is what "cannot boot Ubuntu" actually means, and a glob would silently
 /// start covering something else when the layout changes.
+///
+/// THE `EFI/BOOT/*` ENTRIES ARE NOT A SECOND ROUTE, and it is worth being
+/// exact because the earlier wording implied they were. Measured here:
+/// `EFI/BOOT/BOOTX64.EFI` is BYTE-IDENTICAL to `EFI/ubuntu/shimx64.efi`,
+/// and there is no `grubx64.efi` beside it — so it is the firmware's
+/// removable-media REPAIR path for a lost NVRAM entry, and it still ends
+/// up loading `EFI/ubuntu/grubx64.efi`. Every rollback terminates at the
+/// same file (ruling b36ed9b6).
+///
+/// So the internal disk offers ONE boot route reachable two ways, not two
+/// routes. The genuine second layer is external rescue media — which is
+/// why `rescue_media_verdict` exists and why its absence is a warning.
 pub const UBUNTU_BOOT_FILES: &[&str] = &[
     "EFI/ubuntu/shimx64.efi",
     "EFI/ubuntu/grubx64.efi",
@@ -194,8 +206,10 @@ pub fn ubuntu_files_verdict(esp: &Path) -> Vec<Finding> {
             _ if critical => missing_critical.push(*rel),
             _ => out.push(Finding {
                 severity: Severity::Warn,
-                line: format!("{rel} absent or empty — not fatal on its own, but it is one \
-                               fewer way back."),
+                line: format!("{rel} absent or empty. NOT a lost boot route — the \
+                               EFI/BOOT/* files are a repair path for a forgotten NVRAM \
+                               entry and still load EFI/ubuntu/grubx64.efi. What is lost \
+                               is a way to REACH the one route, not the route."),
             }),
         }
     }
@@ -505,4 +519,50 @@ pub fn wipe_would_destroy_rescue_capability(d: &RemovableDevice) -> Option<Strin
          damaged ESP.",
         d.name,
         if d.has_writable_space() { " AND already has writable space" } else { "" }))
+}
+
+#[cfg(test)]
+mod one_route_two_doors_tests {
+    use super::*;
+
+    #[test]
+    fn the_fallback_path_is_a_door_not_a_route() {
+        // MEASURED on this machine, and it corrects an implication in
+        // this module's own earlier wording (ruling b36ed9b6):
+        //   cmp EFI/BOOT/BOOTX64.EFI EFI/ubuntu/shimx64.efi -> identical
+        //   ls EFI/BOOT/                                    -> no grubx64.efi
+        // So the fallback is shim by another name and still loads
+        // EFI/ubuntu/grubx64.efi. One route, two doors.
+        //
+        // Asserted as a property of the LIST rather than of the disk: both
+        // spellings of shim are tracked, because losing either loses a
+        // door, and grubx64.efi is tracked once because there is only one.
+        let shims: Vec<_> = UBUNTU_BOOT_FILES.iter()
+            .filter(|f| f.ends_with("shimx64.efi") || f.ends_with("BOOTX64.EFI"))
+            .collect();
+        assert_eq!(shims.len(), 2, "both doors must be tracked: {shims:?}");
+        let grubs: Vec<_> = UBUNTU_BOOT_FILES.iter()
+            .filter(|f| f.ends_with("grubx64.efi"))
+            .collect();
+        assert_eq!(grubs.len(), 1,
+                   "there is exactly ONE grub and every route ends at it: {grubs:?}");
+    }
+
+    #[test]
+    fn losing_a_door_is_a_warning_and_losing_the_route_is_not() {
+        // shim and grub are critical; the EFI/BOOT copies are not, because
+        // their absence costs a way to REACH the route rather than the
+        // route. That asymmetry is the whole point of the split.
+        let d = tempfile::tempdir().unwrap();
+        for rel in ["EFI/ubuntu/shimx64.efi", "EFI/ubuntu/grubx64.efi"] {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        // EFI/BOOT/* deliberately absent.
+        let v = ubuntu_files_verdict(d.path());
+        assert!(v.iter().all(|f| f.severity != Severity::Refuse),
+                "a missing repair door must not read as a broken boot path: {v:?}");
+        assert!(v.iter().any(|f| f.severity == Severity::Warn));
+    }
 }

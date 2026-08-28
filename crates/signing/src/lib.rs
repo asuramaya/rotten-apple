@@ -98,6 +98,7 @@ pub mod authenticode;
 /// fatigue, built before any nag or apt hook precisely because those need
 /// permission and a surface and this needs neither.
 pub mod bootcheck;
+pub mod efisign;
 pub mod enroll;
 pub mod preflight;
 pub mod sign;

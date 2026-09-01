@@ -286,3 +286,32 @@ mod tests {
                    (raw {} -> logical {})", original.len(), signed_len);
     }
 }
+
+#[cfg(test)]
+mod hardware_signature_check {
+    use super::*;
+    use crate::authenticode::{signature_state, SignatureState, provenance_state, Provenance};
+
+    /// Checks a HARDWARE-signed xen.efi if one has been staged by the
+    /// operator's signing run. Skips otherwise, so it is inert in CI.
+    #[test]
+    fn a_hardware_signature_reads_as_signed_and_current() {
+        let dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".claude/jobs/c352e732/tmp/sign");
+        let (unsigned, signed) = (dir.join("xen.efi"), dir.join("xen.signed.efi"));
+        if !signed.exists() {
+            eprintln!("SKIP: no hardware-signed artifact staged");
+            return;
+        }
+        assert_eq!(signature_state(&unsigned), SignatureState::Unsigned,
+                   "the source copy must be unsigned");
+        assert_eq!(signature_state(&signed), SignatureState::Signed,
+                   "our detector must see the YubiKey's signature");
+        match provenance_state(&signed, &unsigned) {
+            Provenance::Current =>
+                eprintln!("HARDWARE CHECK: signed-vs-unsigned = Current"),
+            other => panic!("provenance said {other:?} — check-boot would call a \
+                             correctly hardware-signed hypervisor tampered"),
+        }
+    }
+}

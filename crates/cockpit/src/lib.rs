@@ -889,6 +889,17 @@ fn run_active(
         if Instant::now() >= state.staging_next_pass {
             let pass = staging_panel::auto_pass(&mut state.staging_attempted);
             state.staging_next_pass = Instant::now() + STAGING_PASS_INTERVAL;
+            // `notes` is what auto_pass calls "log-worthy" — AUTHORIZED and
+            // REFUSED lines, one per candidate that actually moved. It was
+            // populated and never read, so neither ever reached staging.log,
+            // and the sim's `no-unauthorized-promote` check (grep AUTHORIZED,
+            // fail if found) could not fire on any input: a SAFETY assertion
+            // that was vacuously green rather than red. Green is worse —
+            // nobody investigates the expected colour. Event-only by
+            // construction, so this cannot become the next unrotated log.
+            for note in &pass.notes {
+                staging_panel::log_line(note);
+            }
             if let Some(id) = &pass.promoted {
                 state.staging_promoted_banner = Some(id.clone());
                 state.toast = Some((Instant::now(),

@@ -703,12 +703,11 @@ if [[ $expect_staging -eq 1 ]]; then
         fi
     }
 
-    # /init bound the outbox image to its fixed loop device. The init log's
-    # home moves (scratch → state volume) across the boot, so grep the
-    # serial transcript AND every extracted log. `|| rc=$?` for errexit.
-    rc=0
-    grep -qs 'outbox bound' "$serial_log" "$workdir"/logs/* || rc=$?
-    staging_check outbox-loop-bound "$rc"
+    # RETIRED: outbox-loop-bound. It grepped 'outbox bound', emitted only by
+    # the /init losetup block that B1 (d8a928d) deleted along with the whole
+    # outbox transport — the push is ssh now. Asserting a mechanism that no
+    # longer exists is not a check, it is a permanently-red light that trains
+    # readers to ignore the section (thread e155e5f2).
 
     if [[ ! -r "$staging_log" ]]; then
         echo "STAGING-VERIFY: FAIL staging-log-present"
@@ -719,15 +718,27 @@ if [[ $expect_staging -eq 1 ]]; then
         grep -q 'startup scan:' "$staging_log" || rc=$?
         staging_check cockpit-startup-scan "$rc"
 
-        # The fixture's committed candidate was staged into pending —
-        # this line is only written after every asset hash verified.
+        # A candidate reached pending and auto_pass acted on it. Anchored on
+        # auto_pass's own per-candidate notes, which is what survived the
+        # outbox retirement; the old "outbox 'sim-candidate': staged" came
+        # from Staging::scan_outbox, deleted by B1.
         rc=0
-        grep -q "outbox 'sim-candidate': staged" "$staging_log" || rc=$?
-        staging_check fixture-candidate-staged "$rc"
+        grep -qE "^\[staging\] .+: (AUTHORIZED|REFUSED|already (live|promoted))" \
+            "$staging_log" || rc=$?
+        staging_check candidate-seen-by-auto-pass "$rc"
 
         # Nothing was promoted: the sim never authorizes (signature-gated,
         # operator-interactive). An AUTHORIZED line here means the gate
         # opened without a signature — the one thing that must not happen.
+        #
+        # THIS CHECK WAS VACUOUS UNTIL 2026-09-14. AUTHORIZED is produced into
+        # AutoPass.notes, and nothing read that field, so the string never
+        # reached staging.log and this grep could not match on ANY input — a
+        # safety assertion that was structurally incapable of failing. Fixed
+        # by routing notes through log_line at the cockpit call site. If that
+        # routing is ever removed, THIS CHECK SILENTLY GOES GREEN FOREVER, so
+        # the candidate-seen-by-auto-pass check above is deliberately its
+        # canary: it fails loudly if notes stop reaching the log.
         rc=0
         if grep -q 'AUTHORIZED' "$staging_log"; then rc=1; fi
         staging_check no-unauthorized-promote "$rc"

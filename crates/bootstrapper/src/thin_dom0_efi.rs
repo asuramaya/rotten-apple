@@ -194,17 +194,55 @@ pub fn nvram_has_current_entry(efibootmgr_output: &str) -> bool {
 /// contains no prefix of the normal one, but a future label might, and a
 /// substring hit would silently skip creating a real entry.
 pub fn nvram_has_entry(efibootmgr_output: &str, label: &str) -> bool {
-    efibootmgr_output.lines().any(|l| {
-        if !l.contains("\\EFI\\xen\\xen.efi") {
-            return false;
+    managed_entry_id(efibootmgr_output, label).is_some()
+}
+
+/// NVRAM labels the operator's SHIM-CHAINED entries carry on the real
+/// machine (measured: "rotten-apple Xen" and "rotten-apple Xen (recovery)",
+/// both at \EFI\xen\shimx64.efi). They differ from the labels this code
+/// creates, so a label-exact check alone would call them absent.
+const SHIM_ENTRY_LABEL: &str = "rotten-apple Xen";
+const SHIM_RECOVERY_LABEL: &str = "rotten-apple Xen (recovery)";
+
+/// `Boot####` id of the entry that satisfies managed `label`, if any.
+///
+/// Two shapes count as "present":
+/// * a direct entry at `\EFI\xen\xen.efi` carrying `label` exactly, or
+/// * a SHIM-CHAINED entry at `\EFI\xen\shimx64.efi` (Secure Boot: firmware
+///   cannot load xen.efi directly, ruling f88b7520; shim loads grubx64.efi),
+///   carrying `label` or the operator's own shim label for that role.
+///
+/// Paths compare case-insensitively (firmware/efibootmgr casing varies).
+/// A shim-chained entry must suppress creation of a direct xen.efi entry,
+/// which Secure Boot would refuse.
+pub fn managed_entry_id(efibootmgr_output: &str, label: &str) -> Option<String> {
+    let shim_label = if label == NVRAM_ENTRY_LABEL {
+        Some(SHIM_ENTRY_LABEL)
+    } else if label == NVRAM_RECOVERY_LABEL {
+        Some(SHIM_RECOVERY_LABEL)
+    } else {
+        None
+    };
+    for l in efibootmgr_output.lines() {
+        let lower = l.to_ascii_lowercase();
+        let direct = lower.contains("\\efi\\xen\\xen.efi");
+        let shim = lower.contains("\\efi\\xen\\shimx64.efi");
+        if !direct && !shim {
+            continue;
         }
         // "Boot0004* <label>\tHD(...)" — take the field before the tab.
-        l.strip_prefix("Boot")
-            .and_then(|rest| rest.get(4..))
-            .map(|tail| tail.trim_start_matches('*').trim_start())
-            .and_then(|tail| tail.split('\t').next())
-            .is_some_and(|name| name.trim() == label)
-    })
+        let Some(rest) = l.strip_prefix("Boot") else { continue };
+        let Some((id, tail)) = rest.split_at_checked(4) else { continue };
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) { continue; }
+        let tail = tail.trim_start_matches('*').trim_start();
+        let name = tail.split('\t').next().unwrap_or(tail).trim();
+        let ok = (direct && name == label)
+            || (shim && (name == label || shim_label == Some(name)));
+        if ok {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 /// Extract the BootOrder line's value ("0003,0000,...") so entry
@@ -260,84 +298,142 @@ const ESP_XEN_EFI_NAME: &str = "xen.efi";
 const ESP_KERNEL_NAME: &str = "vmlinuz";
 const ESP_INITRD_NAME: &str = "initrd.cpio.gz";
 const ESP_XEN_CFG_NAME: &str = "xen.cfg";
+/// Secure Boot shim chain. NOT staging assets (deliberately absent from
+/// `DOM0_CORE_ASSET_NAMES`): the lift only checks they exist and writes the
+/// grubx64.cfg twin of xen.cfg beside them.
+const ESP_SHIM_NAME: &str = "shimx64.efi";
+const ESP_SHIM_SECOND_STAGE_NAME: &str = "grubx64.efi";
+const ESP_SHIM_CFG_NAME: &str = "grubx64.cfg";
 
-/// Refuse to overwrite a SIGNED hypervisor with an UNSIGNED one.
+/// What `guard_signed_artifact` decided about xen.efi (and grubx64.efi).
+#[derive(Debug, PartialEq, Eq)]
+pub enum GuardOutcome {
+    /// Write the incoming hypervisor as before. `Some` carries the
+    /// --force-unsigned notice to print.
+    Proceed(Option<String>),
+    /// Existing xen.efi is SIGNED, incoming is UNSIGNED: keep the signed
+    /// hypervisor — write neither xen.efi nor grubx64.efi. The string is the
+    /// loud line to print.
+    RetainSigned(String),
+}
+
+/// Decide whether the incoming hypervisor may replace the one on the ESP.
 ///
-/// THE ONE GAP `rotten-apple check-boot` CANNOT CLOSE: that command only
-/// speaks when asked, and the failure it exists to prevent is precisely the
-/// case where nobody thinks to ask. This is that case. The lift is the ONLY
-/// writer of the ESP artifact, so this function is the single place where a
-/// working Secure Boot entry can be destroyed — and it is destroyed by a
-/// routine, deliberate act, not by an accident.
+/// THE FAILURE THIS EXISTS FOR: Ubuntu does not sign xen.efi, so an apt
+/// upgrade of the Xen package leaves an UNSIGNED /boot/xen-*.efi, and copying
+/// it over the operator-signed hypervisor silently turns a working Secure
+/// Boot entry into one firmware refuses (failure appears at the NEXT boot).
+/// The lift is the ONLY writer of that artifact, so this is the one place it
+/// can be prevented.
 ///
-/// ## Which states refuse, and why the asymmetry is deliberate
+/// ## States
 ///
-/// * existing SIGNED + incoming UNSIGNED → **REFUSE.** The detonation.
-/// * existing UNREADABLE → **REFUSE**, and the reason is stronger than the
-///   one first written here. The original justification was the
-///   reporter/writer split: declining a destructive act while blind differs
-///   from reporting a verdict while blind. That holds — the doctrine governs
-///   ASSERTIONS, not ACTIONS, and the costs are asymmetric (a wrong refusal
-///   costs one `--force-unsigned`; a wrong proceed costs a machine that will
-///   not boot). But it is the weaker of the two arguments, and leading with
-///   it makes this look like a principled-sounding exception.
-///
-///   THE REAL REASON (Ptah VIII): **on a machine where the lift is the only
-///   writer, an unreadable artifact IS a finding** — about the machine, not
-///   about the signature. It means something other than the lift wrote there,
-///   or the storage is failing. So this is not caution-while-blind at all:
-///   being blind HERE is itself the evidence. The exception then needs no
-///   special pleading, and the message must still say plainly that we are not
-///   claiming the file is unsigned.
+/// * existing SIGNED + incoming UNSIGNED → **RETAIN** ([`GuardOutcome::RetainSigned`]).
+///   This used to REFUSE, which aborted every lift on a Secure Boot machine
+///   halfway (after the rootfs build, before the manifest/hvc/GRUB steps).
+///   Retaining is always safe: the signed binary still boots, and the
+///   kernel/initrd/xen.cfg can be refreshed independently of it. With
+///   `force` the old overwrite applies instead.
+/// * existing UNREADABLE → **REFUSE**, unchanged. On a machine where the lift
+///   is the only writer, an unreadable artifact IS a finding (something else
+///   wrote there, or storage is failing). The message says plainly that we
+///   are not claiming the file is unsigned. `force` overrides.
 /// * everything else → proceed. No artifact yet (first lift), an existing
-///   unsigned artifact (nothing to lose), or an incoming signed one.
+///   unsigned artifact (nothing to lose), or an incoming signed one (the
+///   re-sign workflow).
 ///
-/// Note that incoming-unreadable does NOT refuse on its own: an unparseable
-/// source over an unsigned or absent target destroys nothing, and blocking a
-/// recovery lift on it would be the instrument getting in the way of the
-/// repair. `check-boot` will say so afterwards.
-///
-/// `force` exists because the operator must always be able to overrule us,
-/// and because a guard with no override becomes a reason to stop running the
-/// guard.
+/// An unreadable INCOMING binary alone never blocks: it destroys nothing over
+/// an unsigned or absent target, and `check-boot` reports it afterwards.
 pub fn guard_signed_artifact(
     esp_dir: &Path,
     incoming: &Path,
     force: bool,
-) -> Result<Option<String>, EspStageError> {
+) -> Result<GuardOutcome, EspStageError> {
     use rotten_apple_signing::authenticode::{signature_state, SignatureState};
 
     let existing_path = esp_dir.join(ESP_XEN_EFI_NAME);
     let existing = signature_state(&existing_path);
-    let refusal = match (&existing, signature_state(incoming)) {
-        (SignatureState::Signed, SignatureState::Unsigned) => Some(format!(
-            "REFUSING TO OVERWRITE A SIGNED HYPERVISOR WITH AN UNSIGNED ONE.\n\
-             \x20   on the ESP: {} — SIGNED\n\
-             \x20   incoming:   {} — UNSIGNED\n\
-             This is the exact act that turns a working Secure Boot entry into \
-             one firmware refuses, and it would happen silently: the copy \
-             succeeds, and the failure appears at the next boot. Ubuntu does \
-             not sign xen.efi, so an apt upgrade of the Xen package is the \
-             usual way the incoming binary became unsigned.\n\
-             Re-sign the new binary and lift again, or pass --force-unsigned \
-             if you intend to leave this machine unbootable under Secure Boot.",
-            existing_path.display(),
+    let incoming_state = signature_state(incoming);
+    if let (SignatureState::Signed, SignatureState::Unsigned) = (&existing, &incoming_state) {
+        let msg = format!(
+            "SIGNED HYPERVISOR RETAINED — the distro Xen ({}) is UNSIGNED, so \
+             {} (SIGNED) is left in place and neither xen.efi nor grubx64.efi \
+             is rewritten. Secure Boot keeps working; vmlinuz, initrd and \
+             xen.cfg are still refreshed. Pass --force-unsigned to overwrite \
+             it anyway (leaves the machine unbootable under Secure Boot).",
             incoming.display(),
-        )),
-        (SignatureState::Unreadable(why), _) => Some(format!(
+            existing_path.display(),
+        );
+        return Ok(if force {
+            GuardOutcome::Proceed(Some(format!(
+                "--force-unsigned: overwriting the SIGNED hypervisor {} with the \
+                 UNSIGNED {} — Secure Boot will refuse it.",
+                existing_path.display(), incoming.display())))
+        } else {
+            GuardOutcome::RetainSigned(msg)
+        });
+    }
+    if let SignatureState::Unreadable(why) = &existing {
+        let msg = format!(
             "REFUSING TO OVERWRITE AN ARTIFACT I COULD NOT READ: {why}\n\
              This is NOT a finding that it is unsigned — it is our own \
              inability to tell, and a corrupt file already on the ESP is \
              itself worth looking at before it is overwritten. Investigate, or \
              pass --force-unsigned to write over it regardless.",
-        )),
-        _ => None,
-    };
-    match refusal {
-        Some(msg) if !force => Err(EspStageError(msg)),
-        Some(msg) => Ok(Some(format!("--force-unsigned: proceeding anyway.\n{msg}"))),
-        None => Ok(None),
+        );
+        return if force {
+            Ok(GuardOutcome::Proceed(Some(format!(
+                "--force-unsigned: proceeding anyway.\n{msg}"))))
+        } else {
+            Err(EspStageError(msg))
+        };
     }
+    Ok(GuardOutcome::Proceed(None))
+}
+
+/// In the retain case: does the distro Xen still match what the retained
+/// signed copy was built from? Compares sha256(incoming) with `source_sha256`
+/// in `xen.efi.provenance`. `Some(warning)` when they differ or the record is
+/// absent/unparseable. Advisory only — retaining is correct either way, so
+/// the caller never blocks on this.
+pub fn resign_warning(esp_dir: &Path, incoming: &Path) -> Option<String> {
+    use rotten_apple_signing::authenticode::{sha256_file, ProvenanceRecord};
+    let rec_path = esp_dir.join(format!("{ESP_XEN_EFI_NAME}{}", ProvenanceRecord::SUFFIX));
+    let why = match std::fs::read_to_string(&rec_path)
+        .map_err(|e| format!("{} unreadable ({e})", rec_path.display()))
+        .and_then(|t| ProvenanceRecord::parse(&t)
+            .map_err(|e| format!("{} unparseable ({e})", rec_path.display())))
+    {
+        Err(why) => why,
+        Ok(rec) => match sha256_file(incoming) {
+            Ok(d) if d.eq_ignore_ascii_case(&rec.source_sha256) => return None,
+            Ok(_) => format!("sha256 of {} differs from the provenance record's \
+                              source_sha256", incoming.display()),
+            Err(e) => format!("could not hash incoming binary ({e})"),
+        },
+    };
+    Some(format!(
+        "WARNING: the distro Xen differs from what the retained signed copy was \
+         built from ({why}). The retained hypervisor still boots, but it must be \
+         re-signed from the new binary to pick up the package update."))
+}
+
+/// Write `grubx64.cfg` as a byte-identical twin of xen.cfg, verified by
+/// read-back. Xen's EFI loader derives its config name from its OWN image
+/// name (xen/common/efi/boot.c: point_tail + ".cfg", no fallback), so when
+/// shim loads the hypervisor as grubx64.efi it reads grubx64.cfg. Written on
+/// every lift so the two can never drift. temp+rename like the promote path.
+fn write_shim_cfg(dir: &Path, xen_cfg: &str) -> Result<(), EspStageError> {
+    let to = dir.join(ESP_SHIM_CFG_NAME);
+    let tmp = dir.join(format!(".{ESP_SHIM_CFG_NAME}.tmp"));
+    let io = |step: &str, e: std::io::Error| EspStageError(format!("{step}: {e}"));
+    std::fs::write(&tmp, xen_cfg).map_err(|e| io("write grubx64.cfg temp", e))?;
+    std::fs::rename(&tmp, &to).map_err(|e| io("rename grubx64.cfg", e))?;
+    let back = std::fs::read(&to).map_err(|e| io("verify grubx64.cfg", e))?;
+    if back != xen_cfg.as_bytes() {
+        return Err(EspStageError("grubx64.cfg read-back differs from xen.cfg".into()));
+    }
+    Ok(())
 }
 
 /// Stage xen.efi + dom0 kernel + dom0 rootfs + the rendered xen.cfg onto
@@ -349,6 +445,19 @@ pub fn guard_signed_artifact(
 /// promoted with a re-verify immediately before each write. Idempotent;
 /// vfat's rename is not guaranteed atomic, but verify-then-rename still
 /// strictly dominates the old blind `fs::copy`.
+///
+/// Secure Boot contract: when [`guard_signed_artifact`] says RETAIN (signed
+/// xen.efi on the ESP, unsigned distro binary incoming), xen.efi,
+/// grubx64.efi and the provenance record are left untouched and the
+/// candidate carries only vmlinuz, initrd.cpio.gz and xen.cfg — staging
+/// accepts a partial dom0-core candidate (`promote` copies exactly the
+/// assets listed in SHA256SUMS; the name allowlist is enforced only on the
+/// guest `submit` path). A re-sign warning is printed if the distro binary
+/// no longer matches the provenance record.
+///
+/// Shim chain (shimx64.efi AND grubx64.efi on the ESP): also writes
+/// grubx64.cfg identical to xen.cfg, after the promoted boot assets and
+/// before the provenance explainer. It is not a staging asset.
 pub fn stage_esp(
     inputs: &EspStageInputs,
     xen_cfg: &str,
@@ -359,21 +468,38 @@ pub fn stage_esp(
     // BEFORE anything is assembled or written. A refusal must cost nothing,
     // and a guard that runs after the temp dir is built invites someone to
     // move it "just past the expensive part" later.
-    if let Some(warned) = guard_signed_artifact(&dir, &inputs.xen_efi_source, force_unsigned)? {
-        eprintln!("    [esp] {warned}");
+    let retain = match guard_signed_artifact(&dir, &inputs.xen_efi_source, force_unsigned)? {
+        GuardOutcome::Proceed(warned) => {
+            if let Some(w) = warned { eprintln!("    [esp] {w}"); }
+            false
+        }
+        GuardOutcome::RetainSigned(msg) => {
+            eprintln!("    [esp] !!! {msg}");
+            if let Some(w) = resign_warning(&dir, &inputs.xen_efi_source) {
+                eprintln!("    [esp] !!! {w}");
+            }
+            true
+        }
+    };
+    let shim_chain = dir.join(ESP_SHIM_NAME).is_file()
+        && dir.join(ESP_SHIM_SECOND_STAGE_NAME).is_file();
+    let mut copies: Vec<(&Path, &str)> = Vec::new();
+    if !retain {
+        copies.push((&inputs.xen_efi_source, ESP_XEN_EFI_NAME));
     }
-    let copies: [(&Path, &str); 3] = [
-        (&inputs.xen_efi_source, ESP_XEN_EFI_NAME),
-        (&inputs.kernel_source,  ESP_KERNEL_NAME),
-        (&inputs.initrd_source,  ESP_INITRD_NAME),
-    ];
+    copies.push((&inputs.kernel_source, ESP_KERNEL_NAME));
+    copies.push((&inputs.initrd_source, ESP_INITRD_NAME));
     if dry_run {
-        for (src, name) in copies {
+        for &(src, name) in &copies {
             eprintln!("    [esp] would stage {} -> {} (hash-verified promote)",
                       src.display(), dir.join(name).display());
         }
         eprintln!("    [esp] would write {} ({} bytes)",
                   dir.join(ESP_XEN_CFG_NAME).display(), xen_cfg.len());
+        if shim_chain {
+            eprintln!("    [esp] would write {} (identical to xen.cfg)",
+                      dir.join(ESP_SHIM_CFG_NAME).display());
+        }
         return Ok(());
     }
 
@@ -388,7 +514,7 @@ pub fn stage_esp(
     let _ = std::fs::remove_dir_all(&work);
     let src_dir = work.join("candidate");
     std::fs::create_dir_all(&src_dir).map_err(|e| err("mkdir candidate", &e))?;
-    for (src, name) in copies {
+    for &(src, name) in &copies {
         std::fs::copy(src, src_dir.join(name))
             .map_err(|e| err(&format!("copy {} into candidate", src.display()), &e))?;
     }
@@ -404,6 +530,12 @@ pub fn stage_esp(
     staging.promote_local(&cand.id).map_err(|e| err("promote", &e))?;
     let _ = std::fs::remove_dir_all(&work);
 
+    // grubx64.cfg: boot-critical under the shim chain, so it goes with the
+    // boot assets, ahead of the explainer below.
+    if shim_chain {
+        write_shim_cfg(&dir, xen_cfg)?;
+    }
+
     // THE EXPLAINER, WRITTEN LAST, AND THE ORDER IS THE DESIGN.
     // vfat gives no way to make the artifact and this file land atomically
     // (Ptah VIII's constraint, confirmed here: the promote path's own docs
@@ -415,7 +547,10 @@ pub fn stage_esp(
     // found by comparing Authenticode digests, so a missing explainer costs
     // wording, not the verdict. Had the recorded-hash design shipped, this
     // same crash would have produced a confident wrong answer.
-    if let Ok(digest) = rotten_apple_signing::authenticode::sha256_file(&inputs.xen_efi_source) {
+    // Not in the retain case: the record describes the RETAINED binary.
+    if !retain
+        && let Ok(digest) = rotten_apple_signing::authenticode::sha256_file(&inputs.xen_efi_source)
+    {
         let record = rotten_apple_signing::authenticode::ProvenanceRecord {
             source_sha256: digest,
             source_path: inputs.xen_efi_source.display().to_string(),
@@ -432,20 +567,29 @@ pub fn stage_esp(
         }
     }
 
-    for (_, name) in copies {
+    for &(_, name) in &copies {
         eprintln!("    [esp] {} -> {} (verified)", name, dir.join(name).display());
     }
     eprintln!("    [esp] xen.cfg -> {} (verified)", dir.join(ESP_XEN_CFG_NAME).display());
+    if shim_chain {
+        eprintln!("    [esp] grubx64.cfg -> {} (verified, identical to xen.cfg)",
+                  dir.join(ESP_SHIM_CFG_NAME).display());
+    }
     eprintln!("    [esp] candidate {} promoted via staging::promote_local", cand.id);
     Ok(())
 }
 
-/// Ensure the firmware has a boot entry for \EFI\xen\xen.efi WITHOUT
+/// Ensure the firmware has a boot entry for the Xen loader WITHOUT
 /// touching BootOrder (Ubuntu stays the default; the Xen entry is
 /// picked via the firmware's one-shot menu, `efibootmgr -n`, or by the
 /// GRUB chainload entries which don't need NVRAM at all). Best-effort:
 /// a host without efivars (chroot, container, BIOS) gets a warning,
 /// never a failed lift — the GRUB chainload path works regardless.
+///
+/// Under Secure Boot the firmware entry must point at \EFI\xen\shimx64.efi,
+/// not xen.efi. An existing shim-chained entry (normal or recovery) counts as
+/// the managed entry being present (see [`managed_entry_id`]); a direct
+/// xen.efi entry is only created when neither shape exists.
 pub fn ensure_nvram_entry(esp_disk: &Path, esp_partition: u32, dry_run: bool) {
     // The normal entry (xen.cfg `default=`), then the RECOVERY entry whose
     // LoadOptions select the no-autostart section. Recovery second so the
@@ -540,7 +684,8 @@ fn ensure_one_nvram_entry(
         }
     }
 
-    let Some(id) = boot_entry_id_for_label(&current, label) else {
+    let Some(id) = managed_entry_id(&current, label)
+        .or_else(|| boot_entry_id_for_label(&current, label)) else {
         log(format!("WARNING: cannot find a Boot#### id for {label:?} \
                      — it will not appear in the firmware boot menu"));
         return;
@@ -1028,24 +1173,26 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         b
     }
 
-    /// THE DETONATION. An apt upgrade replaces the package binary with an
-    /// unsigned one; a routine reseal copies it over a signed artifact; the
-    /// copy succeeds and the machine stops booting at the NEXT boot.
+    /// THE DETONATION, now defused by RETAINING. (Was
+    /// `refuses_to_overwrite_a_signed_hypervisor_with_an_unsigned_one`: the
+    /// refusal aborted every Secure Boot lift halfway.)
     #[test]
-    fn refuses_to_overwrite_a_signed_hypervisor_with_an_unsigned_one() {
+    fn retains_a_signed_hypervisor_when_the_incoming_one_is_unsigned() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0x40)).unwrap();
         let incoming = d.path().join("xen-4.20-amd64.efi");
         std::fs::write(&incoming, pe_bytes(0)).unwrap();
 
-        let err = guard_signed_artifact(d.path(), &incoming, false).unwrap_err();
-        assert!(err.0.contains("REFUSING TO OVERWRITE A SIGNED HYPERVISOR"));
-        assert!(err.0.contains("--force-unsigned"), "must name its own override");
+        match guard_signed_artifact(d.path(), &incoming, false).unwrap() {
+            GuardOutcome::RetainSigned(m) => {
+                assert!(m.contains("SIGNED HYPERVISOR RETAINED"));
+                assert!(m.contains("--force-unsigned"), "must name its own override");
+            }
+            other => panic!("expected RetainSigned, got {other:?}"),
+        }
     }
 
-    /// The override must work, and must still SAY what it is doing. A forced
-    /// destructive act that prints nothing is how the log stops explaining
-    /// the machine.
+    /// The override must work, and must still SAY what it is doing.
     #[test]
     fn force_unsigned_proceeds_but_still_says_so() {
         let d = tempfile::tempdir().unwrap();
@@ -1053,8 +1200,10 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         let incoming = d.path().join("in.efi");
         std::fs::write(&incoming, pe_bytes(0)).unwrap();
 
-        let warned = guard_signed_artifact(d.path(), &incoming, true).unwrap();
-        assert!(warned.unwrap().contains("proceeding anyway"));
+        match guard_signed_artifact(d.path(), &incoming, true).unwrap() {
+            GuardOutcome::Proceed(Some(w)) => assert!(w.contains("--force-unsigned")),
+            other => panic!("expected forced Proceed, got {other:?}"),
+        }
     }
 
     /// THE FIRST LIFT MUST NOT BE BLOCKED. No artifact on the ESP yet is the
@@ -1065,7 +1214,8 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         let d = tempfile::tempdir().unwrap();
         let incoming = d.path().join("in.efi");
         std::fs::write(&incoming, pe_bytes(0)).unwrap();
-        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+        assert_eq!(guard_signed_artifact(d.path(), &incoming, false).unwrap(),
+                   GuardOutcome::Proceed(None));
     }
 
     /// Unsigned over unsigned destroys nothing -- today's state on this very
@@ -1076,7 +1226,8 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0)).unwrap();
         let incoming = d.path().join("in.efi");
         std::fs::write(&incoming, pe_bytes(0)).unwrap();
-        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+        assert_eq!(guard_signed_artifact(d.path(), &incoming, false).unwrap(),
+                   GuardOutcome::Proceed(None));
     }
 
     /// Signed over signed is the re-sign workflow itself. Refusing it would
@@ -1087,7 +1238,8 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         std::fs::write(d.path().join(ESP_XEN_EFI_NAME), pe_bytes(0x40)).unwrap();
         let incoming = d.path().join("in.efi");
         std::fs::write(&incoming, pe_bytes(0x80)).unwrap();
-        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+        assert_eq!(guard_signed_artifact(d.path(), &incoming, false).unwrap(),
+                   GuardOutcome::Proceed(None));
     }
 
     /// An UNREADABLE existing artifact refuses -- but the message must say it
@@ -1116,6 +1268,142 @@ Boot0004* rotten-apple Xen (native EFI)\tHD(1,GPT,a)/\\EFI\\xen\\xen.efi
         let d = tempfile::tempdir().unwrap();
         let incoming = d.path().join("in.efi");
         std::fs::write(&incoming, b"garbage").unwrap();
-        assert!(guard_signed_artifact(d.path(), &incoming, false).unwrap().is_none());
+        assert_eq!(guard_signed_artifact(d.path(), &incoming, false).unwrap(),
+                   GuardOutcome::Proceed(None));
+    }
+
+    // ---- retain / shim chain through stage_esp ------------------------------
+
+    struct Fx { _t: tempfile::TempDir, esp: PathBuf, inputs: EspStageInputs }
+
+    /// An ESP whose xen.efi is `existing_cert`-signed (0 = unsigned), with an
+    /// incoming distro binary of `incoming_cert`, plus stale vmlinuz/initrd.
+    fn fixture(existing_cert: u32, incoming_cert: u32) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let esp = t.path().join("esp");
+        let dir = esp.join(ESP_XEN_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("xen.efi"), pe_bytes(existing_cert)).unwrap();
+        std::fs::write(dir.join("vmlinuz"), b"OLD-K").unwrap();
+        std::fs::write(dir.join("initrd.cpio.gz"), b"OLD-R").unwrap();
+        std::fs::write(dir.join("xen.cfg"), "old\n").unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("xen.efi"), pe_bytes(incoming_cert)).unwrap();
+        std::fs::write(src.join("vmlinuz"), b"NEW-K").unwrap();
+        std::fs::write(src.join("cpio"), b"NEW-R").unwrap();
+        let inputs = EspStageInputs {
+            esp_mount: esp.clone(),
+            xen_efi_source: src.join("xen.efi"),
+            kernel_source: src.join("vmlinuz"),
+            initrd_source: src.join("cpio"),
+        };
+        Fx { _t: t, esp, inputs }
+    }
+
+    #[test]
+    fn retain_keeps_signed_xen_efi_and_refreshes_the_rest() {
+        let f = fixture(0x40, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        stage_esp(&f.inputs, "new-cfg\n", false, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("xen.efi")).unwrap(), pe_bytes(0x40));
+        assert_eq!(std::fs::read(dir.join("vmlinuz")).unwrap(), b"NEW-K");
+        assert_eq!(std::fs::read(dir.join("initrd.cpio.gz")).unwrap(), b"NEW-R");
+        assert_eq!(std::fs::read_to_string(dir.join("xen.cfg")).unwrap(), "new-cfg\n");
+        // The provenance record describes the retained binary: not written.
+        assert!(!dir.join("xen.efi.provenance").exists());
+    }
+
+    #[test]
+    fn retain_never_writes_grubx64_efi() {
+        let f = fixture(0x40, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        std::fs::write(dir.join("shimx64.efi"), b"SHIM").unwrap();
+        std::fs::write(dir.join("grubx64.efi"), pe_bytes(0x40)).unwrap();
+        stage_esp(&f.inputs, "c\n", false, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("grubx64.efi")).unwrap(), pe_bytes(0x40));
+    }
+
+    #[test]
+    fn force_unsigned_overwrites_the_signed_hypervisor() {
+        let f = fixture(0x40, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        stage_esp(&f.inputs, "c\n", false, true).unwrap();
+        assert_eq!(std::fs::read(dir.join("xen.efi")).unwrap(), pe_bytes(0));
+        assert!(dir.join("xen.efi.provenance").exists());
+    }
+
+    #[test]
+    fn resign_warning_silent_on_matching_provenance_loud_otherwise() {
+        use rotten_apple_signing::authenticode::{sha256_file, ProvenanceRecord};
+        let f = fixture(0x40, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        let src = &f.inputs.xen_efi_source;
+        // Absent record -> warn.
+        let w = resign_warning(&dir, src).expect("absent record warns");
+        assert!(w.contains("must be re-signed"));
+        // Unparseable -> warn.
+        std::fs::write(dir.join("xen.efi.provenance"), "garbage\n").unwrap();
+        assert!(resign_warning(&dir, src).is_some());
+        // Mismatch -> warn.
+        let mut rec = ProvenanceRecord { source_sha256: "00".repeat(32),
+                                         source_path: "x".into() };
+        std::fs::write(dir.join("xen.efi.provenance"), rec.render()).unwrap();
+        assert!(resign_warning(&dir, src).is_some());
+        // Match -> silent.
+        rec.source_sha256 = sha256_file(src).unwrap();
+        std::fs::write(dir.join("xen.efi.provenance"), rec.render()).unwrap();
+        assert!(resign_warning(&dir, src).is_none());
+        // And retain leaves the record byte-for-byte alone.
+        let before = std::fs::read(dir.join("xen.efi.provenance")).unwrap();
+        stage_esp(&f.inputs, "c\n", false, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("xen.efi.provenance")).unwrap(), before);
+    }
+
+    #[test]
+    fn grubx64_cfg_is_written_identical_when_the_shim_chain_is_present() {
+        let f = fixture(0, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        std::fs::write(dir.join("shimx64.efi"), b"SHIM").unwrap();
+        std::fs::write(dir.join("grubx64.efi"), b"G").unwrap();
+        std::fs::write(dir.join("grubx64.cfg"), "stale\n").unwrap();
+        stage_esp(&f.inputs, "cfg-body\n", false, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("grubx64.cfg")).unwrap(),
+                   std::fs::read(dir.join("xen.cfg")).unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("grubx64.cfg")).unwrap(), "cfg-body\n");
+        assert!(!dir.join(".grubx64.cfg.tmp").exists());
+    }
+
+    #[test]
+    fn grubx64_cfg_is_not_written_without_the_full_shim_chain() {
+        let f = fixture(0, 0);
+        let dir = f.esp.join(ESP_XEN_DIR);
+        stage_esp(&f.inputs, "c\n", false, false).unwrap();
+        assert!(!dir.join("grubx64.cfg").exists(), "no shim at all");
+        std::fs::write(dir.join("shimx64.efi"), b"SHIM").unwrap();
+        stage_esp(&f.inputs, "c\n", false, false).unwrap();
+        assert!(!dir.join("grubx64.cfg").exists(), "shim without grubx64.efi");
+    }
+
+    const SHIM_EFIBOOTMGR: &str = "\
+BootCurrent: 0003
+BootOrder: 0003,0006,0007,0000
+Boot0003* Ubuntu\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\ubuntu\\shimx64.efi
+Boot0006* rotten-apple Xen\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\xen\\shimx64.efi
+Boot0007* rotten-apple Xen (recovery)\tHD(1,GPT,0e90f3a3,0x800,0x219800)/\\EFI\\XEN\\SHIMX64.EFI";
+
+    #[test]
+    fn shim_chained_entries_count_as_the_managed_entries() {
+        assert!(nvram_has_entry(SHIM_EFIBOOTMGR, NVRAM_ENTRY_LABEL));
+        assert!(nvram_has_entry(SHIM_EFIBOOTMGR, NVRAM_RECOVERY_LABEL));
+        assert_eq!(managed_entry_id(SHIM_EFIBOOTMGR, NVRAM_ENTRY_LABEL).as_deref(),
+                   Some("0006"));
+        assert_eq!(managed_entry_id(SHIM_EFIBOOTMGR, NVRAM_RECOVERY_LABEL).as_deref(),
+                   Some("0007"));
+        // Ubuntu's own shim entry is under \EFI\ubuntu, never ours.
+        assert!(!nvram_has_entry(SHIM_EFIBOOTMGR, "Ubuntu"));
+        // A machine with neither shape still reads as absent.
+        assert!(!nvram_has_entry("Boot0003* Ubuntu\tHD(1)/\\EFI\\ubuntu\\shimx64.efi",
+                                 NVRAM_ENTRY_LABEL));
     }
 }

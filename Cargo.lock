@@ -881,6 +881,7 @@ dependencies = [
  "libc",
  "rotten-apple-detect",
  "rotten-apple-manifest",
+ "rotten-apple-signing",
  "rotten-apple-staging",
  "serde_json",
  "tempfile",

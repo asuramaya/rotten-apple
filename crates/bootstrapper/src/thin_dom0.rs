@@ -246,9 +246,9 @@ pub struct ThinDom0Plan {
     pub esp_fs_uuid: Option<String>,
     /// If true, executors print steps without running them.
     pub dry_run: bool,
-    /// Overrule the seal-path refusal in `thin_dom0_efi::guard_signed_artifact`
-    /// — i.e. knowingly write an unsigned hypervisor over a signed one, or
-    /// over one we could not read. Defaults false everywhere; the operator
+    /// Overrule `thin_dom0_efi::guard_signed_artifact` — i.e. knowingly write
+    /// an unsigned hypervisor over a signed one (without it the signed one is
+    /// RETAINED and the lift continues), or over one we could not read. Defaults false everywhere; the operator
     /// must ask for it by name (`--force-unsigned`). It exists because a
     /// guard with no override becomes a reason to stop running the guard.
     pub force_unsigned: bool,

@@ -392,6 +392,7 @@ Type=oneshot
 User=root
 ExecStart={} firmware-drift
 SuccessExitStatus=0 1 2
+TimeoutStartSec=30
 StandardOutput=journal
 StandardError=journal
 ProtectHome=yes
@@ -720,6 +721,9 @@ mod tests {
         assert!(unit.contains("Type=oneshot"), "{unit}");
         assert!(unit.contains("ExecStart=/usr/local/bin/rotten-apple firmware-drift\n"), "{unit}");
         assert!(unit.contains("SuccessExitStatus=0 1 2"), "{unit}");
+        // oneshot has no start timeout by default; "never delays boot" must
+        // not rest on the check always terminating (Ptah XI, b84226a4).
+        assert!(unit.contains("TimeoutStartSec=30"), "{unit}");
         assert!(unit.contains("ConditionPathExists=/sys/firmware/efi"), "{unit}");
         assert!(unit.contains("WantedBy=multi-user.target"), "{unit}");
         assert!(!unit.contains("Before="), "must not order ahead of anything: {unit}");

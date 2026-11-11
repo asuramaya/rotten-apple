@@ -1,0 +1,26 @@
+# OpenSSL config that binds the pkcs11 ENGINE directly to YubiKey's own
+# ykcs11 module, bypassing the p11-kit proxy.
+#
+# WHY: a box that registers TWO p11-kit modules (p11-kit-trust and ykcs11)
+# is ambiguous. Without MODULE_PATH the engine goes through p11-kit-proxy,
+# where a bare `pkcs11:id=%02` is ambiguous across tokens -- libp11 bound an
+# object it then could not log into, giving "User not logged in"
+# (p11_rsa.c:153) WITHOUT ever sending a PIN to the card (PIN retry counter
+# stayed 5/5, which is how we know the PIN was never the problem).
+#
+# The paths below are the Debian/Ubuntu amd64 multiarch defaults.
+# sign-xen-efi.sh rewrites them on the fly when RA_PKCS11_ENGINE /
+# RA_YKCS11_MODULE are set in the environment; this file is never edited.
+openssl_conf = openssl_init
+
+[openssl_init]
+engines = engine_section
+
+[engine_section]
+pkcs11 = pkcs11_section
+
+[pkcs11_section]
+engine_id    = pkcs11
+dynamic_path = /usr/lib/x86_64-linux-gnu/engines-3/pkcs11.so
+MODULE_PATH  = /usr/lib/x86_64-linux-gnu/libykcs11.so
+init = 0

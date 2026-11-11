@@ -715,7 +715,10 @@ if [[ $expect_staging -eq 1 ]]; then
     else
         # Cockpit's startup scan ran on the dom0 marker.
         rc=0
-        grep -q 'startup scan:' "$staging_log" || rc=$?
+        # The cockpit logs "startup: N candidate(s) pending authorization";
+        # the older 'startup scan:' wording is gone from the source, so a grep
+        # for it could never match (Ptah XI, review b84226a4).
+        grep -qE '^\[staging\] startup: [0-9]+ candidate' "$staging_log" || rc=$?
         staging_check cockpit-startup-scan "$rc"
 
         # A candidate reached pending and auto_pass acted on it. Anchored on

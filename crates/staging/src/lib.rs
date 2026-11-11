@@ -341,6 +341,30 @@ impl Staging {
                 copy_then_rename(&from, &to, &self.live_root, name)?;
             }
         }
+        self.mirror_shim_second_stage(cand)
+    }
+
+    /// Keep shim's second stage identical to what was just promoted. Under
+    /// Secure Boot, shim loads Xen by its compiled-in name grubx64.efi, and
+    /// Xen names its config after its own image, so the booted pair is
+    /// grubx64.efi + grubx64.cfg -- not the xen.efi + xen.cfg this path
+    /// promotes. Without the mirror a promoted update lands on the GRUB
+    /// path and is silently ignored on the shim path (Ptah XI, b84226a4).
+    /// Only where the shim chain exists -- shimx64.efi AND grubx64.efi, the
+    /// same test the lift's ESP staging uses; elsewhere nothing reads
+    /// grubx64.*.
+    fn mirror_shim_second_stage(&self, cand: &Candidate) -> Result<(), StageError> {
+        if !(self.live_root.join("shimx64.efi").is_file()
+            && self.live_root.join("grubx64.efi").is_file())
+        {
+            return Ok(());
+        }
+        for (src, dst) in [("xen.efi", "grubx64.efi"), ("xen.cfg", "grubx64.cfg")] {
+            if cand.assets.iter().any(|(n, _)| n == src) {
+                let from = self.live_root.join(src);
+                copy_then_rename(&from, &self.live_root.join(dst), &self.live_root, dst)?;
+            }
+        }
         Ok(())
     }
 
@@ -582,6 +606,35 @@ mod tests {
         assert_eq!(c.kind, "dom0-core");
         assert_eq!(st.list().unwrap().len(), 1);
         assert_eq!(st.get(&c.id).unwrap(), c);
+    }
+
+    #[test]
+    fn promote_mirrors_shim_second_stage_only_where_the_chain_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        make_src(&src, &[("xen.efi", b"new xen"), ("xen.cfg", b"[global]\n"),
+                         ("vmlinuz", b"k")]);
+        let live = tmp.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("shimx64.efi"), b"shim").unwrap();
+        std::fs::write(live.join("grubx64.efi"), b"old xen").unwrap();
+        let st = Staging::new(tmp.path().join("pending"), &live);
+        let c = st.stage(&src, "dom0-core").unwrap();
+        st.promote_local(&c.id).unwrap();
+        assert_eq!(std::fs::read(live.join("grubx64.efi")).unwrap(), b"new xen");
+        assert_eq!(std::fs::read(live.join("grubx64.cfg")).unwrap(), b"[global]\n");
+        assert!(!live.join(".grubx64.efi.staging").exists());
+
+        // No shim chain: nothing named grubx64.* appears.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let src2 = tmp2.path().join("src");
+        make_src(&src2, &[("xen.efi", b"x"), ("xen.cfg", b"c")]);
+        let live2 = tmp2.path().join("live");
+        let st2 = Staging::new(tmp2.path().join("pending"), &live2);
+        let c2 = st2.stage(&src2, "dom0-core").unwrap();
+        st2.promote_local(&c2.id).unwrap();
+        assert!(!live2.join("grubx64.efi").exists());
+        assert!(!live2.join("grubx64.cfg").exists());
     }
 
     #[test]

@@ -71,6 +71,22 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
         Err(e) => eprintln!("    [autowire key-bridge] skipped: {e}"),
     }
 
+    // Firmware-drift check: read-only, once per boot, never blocks boot.
+    // EFI-only; non-fatal in every way.
+    if Path::new(EFI_SYSFS).exists() {
+        match write_firmware_drift_unit(cli_binary, dry_run)
+            .and_then(|()| enable_firmware_drift(dry_run))
+        {
+            Ok(()) => {
+                record_baseline_if_absent(cli_binary, dry_run);
+                installed.push("firmware-drift (once-per-boot firmware/shim check, never blocks boot)");
+            }
+            Err(e) => eprintln!("    [autowire firmware-drift] skipped: {e}"),
+        }
+    } else {
+        eprintln!("    [autowire firmware-drift] {EFI_SYSFS} absent (not EFI) — skipping");
+    }
+
     let mcp = dir.join("rotten-apple-mcp");
     if mcp.exists() {
         install_mcp_binary(&mcp, dry_run)?;
@@ -358,6 +374,89 @@ fn enable_and_restart_key_bridge(dry_run: bool) -> Result<(), LiftError> {
     Ok(())
 }
 
+const EFI_SYSFS: &str = "/sys/firmware/efi";
+const FIRMWARE_BASELINE: &str = "/var/lib/rotten-apple/firmware-baseline.tsv";
+
+/// Once-per-boot firmware/shim drift report. It only reads, so it must
+/// never gate boot: nothing Requires it, and exit 1 (drift) / 2 (could not
+/// read) are reports, not failures, hence `SuccessExitStatus=0 1 2`.
+fn render_firmware_drift_unit(cli_binary: &Path) -> String {
+    format!(
+        r#"[Unit]
+Description=rotten-apple: report firmware/shim drift against the recorded baseline
+ConditionPathExists=/sys/firmware/efi
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart={} firmware-drift
+SuccessExitStatus=0 1 2
+StandardOutput=journal
+StandardError=journal
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        cli_binary.display()
+    )
+}
+
+/// Record a baseline only when none exists. Never overwrite: doing so
+/// automatically would silently bless drift.
+fn should_record_baseline(baseline_exists: bool) -> bool {
+    !baseline_exists
+}
+
+fn write_firmware_drift_unit(cli_binary: &Path, dry_run: bool) -> Result<(), LiftError> {
+    let unit = render_firmware_drift_unit(cli_binary);
+    let path = Path::new("/etc/systemd/system/rotten-apple-firmware-drift.service");
+    if dry_run {
+        eprintln!("    [autowire firmware-drift] would write {} ({} bytes)",
+                  path.display(), unit.len());
+        return Ok(());
+    }
+    std::fs::write(path, unit).map_err(|e|
+        LiftError::Command {
+            step: "install firmware-drift systemd unit",
+            detail: format!("write {}: {e}", path.display()),
+        })?;
+    eprintln!("    [autowire firmware-drift] → {}", path.display());
+    Ok(())
+}
+
+/// Enable only (not start): it runs at the next boot.
+fn enable_firmware_drift(dry_run: bool) -> Result<(), LiftError> {
+    if dry_run {
+        eprintln!("    [autowire firmware-drift] would daemon-reload + enable");
+        return Ok(());
+    }
+    run("systemctl daemon-reload", &["daemon-reload"])?;
+    run("systemctl enable firmware-drift", &["enable",
+        "rotten-apple-firmware-drift.service"])?;
+    Ok(())
+}
+
+fn record_baseline_if_absent(cli_binary: &Path, dry_run: bool) {
+    if !should_record_baseline(Path::new(FIRMWARE_BASELINE).exists()) {
+        eprintln!("    [autowire firmware-drift] baseline present — left untouched");
+        return;
+    }
+    if dry_run {
+        eprintln!("    [autowire firmware-drift] no baseline; would run `firmware-drift --record`");
+        return;
+    }
+    match Command::new(cli_binary).args(["firmware-drift", "--record"]).status() {
+        Ok(st) if st.success() =>
+            eprintln!("    [autowire firmware-drift] baseline recorded at {FIRMWARE_BASELINE}"),
+        Ok(st) => eprintln!("    [autowire firmware-drift] --record exited {st}; no baseline written"),
+        Err(e) => eprintln!("    [autowire firmware-drift] --record failed to run: {e}"),
+    }
+}
+
 /// The desktop user to run guest-side adjuncts as/for. `SUDO_USER` when
 /// install ran under sudo (the common case); `USER` otherwise. Shared
 /// with the MCP registration below rather than re-derived.
@@ -613,5 +712,23 @@ mod tests {
         assert!(unit.contains("StandardOutput=journal") && unit.contains("StandardError=journal"),
                 "must route through the already-capped journal, not a bespoke log file: {unit}");
         assert!(unit.contains("Restart=always"), "a crashed watcher must come back: {unit}");
+    }
+
+    #[test]
+    fn firmware_drift_unit_never_blocks_boot_and_is_efi_gated() {
+        let unit = render_firmware_drift_unit(Path::new("/usr/local/bin/rotten-apple"));
+        assert!(unit.contains("Type=oneshot"), "{unit}");
+        assert!(unit.contains("ExecStart=/usr/local/bin/rotten-apple firmware-drift\n"), "{unit}");
+        assert!(unit.contains("SuccessExitStatus=0 1 2"), "{unit}");
+        assert!(unit.contains("ConditionPathExists=/sys/firmware/efi"), "{unit}");
+        assert!(unit.contains("WantedBy=multi-user.target"), "{unit}");
+        assert!(!unit.contains("Before="), "must not order ahead of anything: {unit}");
+        assert!(!unit.contains("Requires="), "{unit}");
+    }
+
+    #[test]
+    fn baseline_recorded_only_when_absent() {
+        assert!(should_record_baseline(false));
+        assert!(!should_record_baseline(true), "never overwrite an existing baseline");
     }
 }

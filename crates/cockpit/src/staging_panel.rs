@@ -99,11 +99,20 @@ pub fn startup_scan() {
     if !Path::new(DOM0_MARKER).is_file() {
         return;
     }
-    let entries = list_pending();
-    log_line(&format!(
-        "startup: {} candidate(s) pending authorization",
-        entries.len()
-    ));
+    log_line(&startup_line(&list_pending()));
+}
+
+/// The startup log line. Counts only candidates still awaiting promotion:
+/// a promoted candidate keeps its directory (and its `.promoted` marker)
+/// in pending, and counting it read as "1 pending" on every boot for an
+/// update promoted months earlier (state.img, 2026-11-11).
+fn startup_line(entries: &[Entry]) -> String {
+    let promoted = entries.iter().filter(|e| e.promoted).count();
+    format!(
+        "startup: {} candidate(s) pending authorization ({} already promoted)",
+        entries.len() - promoted,
+        promoted
+    )
 }
 
 /// Pending entries that still need to be watched, split by WHY — a
@@ -409,6 +418,13 @@ mod tests {
         let att = pending_attention(&all_live);
         assert_eq!(att.unsigned, 0);
         assert_eq!(att.signed_pending, 0);
+    }
+
+    #[test]
+    fn startup_line_does_not_count_promoted_candidates_as_pending() {
+        let line = startup_line(&[entry("a", true, true), entry("b", true, false)]);
+        assert_eq!(line,
+            "startup: 1 candidate(s) pending authorization (1 already promoted)");
     }
 
     #[test]

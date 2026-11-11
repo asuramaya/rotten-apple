@@ -95,7 +95,7 @@ Options:
   --expect-guest-unlock
       after the run, verify the TPM guest auto-unlock boot wiring: /init ran
       `guest-unlock prepare` (the sim has no TPM, so the expected status is
-      "unavailable: no TPM") and /dev/loop5 (the RAKEY disk) ended up bound,
+      "unavailable: ...") and /dev/loop5 (the RAKEY disk) ended up bound,
       by prepare or by /init's empty-image fallback. Greps the extracted init
       logs + serial; emits "GUEST-UNLOCK-VERIFY: PASS|FAIL <check>" lines plus
       a summary, exits non-zero if any check failed.
@@ -793,10 +793,12 @@ if [[ $expect_guest_unlock -eq 1 ]]; then
     grep -qhE '\[init\] guest-unlock prepare: ' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
     unlock_check prepare-ran "$rc"
 
-    # No TPM in the sim: prepare must say so and boot must proceed.
+    # The sim has no TPM and its fake ESP no sealed blobs, so prepare must
+    # report SOME unavailable reason (which one depends on the order it
+    # checks: "no blobs" before "no TPM") and boot must proceed.
     rc=0
-    grep -qhE 'guest-unlock prepare: .*status=unavailable: no TPM' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
-    unlock_check prepare-status-no-tpm "$rc"
+    grep -qhE 'guest-unlock prepare: .*status=unavailable: ' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
+    unlock_check prepare-status-unavailable "$rc"
 
     rc=0
     grep -qhE '\[init\] guest-unlock: /dev/loop5 bound' "${unlock_srcs[@]}" 2>/dev/null || rc=$?

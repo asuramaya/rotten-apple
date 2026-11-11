@@ -296,17 +296,15 @@ fn show_panic_recovery_screen(
 ) -> io::Result<()> {
     let screen = StaticScreen {
         title: " cockpit panic ".into(),
-        headline: "The cockpit's main UI panicked.".into(),
+        headline: "Cockpit panicked.".into(),
         body: vec![
-            "This shouldn't happen — please copy the message below and".into(),
-            "report it. Recovery keys still work; the box isn't stranded.".into(),
-            "".into(),
             "Panic message:".into(),
             format!("  {panic_message}"),
             "".into(),
-            "  [s] drop to a root shell on this tty".into(),
-            "  [d] disable cockpit-boot mode and reboot to desktop".into(),
-            "  [q] exit (systemd will retry; StartLimit caps at 3 in 60s)".into(),
+            "Keys".into(),
+            "  [s]  root shell on this tty".into(),
+            "  [d]  disable cockpit boot mode + reboot to desktop".into(),
+            "  [q]  exit (systemd retries; StartLimit 3 per 60s)".into(),
         ],
         accent: Color::Red,
         allow_reboot: false,
@@ -350,18 +348,16 @@ fn execute_shell_after_teardown() -> io::Result<()> {
     eprintln!();
     eprintln!("==> rotten-apple cockpit exited.");
     if on_tty1 {
-        eprintln!("    You are in a root shell on tty1 (the cockpit-boot tty).");
+        eprintln!("    Root shell on tty1 (cockpit-boot tty).");
         eprintln!();
-        eprintln!("    Common next steps:");
         eprintln!("      rotten-apple cockpit                        relaunch the TUI");
-        eprintln!("      rotten-apple boot-mode desktop --reboot     return to your desktop");
-        eprintln!("      rotten-apple recover                        panic-button: undo cockpit-boot");
+        eprintln!("      rotten-apple boot-mode desktop --reboot     boot to desktop");
+        eprintln!("      rotten-apple recover                        undo cockpit-boot");
         eprintln!();
-        eprintln!("    `exit` will end this shell — systemd will NOT auto-relaunch the");
-        eprintln!("    cockpit (clean exits don't trip Restart=on-failure). Use one of");
-        eprintln!("    the commands above instead.");
+        eprintln!("    `exit` ends this shell; systemd does NOT relaunch the cockpit");
+        eprintln!("    after a clean exit. Use a command above.");
     } else {
-        eprintln!("    Dropped to shell. `exit` returns to your previous shell.");
+        eprintln!("    Root shell. `exit` returns to the previous shell.");
     }
     eprintln!();
     use std::os::unix::process::CommandExt;
@@ -371,14 +367,14 @@ fn execute_shell_after_teardown() -> io::Result<()> {
 
 /// `[d]` recovery key. The point-of-no-return escape hatch: undoes the
 /// cockpit-boot override AND reboots, so when systemd comes back up
-/// you're at your desktop. This is what to press if the cockpit can't establish
+/// the host boots to the desktop. This is what to press if the cockpit can't establish
 /// itself and you don't want to keep retrying.
 fn execute_disable_cockpit_boot_and_reboot() -> io::Result<()> {
     eprintln!();
     eprintln!("==> disabling cockpit-boot mode...");
     if let Err(e) = rotten_apple_bootstrapper::boot_mode::disable_cockpit_boot(false) {
         eprintln!("    boot-mode disable failed: {e}");
-        eprintln!("    you can run manually: sudo rotten-apple boot-mode desktop");
+        eprintln!("    run manually: sudo rotten-apple boot-mode desktop");
     } else {
         eprintln!("    cockpit-boot disabled. Rebooting...");
     }
@@ -489,8 +485,7 @@ fn execute_attach_console_after_teardown(
         }
         println!("    ──────────────────────────────");
     }
-    println!("    (a prompt that scrolled past is still LIVE — answer it,");
-    println!("     or press Enter once to make it repaint)");
+    println!("    (a prompt that scrolled past is still live; press Enter to repaint)");
     // Last line before the console takes the screen: the way OUT. The
     // banner's first line says it too, but that one has scrolled away by
     // the time anyone goes looking for the exit (metal, 2026-07-16: the
@@ -567,9 +562,8 @@ fn execute_dom0_shell_after_teardown(manifest_path: &std::path::Path) -> io::Res
     // file, so stderr here would be invisible to the person at the
     // keyboard.
     println!();
-    println!("==> DOM0 SHELL — you are root on dom0, the trust root of this");
-    println!("    machine. Everything here can see and touch every guest.");
-    println!("    Type `exit` or press Ctrl-D to return to the cockpit.");
+    println!("==> DOM0 SHELL (root; full access to every guest)");
+    println!("    `exit` or Ctrl-D returns to the cockpit.");
     println!();
     let status = std::process::Command::new("/bin/sh").status();
     // Reset the VT before saying anything: an interactive shell session is
@@ -617,8 +611,7 @@ fn execute_dom0_shell_after_teardown(manifest_path: &std::path::Path) -> io::Res
 fn execute_reboot_after_teardown() -> io::Result<()> {
     eprintln!();
     eprintln!("==> rebooting now (TUI torn down).");
-    eprintln!("    Hold Shift at the GRUB menu, pick");
-    eprintln!("    'Ubuntu GNU/Linux, with Xen hypervisor'.");
+    eprintln!("    GRUB: hold Shift, pick the \"with Xen hypervisor\" entry.");
     eprintln!();
     let status = std::process::Command::new("systemctl")
         .arg("reboot")
@@ -628,7 +621,7 @@ fn execute_reboot_after_teardown() -> io::Result<()> {
         Ok(s) => Err(io::Error::other(format!(
             "systemctl reboot exited {s}"))),
         Err(e) => Err(io::Error::other(format!(
-            "systemctl reboot: {e} (you may need to `sudo reboot` manually)"))),
+            "systemctl reboot: {e} (try `sudo reboot`)"))),
     }
 }
 
@@ -655,8 +648,7 @@ enum PostUiAction {
 
 fn execute_lift_after_teardown(_config: &CockpitConfig) -> io::Result<()> {
     eprintln!();
-    eprintln!("==> running lift from cockpit (TUI torn down so");
-    eprintln!("    you can see apt + mmdebstrap output).");
+    eprintln!("==> running lift (TUI suspended to show apt + mmdebstrap output)");
     eprintln!();
 
     let plan = ThinDom0Plan::for_this_host(false)
@@ -665,9 +657,8 @@ fn execute_lift_after_teardown(_config: &CockpitConfig) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("lift install: {e}")))?;
 
     eprintln!();
-    eprintln!("==> lift complete. Reboot, hold Shift at GRUB, pick the");
-    eprintln!("    'rotten-apple ThinDom0' entry. Cockpit boots on tty1");
-    eprintln!("    with the user-desktop guest staged for [n] launch.");
+    eprintln!("==> lift complete. Reboot; GRUB: hold Shift, pick the");
+    eprintln!("    'rotten-apple ThinDom0' entry. Cockpit starts on tty1.");
     Ok(())
 }
 
@@ -828,7 +819,7 @@ fn run_active(
                         // the desktop.
                         let _ = cmd_tx.send(Cmd::LaunchDesktop { domid });
                         state.toast = Some((Instant::now(),
-                            "guest already up — putting its desktop on the panel".into(),
+                            "guest already up; desktop on panel".into(),
                             ToastKind::Info));
                     }
                     AutostartAction::AlreadyUp(None) => {
@@ -851,7 +842,7 @@ fn run_active(
                             state.desktop_autolaunch = manifest_name.clone();
                         }
                         state.toast = Some((Instant::now(),
-                            format!("autostart firing: {}",
+                            format!("autostart: {}",
                                 state.config.manifest_path.display()),
                             ToastKind::Info));
                     }
@@ -875,8 +866,7 @@ fn run_active(
                 state.desktop_autolaunch = None; // fire-once
                 let _ = cmd_tx.send(Cmd::LaunchDesktop { domid });
                 state.toast = Some((Instant::now(),
-                    format!("{want} is up — putting its desktop on the panel \
-                             (Super+Shift+Esc returns here)"),
+                    format!("{want} up; desktop on panel (Super+Shift+Esc returns)"),
                     ToastKind::Info));
             }
         }
@@ -903,13 +893,13 @@ fn run_active(
             if let Some(id) = &pass.promoted {
                 state.staging_promoted_banner = Some(id.clone());
                 state.toast = Some((Instant::now(),
-                    format!("boot assets {id} verified + promoted — reboot when ready"),
+                    format!("boot assets {id} promoted; reboot to run"),
                     ToastKind::Info));
             }
             if let Some((id, reason)) = &pass.refused {
                 state.staging_refused_banner = Some((id.clone(), reason.clone()));
                 state.toast = Some((Instant::now(),
-                    format!("boot assets {id} REFUSED — {reason}"),
+                    format!("boot assets {id} REFUSED: {reason}"),
                     ToastKind::Error));
             }
             // The guidance band's two pending cases must track reality
@@ -1098,10 +1088,9 @@ fn render_confirm_reboot(f: &mut Frame, area: Rect) {
         Line::from(Span::styled(" reboot now?",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
         Line::raw(""),
-        Line::from("  Will run `systemctl reboot` and hand off to GRUB."),
-        Line::from("  Pick the 'with Xen hypervisor' entry to land in dom0."),
+        Line::from("  Runs `systemctl reboot`; select the Xen entry in GRUB."),
         Line::raw(""),
-        Line::from(Span::styled("  [y] yes, reboot   [Esc/n] cancel",
+        Line::from(Span::styled("  [y] reboot   [n/Esc] cancel",
             Style::default().fg(Color::Yellow))),
     ];
     let p = Paragraph::new(lines)
@@ -1128,21 +1117,19 @@ struct StaticScreen {
 fn awaiting_reboot_screen() -> StaticScreen {
     StaticScreen {
         title: " awaiting reboot ".into(),
-        headline: "Lifted, but not yet running under Xen.".into(),
+        headline: "Lifted; not running under Xen.".into(),
         body: vec![
-            "xen-system-amd64 is installed, GRUB has the Xen menuentry,".into(),
-            "but you're booted into the bare-metal Ubuntu entry.".into(),
+            "State".into(),
+            "  Xen installed, GRUB Xen entry present, booted bare-metal.".into(),
             "".into(),
-            "  Press [r] to reboot now (will run `systemctl reboot`).".into(),
-            "  Hold Shift at the GRUB menu and pick:".into(),
-            "    Ubuntu GNU/Linux, with Xen hypervisor".into(),
-            "  (may be inside an 'Advanced options' submenu).".into(),
+            "Next".into(),
+            "  [r]  reboot (`systemctl reboot`)".into(),
+            "  GRUB: hold Shift, pick the \"with Xen hypervisor\" entry".into(),
+            "  (may be under Advanced options). Relaunch cockpit after boot.".into(),
             "".into(),
-            "  After Xen boots, relaunch this cockpit — you'll land in".into(),
-            "  Active mode and see Domain-0 + any guests.".into(),
-            "".into(),
-            "  If anything goes wrong: reboot, pick 'Ubuntu' (no Xen),".into(),
-            "  recover. Bare-metal stays the GRUB default until you change it.".into(),
+            "Fallback".into(),
+            "  Reboot and pick the bare-metal entry. It stays the GRUB".into(),
+            "  default until changed ([P] in cockpit).".into(),
         ],
         accent: Color::Yellow,
         allow_reboot: true,
@@ -1153,23 +1140,21 @@ fn awaiting_reboot_screen() -> StaticScreen {
 fn backend_error_screen(e: &str) -> StaticScreen {
     StaticScreen {
         title: " backend error ".into(),
-        headline: "libxl could not be opened.".into(),
+        headline: "libxl unavailable.".into(),
         body: vec![
-            "Detection says we're under Xen, but libxl_ctx_alloc failed.".into(),
-            "This usually means one of:".into(),
-            "  · orchestratord daemon hasn't bound /run/rotten-apple.sock yet".into(),
-            "  · xenstored isn't running (`systemctl status xenstored`)".into(),
-            "  · a libxl version mismatch between the build host and dom0".into(),
-            "  · you booted the bare-metal kernel instead of the Xen entry".into(),
+            "Xen detected, libxl_ctx_alloc failed. Check:".into(),
+            "  - orchestratord has not bound /run/rotten-apple.sock".into(),
+            "  - xenstored not running (`systemctl status xenstored`)".into(),
+            "  - libxl version mismatch between build host and dom0".into(),
+            "  - booted bare-metal kernel instead of the Xen entry".into(),
             "".into(),
-            "Underlying error:".into(),
+            "Error".into(),
             format!("  {e}"),
             "".into(),
-            "Recovery (this screen has escape hatches so cockpit-boot mode".into(),
-            "doesn't strand the box):".into(),
-            "  [s] drop to a root shell on this tty".into(),
-            "  [d] disable cockpit-boot mode and reboot to desktop".into(),
-            "  [q] exit (systemd will retry up to 3 times in 60s, then stop)".into(),
+            "Keys".into(),
+            "  [s]  root shell on this tty".into(),
+            "  [d]  disable cockpit boot mode + reboot to desktop".into(),
+            "  [q]  exit (systemd retries 3 times per 60s, then stops)".into(),
         ],
         accent: Color::Red,
         allow_reboot: false,
@@ -1202,7 +1187,7 @@ fn render_pre_lift(
 
     // Header
     let header = Paragraph::new(
-        " rotten-apple cockpit  ▸  PRE-LIFT  ▸  this host has not been lifted ")
+        " rotten-apple cockpit  ▸  PRE-LIFT  ▸  host not lifted ")
         .block(Block::default().borders(Borders::ALL))
         .style(Style::default().fg(Color::Cyan));
     f.render_widget(header, chunks[0]);
@@ -1227,7 +1212,7 @@ fn render_pre_lift(
             else { String::new() })),
         Line::from(format!("  iommu      {}",
             if det.iommu_in_cmdline { "enabled in cmdline" }
-            else { "NOT in cmdline (passthrough won't work)" })),
+            else { "off in cmdline (no passthrough)" })),
         Line::raw(""),
         Line::from(Span::styled("planned dom0 footprint",
             Style::default().add_modifier(Modifier::BOLD))),
@@ -1241,7 +1226,7 @@ fn render_pre_lift(
             Span::styled("  status     present",
                 Style::default().fg(Color::Green))
         } else {
-            Span::styled("  status     MISSING — pass --manifest <path>",
+            Span::styled("  status     MISSING (--manifest <path>)",
                 Style::default().fg(Color::Red))
         }),
     ];
@@ -1258,7 +1243,7 @@ fn render_pre_lift(
     ];
     if lr.blockers.is_empty() && det.blockers.is_empty() {
         right_lines.push(Line::from(Span::styled(
-            "  (none — lift can proceed)", Style::default().fg(Color::Green))));
+            "  none", Style::default().fg(Color::Green))));
     } else {
         for b in det.blockers.iter().chain(lr.blockers.iter()) {
             right_lines.push(Line::from(format!("  · {b}")));
@@ -1287,16 +1272,16 @@ fn render_pre_lift(
     // Footer
     let footer = if !manifest_exists {
         Line::from(Span::styled(
-            " manifest missing — pass --manifest <path> to enable [e]xecute. [q]uit",
+            " manifest missing (--manifest <path>)   [q] quit",
             Style::default().fg(Color::DarkGray)))
     } else if !lr.blockers.is_empty() || !det.blockers.is_empty() {
         Line::from(Span::styled(
-            " blockers present — resolve them before lifting. [q]uit",
+            " blockers present   [q] quit",
             Style::default().fg(Color::Red)))
     } else {
         Line::from(vec![
-            keybind("e", "xecute lift"), Span::raw("    "),
-            keybind("q", "uit"),
+            keybind("e", " lift"), Span::raw("   "),
+            keybind("q", " quit"),
         ])
     };
     let p = Paragraph::new(footer).alignment(Alignment::Center);
@@ -1312,11 +1297,10 @@ fn render_pre_lift(
             Line::from(Span::styled(" confirm lift",
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
             Line::raw(""),
-            Line::from("  This will run apt-install + write systemd unit"),
-            Line::from("  + add Xen GRUB entry. ~3-5 min. Idempotent."),
-            Line::from("  Bare-metal Ubuntu stays the GRUB default."),
+            Line::from("  Installs Xen, writes systemd unit + Xen GRUB entry."),
+            Line::from("  ~3-5 min, idempotent. Current GRUB default unchanged."),
             Line::raw(""),
-            Line::from(Span::styled("  [y] yes, run lift   [n/Esc] cancel",
+            Line::from(Span::styled("  [y] lift   [n/Esc] cancel",
                 Style::default().fg(Color::Yellow))),
         ];
         let p = Paragraph::new(lines)
@@ -1356,17 +1340,17 @@ fn render_static_screen(f: &mut Frame, s: &StaticScreen) {
 
     let footer = if s.allow_recovery {
         Line::from(vec![
-            keybind("s", "hell"), Span::raw("    "),
-            keybind("d", "esktop-mode + reboot"), Span::raw("    "),
-            keybind("q", "uit"),
+            keybind("s", " root shell"), Span::raw("   "),
+            keybind("d", " desktop boot + reboot"), Span::raw("   "),
+            keybind("q", " quit"),
         ])
     } else if s.allow_reboot {
         Line::from(vec![
-            keybind("r", "eboot now"), Span::raw("    "),
-            keybind("q", "uit"),
+            keybind("r", " reboot"), Span::raw("   "),
+            keybind("q", " quit"),
         ])
     } else {
-        Line::from(vec![keybind("q", "uit")])
+        Line::from(vec![keybind("q", " quit")])
     };
     let p = Paragraph::new(footer).alignment(Alignment::Center);
     f.render_widget(p, chunks[2]);
@@ -1681,7 +1665,7 @@ fn worker_loop_direct(cmd_rx: Receiver<Cmd>, msg_tx: Sender<Msg>) {
             while let Ok(cmd) = cmd_rx.recv() {
                 if matches!(cmd, Cmd::Shutdown) { return }
                 let _ = msg_tx.send(Msg::Event(EventEntry::error(
-                    "backend not available — start cockpit with sudo on dom0")));
+                    "backend unavailable (run as root on dom0)")));
             }
             return;
         }
@@ -1785,7 +1769,7 @@ fn announce_daemon_backend(client: &mut DaemonClient, msg_tx: &Sender<Msg>) {
 
 fn reconnect_daemon_client(msg_tx: &Sender<Msg>) -> Result<DaemonClient, DaemonError> {
     let _ = msg_tx.send(Msg::Event(EventEntry::info(
-        "daemon transport dropped; reconnecting",
+        "daemon dropped; reconnecting",
     )));
     let mut client = DaemonClient::connect_default()?;
     client.handshake()?;
@@ -1953,7 +1937,7 @@ fn create_instance_then_start(
         Ok(e) => e,
         Err(rotten_apple_instances::InstanceError::BaseImageNotFound(_)) => {
             let _ = msg_tx.send(Msg::Event(EventEntry::info(
-                &format!("base image {base} missing; pulling automatically"),
+                &format!("base image {base} missing; pulling"),
             )));
             match ensure_base_image_present(base) {
                 Ok(()) => {
@@ -2248,7 +2232,7 @@ fn launch_desktop(domid: u32) -> EventEntry {
             let _ = Command::new("pkill")
                 .args(["-USR1", "-f", presenter_pattern])
                 .status();
-            return EventEntry::success("desktop: panel re-taken (presenter was already serving)");
+            return EventEntry::success("desktop: panel re-taken (presenter already serving)");
         }
         // Stale — pointed at a domid that is no longer the live guest.
         // Kill it and fall through to spawn a fresh one for `domid`.
@@ -2285,12 +2269,11 @@ fn launch_desktop(domid: u32) -> EventEntry {
     }
     if !has_dev("vdispl") {
         return EventEntry::error(
-            "desktop: vdispl did not attach — no display device for the guest");
+            "desktop: vdispl did not attach (no display device)");
     }
     if !has_dev("vkbd") {
         return EventEntry::error(
-            "desktop: vkbd did not attach — refusing, a desktop with no keyboard \
-             is a trap (see ruling 1b3c4cfa)");
+            "desktop: vkbd did not attach; refusing (no keyboard, ruling 1b3c4cfa)");
     }
 
     // Start the presenter detached, logging to the state volume so a
@@ -2326,14 +2309,14 @@ fn launch_desktop(domid: u32) -> EventEntry {
     for _ in 0..20 {
         if presenter_serving(presenter_pattern, &name) {
             return EventEntry::success(&format!(
-                "desktop: presenter running for domid {domid} — \
+                "desktop: presenter running for domid {domid}; \
                  Super+Shift+Esc returns to the cockpit"));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     EventEntry::error(&format!(
-        "desktop: presenter did NOT come up for domid {domid} within 2s. The panel \
-         will stay dark; this is the presenter, not the guest. Read {log}"))
+        "desktop: presenter did NOT start for domid {domid} within 2s (panel dark; \
+         presenter fault, not guest). See {log}"))
 }
 
 /// PIDs of presenter processes, by the pattern used throughout this file.
@@ -2396,7 +2379,7 @@ GRUB_DEFAULT="{path}"
     let out = Command::new("update-grub").output();
     match out {
         Ok(o) if o.status.success() => EventEntry::success(
-            &format!("Xen entry promoted to GRUB default ({path})")),
+            &format!("Xen entry set as GRUB default ({path})")),
         Ok(o) => EventEntry::error(
             &format!("promote: update-grub exit {}: {}", o.status,
                 String::from_utf8_lossy(&o.stderr))),
@@ -2551,9 +2534,9 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
         // is no engine to talk to. Surface a clear toast instead of
         // silently dropping the request.
         Cmd::SetPolicy { .. } => EventEntry::error(
-            "policy edit requires daemon mode — start orchestratord"),
+            "policy needs daemon mode (start orchestratord)"),
         Cmd::CreateInstance { .. } => EventEntry::error(
-            "instance creation requires daemon mode"),
+            "new guest needs daemon mode (start orchestratord)"),
         Cmd::Shutdown => return,
     };
     let _ = msg_tx.send(Msg::Event(entry));
@@ -3226,7 +3209,7 @@ impl State {
             self.autostart_deadline = None;
             let name = self.primary_guest.clone().unwrap_or_else(|| "the guest".into());
             self.toast(ToastKind::Info,
-                format!("autostart cancelled — Enter on {name} starts it"));
+                format!("autostart cancelled; Enter on {name} starts it"));
             return None;
         }
         // Esc cancels overlay/prompt regardless of mode. One nuance: in the
@@ -3680,7 +3663,7 @@ impl State {
             KeyCode::Char('s') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
-                        "dom0 is the host — already running".into());
+                        "dom0: already running".into());
                     None
                 }
                 Some(d) if matches!(d.state, GuestState::Running | GuestState::Idle) => {
@@ -3696,7 +3679,7 @@ impl State {
             KeyCode::Char('x') => match self.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
                     self.toast(ToastKind::Error,
-                        "dom0 is the host — won't shutdown".into());
+                        "dom0: cannot shut down".into());
                     None
                 }
                 Some(d) => Some(Cmd::Stop {
@@ -3708,7 +3691,7 @@ impl State {
                 match self.selected_domain() {
                     Some(d) if is_dom0(&d.handle) => {
                         self.toast(ToastKind::Error,
-                            "dom0 is the host — won't destroy".into());
+                            "dom0: cannot force-kill".into());
                     }
                     Some(d) => {
                         self.mode = Mode::ConfirmKill { handle: d.handle.clone() };
@@ -3726,18 +3709,18 @@ impl State {
                 match sel {
                     Some(h) if is_dom0(&h) => {
                         self.toast(ToastKind::Error,
-                            "dom0 has no desktop of its own — select a guest".into());
+                            "dom0 has no desktop; select a guest".into());
                         None
                     }
                     Some(h) => match handle_to_domid(&h) {
                         Some(domid) => {
                             self.toast(ToastKind::Info,
-                                "launching desktop on the panel…".into());
+                                "launching desktop on panel…".into());
                             Some(Cmd::LaunchDesktop { domid })
                         }
                         None => {
                             self.toast(ToastKind::Error,
-                                "that guest is not running — start it first".into());
+                                "not running; start it first".into());
                             None
                         }
                     },
@@ -3782,15 +3765,14 @@ impl State {
                 match name.as_deref().and_then(|n| live_domid_by_name(&self.snapshot, n)) {
                     Some(domid) => {
                         self.toast(ToastKind::Info,
-                            "already running — showing it on the panel".into());
+                            "already running; showing on panel".into());
                         Some(Cmd::LaunchDesktop { domid })
                     }
                     None if name.as_deref()
                         .is_some_and(|n| guest_exists_by_name(&self.snapshot, n)) =>
                     {
                         self.toast(ToastKind::Error,
-                            "already exists but is not running — start it, \
-                             don't recreate it".into());
+                            "exists but not running; start it (Enter / [s])".into());
                         None
                     }
                     None => {
@@ -3909,7 +3891,7 @@ impl State {
                 match self.selected_domain() {
                     Some(d) if is_dom0(&d.handle) => {
                         self.toast(ToastKind::Info,
-                            "dom0 console: this is the host you're already on".into());
+                            "dom0 has no guest console; [!] opens a root shell".into());
                     }
                     Some(d) => {
                         match handle_to_domid(&d.handle) {
@@ -4208,7 +4190,7 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
             lines.push(Line::from(format!(
                 "    total physical    {total}{topo}")));
             lines.push(Line::from(format!(
-                "    allocated         {allocated}    (sum of vcpus across {} domain(s))",
+                "    allocated         {allocated}    (sum over {} domain(s))",
                 domains.len())));
             for d in domains {
                 if let Some(st) = &d.status {
@@ -4221,12 +4203,12 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
             // sizing new guests; doesn't account for pinning/credit.
             let free = (total as i64) - (allocated as i64);
             lines.push(Line::from(format!(
-                "    free (logical)    {}    (host has more vcpus than domains use)",
+                "    free (logical)    {}",
                 free.max(0))));
         }
         None => {
             lines.push(Line::from(Span::styled(
-                "    (libxl not reachable — backend reports no physinfo)",
+                "    unavailable (no physinfo from backend)",
                 Style::default().fg(Color::DarkGray))));
         }
     }
@@ -4278,12 +4260,12 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
                 "    free            {:>7} MB ({}%)", free, pct(free))));
             if scrub > 0 {
                 lines.push(Line::from(format!(
-                    "    scrubbing       {:>7} MB    (Xen reclaiming pages)", scrub)));
+                    "    scrubbing       {:>7} MB", scrub)));
             }
         }
         None => {
             lines.push(Line::from(Span::styled(
-                "    (libxl not reachable — backend reports no physinfo)",
+                "    unavailable (no physinfo from backend)",
                 Style::default().fg(Color::DarkGray))));
         }
     }
@@ -4294,14 +4276,14 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
     lines.push(Line::from(Span::styled("  Storage",
         Style::default().add_modifier(Modifier::BOLD))));
     lines.push(Line::from(Span::styled(
-        "    (TODO: instance overlay + image catalog tracking ships with `image pull`)",
+        "    not tracked yet",
         Style::default().fg(Color::DarkGray))));
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled("  GPUs",
         Style::default().add_modifier(Modifier::BOLD))));
     if state.gpus.is_empty() {
         lines.push(Line::from(Span::styled(
-            "    (none detected — headless host?)",
+            "    none detected",
             Style::default().fg(Color::DarkGray))));
     } else {
         for g in &state.gpus {
@@ -4330,31 +4312,25 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
         if leasable == 0 && any_iommu_off {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "    IOMMU is off in the running kernel — no GPUs can be passed",
+                "    IOMMU off in running kernel: no passthrough. The Xen GRUB",
                 Style::default().fg(Color::Yellow))));
             lines.push(Line::from(Span::styled(
-                "    through. The latest install (`sudo rotten-apple update`)",
+                "    entry already sets iommu=on intel_iommu=on amd_iommu=on;",
                 Style::default().fg(Color::Yellow))));
             lines.push(Line::from(Span::styled(
-                "    already wrote `iommu=on intel_iommu=on amd_iommu=on` to the",
-                Style::default().fg(Color::Yellow))));
-            lines.push(Line::from(Span::styled(
-                "    Xen GRUB entry — reboot to apply.",
+                "    reboot to apply.",
                 Style::default().fg(Color::Yellow))));
         } else if leasable == 0 {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "    no GPUs available for passthrough on this host. Guests get",
-                Style::default().fg(Color::DarkGray))));
-            lines.push(Line::from(Span::styled(
-                "    virtio-gpu (Linux/Windows) or qxl (legacy) — basic 2D + 3D.",
+                "    no passthrough-capable GPU; guests use virtio-gpu or qxl.",
                 Style::default().fg(Color::DarkGray))));
         }
     }
 
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "  j/k u/d scroll · Esc closes",
+        "  [j/k] [u/d] scroll   [g] top   [Esc] close",
         Style::default().fg(Color::DarkGray))));
 
     // Clamp so paging can never run off into blank space — the last
@@ -4374,13 +4350,12 @@ fn render_host_resources_overlay(f: &mut Frame, area: Rect, state: &State, scrol
 fn render_confirm_promote(f: &mut Frame, area: Rect) {
     let card = widgets::confirm_card(
         "promote default",
-        "promote Xen entry to GRUB default?",
+        "set Xen as GRUB default?",
         vec![
-            Line::from("  Future boots will land in Xen unless you pick another"),
-            Line::from("  entry from the GRUB menu (hold Shift at boot)."),
-            Line::from("  Bare-metal Ubuntu remains a menu choice — not deleted."),
+            Line::from("  Later boots default to Xen. Other entries stay in the"),
+            Line::from("  GRUB menu (hold Shift at boot)."),
         ],
-        "yes, promote",
+        "promote",
         64,
     );
     widgets::render_overlay_card(f, area, card);
@@ -4391,11 +4366,11 @@ fn render_confirm_boot_mode(
 ) {
     let (headline, blurb) = match target {
         BootMode::Cockpit => (
-            "switch boot to cockpit-only?",
-            "  Next boot will land in the cockpit on tty1; the desktop\n  will not auto-start. Reverse with [B] or `boot-mode desktop`."),
+            "boot to cockpit?",
+            "  Next boot: cockpit on tty1, display manager not started.\n  Reverse with [B] or `boot-mode desktop`."),
         BootMode::Desktop => (
-            "switch boot to desktop?",
-            "  Next boot will return to the standard Ubuntu desktop.\n  The cockpit getty override is removed; DM unmasked."),
+            "boot to desktop?",
+            "  Next boot: display manager. Cockpit getty override removed,\n  DM unmasked."),
     };
     let mut body = vec![
         Line::from(format!("  current: {}    →    target: {}",
@@ -4406,7 +4381,7 @@ fn render_confirm_boot_mode(
         body.push(Line::from(blurb_line.to_string()));
     }
     let card = widgets::confirm_card(
-        "boot mode", headline, body, "yes", 68,
+        "boot mode", headline, body, "switch", 68,
     );
     widgets::render_overlay_card(f, area, card);
 }
@@ -4446,19 +4421,19 @@ fn primary_status(state: &State) -> PrimaryStatus {
 
 /// Say where we are, in words a person who did not write this can read.
 fn guidance(state: &State) -> Guidance {
-    let name = state.primary_guest.as_deref().unwrap_or("your desktop");
+    let name = state.primary_guest.as_deref().unwrap_or("primary guest");
 
     if let Some(e) = &state.backend_error {
         return Guidance {
             headline: "Xen isn't answering.".into(),
-            action: Some("press [r] to retry".into()),
-            detail: Some(format!("The hypervisor backend failed to start: {e}")),
+            action: Some("[r] retry".into()),
+            detail: Some(format!("backend: {e}")),
             tone: GuidanceTone::Problem,
         };
     }
     if state.snapshot.is_none() {
         return Guidance {
-            headline: "Starting up — talking to Xen…".into(),
+            headline: "Connecting to Xen…".into(),
             action: None,
             detail: None,
             tone: GuidanceTone::Working,
@@ -4469,8 +4444,8 @@ fn guidance(state: &State) -> Guidance {
     if let Some(deadline) = state.autostart_deadline {
         let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
         return Guidance {
-            headline: format!("Starting {name} automatically in {}s…", secs + 1),
-            action: Some("press any key to stay here instead".into()),
+            headline: format!("Autostart {name} in {}s", secs + 1),
+            action: Some("any key cancels".into()),
             detail: None,
             tone: GuidanceTone::Working,
         };
@@ -4485,10 +4460,9 @@ fn guidance(state: &State) -> Guidance {
     if let Some((id, reason)) = &state.staging_refused_banner {
         return Guidance {
             headline: format!("{id} was REFUSED — it will NOT boot."),
-            action: Some("push a corrected, signed candidate to replace it".into()),
+            action: Some("push a corrected, signed candidate".into()),
             detail: Some(format!(
-                "{reason} — the live boot assets are untouched; the [!] \
-                 break-glass shell can inspect pending if you need to look"
+                "{reason} — live boot assets untouched; [!] root shell to inspect pending"
             )),
             tone: GuidanceTone::Problem,
         };
@@ -4499,10 +4473,9 @@ fn guidance(state: &State) -> Guidance {
     if let Some(id) = &state.staging_promoted_banner {
         return Guidance {
             headline: format!("New boot assets promoted ({id})."),
-            action: Some("reboot when ready — the next boot runs them".into()),
-            detail: Some("signature verified against the pinned master keys; \
-                          the recovery entry and bare-metal Ubuntu remain \
-                          untouched".into()),
+            action: Some("reboot to run them".into()),
+            detail: Some("signature verified against pinned master keys; \
+                          recovery and bare-metal entries untouched".into()),
             tone: GuidanceTone::Ready,
         };
     }
@@ -4518,12 +4491,10 @@ fn guidance(state: &State) -> Guidance {
         let plural = if n == 1 { "" } else { "s" };
         return Guidance {
             headline: format!("{n} boot-asset candidate{plural} pushed but UNSIGNED."),
-            action: Some("re-run seal — it signs and pushes in one step".into()),
-            detail: Some("a `seal` normally signs the instant it pushes; this \
-                          usually means one was interrupted mid-ceremony or \
-                          deliberately courier-split — it promotes itself the \
-                          moment a valid signature lands, no other action \
-                          needed".into()),
+            action: Some("re-run seal (signs and pushes in one step)".into()),
+            detail: Some("seal normally signs on push; likely interrupted or \
+                          courier-split. Promotes itself once a valid signature \
+                          lands.".into()),
             tone: GuidanceTone::Working,
         };
     }
@@ -4535,10 +4506,10 @@ fn guidance(state: &State) -> Guidance {
     // told the operator to redo a YubiKey ceremony they did not need).
     if state.staging_pending.signed_pending > 0 {
         return Guidance {
-            headline: "Signed boot assets queued — promoting shortly.".into(),
+            headline: "Signed boot assets queued.".into(),
             action: None,
-            detail: Some("signature already verified; the next background \
-                          pass makes it live — nothing to do".into()),
+            detail: Some("signature verified; goes live on the next background \
+                          pass".into()),
             tone: GuidanceTone::Working,
         };
     }
@@ -4551,14 +4522,14 @@ fn guidance(state: &State) -> Guidance {
         PrimaryStatus::Running => Guidance {
             headline: format!("{name} is running."),
             action: None,
-            detail: Some("select it in the list — Enter puts it on this \
-                          screen; Ctrl-] comes back here".into()),
+            detail: Some("[Enter]/[t] text console (Ctrl-] returns)   \
+                          [D] desktop on panel (Super+Shift+Esc returns)".into()),
             tone: GuidanceTone::Ready,
         },
         PrimaryStatus::Stopped => Guidance {
             headline: format!("{name} is off."),
             action: None,
-            detail: Some("select it in the list — Enter starts it".into()),
+            detail: Some("select it: Enter starts it".into()),
             tone: GuidanceTone::Ready,
         },
         PrimaryStatus::NotCreated => match &state.last_create_error {
@@ -4567,23 +4538,22 @@ fn guidance(state: &State) -> Guidance {
             // their computer didn't start.
             Some(e) => Guidance {
                 headline: format!("{name} didn't start."),
-                action: Some("[?] explains this screen".into()),
+                action: Some("[Enter] on the ◌ row retries".into()),
                 detail: Some(format!(
-                    "{} — select it at the bottom of the list; Enter retries",
+                    "{} Enter retries.",
                     humanize_error(e).0)),
                 tone: GuidanceTone::Problem,
             },
             None => Guidance {
-                headline: format!("{name} isn't created yet."),
+                headline: format!("{name} not created."),
                 action: None,
-                detail: Some("select it at the bottom of the list — Enter \
-                              creates and starts it".into()),
+                detail: Some("select the ◌ row: Enter creates and starts it".into()),
                 tone: GuidanceTone::Ready,
             },
         },
         PrimaryStatus::NoPrimaryConfigured => Guidance {
-            headline: "No guest is configured on this host.".into(),
-            action: Some("press [n] to create one".into()),
+            headline: "No guest configured.".into(),
+            action: Some("[n] new guest".into()),
             detail: None,
             tone: GuidanceTone::Working,
         },
@@ -4606,22 +4576,21 @@ fn humanize_error(raw: &str) -> (String, Option<String>) {
     // so — plus where the evidence went.
     if lower.contains("rc=-6") || lower.contains("error code 6") || lower.contains("inval") {
         return (
-            "Xen rejected the guest's configuration. This is a rotten-apple bug, \
-             not something you did — the full report was saved to \
-             /var/lib/rotten-apple/log/."
+            "Xen rejected the guest configuration (rotten-apple bug). \
+             Report saved to /var/lib/rotten-apple/log/."
                 .into(),
             detail,
         );
     }
     if lower.contains("not found") || lower.contains("no such file") {
         return (
-            "Something the guest needs is missing from disk (see the detail below)."
+            "A file the guest needs is missing (see detail)."
                 .into(),
             detail,
         );
     }
     if lower.contains("nomem") {
-        return ("Not enough free memory on the host to start it.".into(), detail);
+        return ("Not enough free host memory.".into(), detail);
     }
     // InsufficientResources covers more than memory — the backend uses it
     // for unresolvable disks too. Claiming "not enough memory" for a disk
@@ -4629,17 +4598,16 @@ fn humanize_error(raw: &str) -> (String, Option<String>) {
     // metal boot #6. Don't guess the noun; point at the sentence below.
     if lower.contains("insufficient") {
         return (
-            "The host is missing something this guest needs — the detail \
-             below names it."
+            "Host lacks a resource this guest needs (see detail)."
                 .into(),
             detail,
         );
     }
     if lower.contains("permission") || lower.contains("denied") {
-        return ("Permission denied — dom0 couldn't reach a device it needs.".into(), detail);
+        return ("Permission denied: dom0 cannot reach a required device.".into(), detail);
     }
     // Unknown: don't invent a story. Say plainly that we don't know.
-    ("It failed for a reason we don't have a friendly explanation for yet.".into(), detail)
+    ("Failed; no friendly explanation for this error.".into(), detail)
 }
 
 /// The band between the header and the body: one sentence, one key. This is
@@ -4695,13 +4663,14 @@ fn render_header(f: &mut Frame, state: &State, area: Rect) {
                 .map(|s| s.domains.len()).unwrap_or(0);
             let host_summary = format_host_summary(state);
             vec![
-                Line::from(format!(" rotten-apple cockpit  |  {b}  |  libxl {v}  |  {src} ")),
-                Line::from(format!(" domains: {domain_count}  |  {host_summary}  |  [H] host details ")),
+                Line::from(format!(" rotten-apple cockpit  |  {b}  |  Xen/libxl {v}  |  {src}  |  boot: {} ",
+                    state.boot_mode.label())),
+                Line::from(format!(" domains {domain_count}  |  {host_summary}  |  [H] host ")),
             ]
         }
         (_, _, Some(_)) => vec![
             Line::from(" rotten-apple cockpit "),
-            Line::from(" backend unavailable "),
+            Line::from(" backend unavailable  |  [r] retry  [!] root shell  [q] quit "),
         ],
         _ => vec![
             Line::from(" rotten-apple cockpit "),
@@ -4728,7 +4697,7 @@ fn net_line(state: &State) -> Line<'static> {
     };
     match &net.uplink {
         None => Line::from(Span::styled(
-            " net: NO UPLINK — no radio/NIC visible; guests NAT nowhere",
+            " net: NO UPLINK (no radio/NIC visible)",
             Style::default().fg(Color::Red))),
         Some(u) => {
             let arrow = if net.uplink_up { "↑" } else { "·" };
@@ -4758,7 +4727,7 @@ fn net_line(state: &State) -> Line<'static> {
             // itself names the fix-it key (operator: "no indication about
             // pressing N for the wifi menu").
             if !matches!(color, Color::Green) {
-                s.push_str("  ·  [N] WiFi panel");
+                s.push_str("  ·  [N] network");
             }
             Line::from(Span::styled(s, Style::default().fg(color)))
         }
@@ -4790,13 +4759,25 @@ fn format_host_summary(state: &State) -> String {
             t as f64 / 1024.0),
         None => "RAM —".into(),
     };
-    format!("{cpu_part}  {mem_part}")
+    let free_part = host.free_memory_mb
+        .map(|m| format!("free {:.1} GB", m as f64 / 1024.0))
+        .unwrap_or_default();
+    let dom0_part = snap.domains.iter()
+        .find(|d| is_dom0(&d.handle))
+        .and_then(|d| d.status.as_ref())
+        .map(|st| format!("dom0 {} MB", st.memory_mb))
+        .unwrap_or_default();
+    [cpu_part, mem_part, free_part, dom0_part]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 fn render_body(f: &mut Frame, state: &mut State, area: Rect) {
     let split = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(area);
 
     render_domain_list(f, state, split[0]);
@@ -4807,30 +4788,27 @@ fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
     let ghost = state.ghost_primary().map(str::to_string);
     let mut items: Vec<ListItem> = match &state.snapshot {
         None => vec![
-            ListItem::new("(connecting to backend …)").dim(),
+            ListItem::new("  connecting to backend…").dim(),
             ListItem::new("").dim(),
-            ListItem::new("  if this hangs, press ? for help or [s]hell").dim(),
+            ListItem::new("  [?] help   [!] root shell").dim(),
         ],
         Some(s) if s.domains.is_empty() && ghost.is_none() => vec![
-            ListItem::new("  no domains running yet").dim(),
+            ListItem::new("  no domains").dim(),
             ListItem::new("").dim(),
             ListItem::new(Line::from(vec![
-                Span::raw("  press "),
-                Span::styled("[n]", Style::default().fg(Color::Yellow)
+                Span::styled("  [n]", Style::default().fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)),
-                Span::raw(" to spawn one from a cloud image,"),
+                Span::raw(" new guest from base image"),
             ])),
             ListItem::new(Line::from(vec![
-                Span::raw("        "),
-                Span::styled("[c]", Style::default().fg(Color::Yellow)
+                Span::styled("  [c]", Style::default().fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)),
-                Span::raw(" to use the active manifest,"),
+                Span::raw(" create primary from manifest"),
             ])),
             ListItem::new(Line::from(vec![
-                Span::raw("        "),
-                Span::styled("[H]", Style::default().fg(Color::Yellow)
+                Span::styled("  [H]", Style::default().fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)),
-                Span::raw(" to see total host resources first."),
+                Span::raw(" host resources"),
             ])),
         ],
         Some(s) => s.domains.iter().map(|d| {
@@ -4840,11 +4818,12 @@ fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
                 .unwrap_or_else(|| "    ?M".into());
             let line = Line::from(vec![
                 Span::styled(format!("{sym} "), Style::default().fg(color)),
-                Span::raw(format!("{:<14}", truncate(&d.name, 14))),
-                Span::raw(format!(" {mem}")),
-                Span::raw(format!(" {:<8}", state_label(&d.state))),
-                Span::styled(format!("[{}]", d.handle),
+                Span::styled(format!("{:>2} ", truncate(&d.handle.to_string(), 2)),
                     Style::default().fg(Color::DarkGray)),
+                Span::raw(format!("{:<12} ", truncate(&d.name, 12))),
+                Span::styled(format!("{:<7} ", state_label(&d.state)),
+                    Style::default().fg(color)),
+                Span::raw(mem),
             ]);
             ListItem::new(line)
         }).collect(),
@@ -4856,15 +4835,15 @@ fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
     if let Some(name) = ghost {
         items.push(ListItem::new(Line::from(vec![
             Span::styled("◌ ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("{:<14}", truncate(&name, 14)),
+            Span::styled(format!("   {:<12} ", truncate(&name, 12)),
                 Style::default().fg(Color::DarkGray)),
-            Span::styled("     —  not created", Style::default().fg(Color::DarkGray)),
+            Span::styled("absent", Style::default().fg(Color::DarkGray)),
         ])));
     }
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" domains ");
+        .title(" domains: id name state mem ");
     // Use an explicit foreground/background pair instead of REVERSED:
     // REVERSED swaps the row's fg/bg with the terminal's defaults, which
     // bleeds into adjacent cells on terminals that don't reset cleanly
@@ -4914,7 +4893,7 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
             Line::from(Span::raw(e.clone())),
             Line::raw(""),
             Line::from(Span::styled(
-                "Run with sudo on a Xen dom0 host.",
+                "Requires root on a Xen dom0.",
                 Style::default().fg(Color::DarkGray))),
         ],
         (None, _) if matches!(state.selection_action(),
@@ -4924,10 +4903,10 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
                 Line::from(Span::styled(format!("◌ {name}"),
                     Style::default().add_modifier(Modifier::BOLD))),
                 Line::raw(""),
-                Line::from(Span::raw("Not created yet on this boot.")),
+                Line::from(Span::raw("not created")),
                 Line::raw(""),
                 Line::from(Span::styled(
-                    "Enter creates and starts it from the manifest",
+                    "[Enter] create + start from manifest",
                     Style::default().fg(Color::Green))),
                 Line::from(Span::styled(
                     format!("({})", state.config.manifest_path.display()),
@@ -4948,9 +4927,9 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
                     Span::raw("  "),
                     Span::styled(state_label(&d.state),
                         Style::default().fg(color)),
-                    Span::raw(format!("  [{}]", d.handle)),
                 ]),
                 Line::raw(""),
+                Line::from(format!("  domid   {}", d.handle)),
             ];
             if let Some(st) = &d.status {
                 let mem_line = if st.memory_max_mb > 0 && st.memory_max_mb != st.memory_mb {
@@ -4979,7 +4958,7 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
                 }
             } else {
                 lines.push(Line::from(Span::styled(
-                    "  (status unavailable — domain may have been destroyed)",
+                    "  status unavailable (domain gone?)",
                     Style::default().fg(Color::DarkGray))));
             }
             lines
@@ -4991,8 +4970,8 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
 
 fn render_event_log(f: &mut Frame, state: &State, area: Rect) {
     let title = match state.event_verbosity {
-        EventVerbosity::All        => " events ".to_string(),
-        v                          => format!(" events ({}) — [V] cycle ", v.label()),
+        EventVerbosity::All        => " events  [V] filter  [L] clear ".to_string(),
+        v                          => format!(" events ({}) [V] cycle ", v.label()),
     };
     let mut lines: Vec<Line> = Vec::new();
     for e in state.events.iter()
@@ -5063,16 +5042,20 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
         // navigation key — just the meaningful ones the user might miss.
         Mode::HelpOverlay { .. } => {
             push(&mut primary, "j/k u/d", " scroll");
-            push(&mut primary, "Esc", " close");
+            push(&mut primary, "Esc/q/?", " close");
         }
-        Mode::HostResourcesOverlay { .. } | Mode::FirstRunWelcome => {
-            push(&mut primary, "Esc", " or any key to dismiss");
+        Mode::HostResourcesOverlay { .. } => {
+            push(&mut primary, "j/k u/d g", " scroll/top");
+            push(&mut primary, "Esc/q/H", " close");
+        }
+        Mode::FirstRunWelcome => {
+            push(&mut primary, "any key", " continue");
         }
         Mode::ConfirmKill { .. }
         | Mode::ConfirmQuit
         | Mode::ConfirmPromote
         | Mode::ConfirmBootMode { .. } => {
-            push(&mut primary, "y", "es");
+            push(&mut primary, "y", " confirm");
             push(&mut primary, "n/Esc", " cancel");
         }
         Mode::BalloonPrompt { entry_mode, .. } => {
@@ -5090,25 +5073,27 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Esc", " cancel");
         }
         Mode::PolicyEditor { .. } => {
-            push(&mut primary, "Tab", " field");
+            push(&mut primary, "Tab/↑/↓", " field");
             push(&mut primary, "←/→", " value");
             push(&mut primary, "Enter", " apply");
             push(&mut primary, "Esc", " cancel");
         }
         Mode::InstanceWizard { .. } => {
-            push(&mut primary, "Tab", " field");
+            push(&mut primary, "Tab/↑/↓", " field");
+            push(&mut primary, "←/→", " value");
             push(&mut primary, "Enter", " create + start");
             push(&mut primary, "Esc", " cancel");
         }
         Mode::NetworkPanel { psk, .. } => {
             if psk.is_some() {
                 push(&mut primary, "Enter", " join");
-                push(&mut primary, "Esc", " cancel entry");
+                push(&mut primary, "Tab", " show/hide");
+                push(&mut primary, "Esc", " cancel");
             } else {
                 push(&mut primary, "↑/↓", " select");
                 push(&mut primary, "Enter", " join");
-                push(&mut primary, "r", "escan");
-                push(&mut primary, "i", "nfo (why not connected?)");
+                push(&mut primary, "r", " rescan");
+                push(&mut primary, "i", " info");
                 push(&mut primary, "l", " renew lease");
                 push(&mut primary, "u/d", " page");
                 push(&mut primary, "Esc", " close");
@@ -5133,49 +5118,43 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
                     Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
                 primary.push(Span::styled(
                     match act {
-                        SelectionAction::AttachConsole(_) => " show on screen",
-                        SelectionAction::StartGuest(_)    => " start it",
-                        SelectionAction::CreatePrimary    => " create + start it",
+                        SelectionAction::AttachConsole(_) => " console",
+                        SelectionAction::StartGuest(_)    => " start",
+                        SelectionAction::CreatePrimary    => " create + start",
                     },
                     Style::default().fg(Color::Green)));
             }
             match state.selected_domain() {
                 Some(d) if is_dom0(&d.handle) => {
-                    push(&mut primary, "b", "memory");
-                    push(&mut primary, "M", "policy");
+                    push(&mut primary, "b", " memory");
+                    push(&mut primary, "M", " policy");
                 }
                 Some(d) => {
                     let running = matches!(d.state,
                         GuestState::Running | GuestState::Idle);
                     if running {
-                        // The desktop is the product — offer it FIRST,
-                        // before the terminal. An operator who can't find
-                        // how to get their desktop onto the panel has no
-                        // way to discover the capability exists at all.
-                        push(&mut primary, "D", "esktop on panel");
-                        push(&mut primary, "t", "erminal");
-                        push(&mut primary, "x", " shut down");
+                        push(&mut primary, "D", " desktop");
+                        push(&mut primary, "x", " shutdown");
                     }
-                    push(&mut primary, "b", "memory");
+                    push(&mut primary, "b", " memory");
+                    if running {
+                        push(&mut primary, "M", " policy");
+                    }
                     // Destructive, and it must LOOK destructive.
                     if !primary.is_empty() { primary.push(Span::raw("  ")); }
-                    primary.push(Span::styled("[X] force-kill",
+                    primary.push(Span::styled("[X] kill",
                         Style::default().fg(Color::Red)));
                 }
                 None => {}
             }
-            dim_push(&mut secondary, "↑/↓", " select");
-            dim_push(&mut secondary, "n", "ew guest");
-            dim_push(&mut secondary, "N", "etwork/WiFi");
-            dim_push(&mut secondary, "H", "ost info");
-            // No footer hint for boot-asset staging (B2, ruling 4f6f4ab1):
-            // the guidance band above already raises every state that
-            // matters (promoted / refused / pushed-but-unsigned) without a
-            // key to press or a panel to open.
-            dim_push(&mut secondary, "r", "efresh");
-            dim_push(&mut secondary, "q", "uit");
+            dim_push(&mut secondary, "n", " new");
+            dim_push(&mut secondary, "N", " net");
+            dim_push(&mut secondary, "H", " host");
+            dim_push(&mut secondary, "B", " boot");
+            dim_push(&mut secondary, "r", " refresh");
+            dim_push(&mut secondary, "q", " quit");
             if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
-            secondary.push(Span::styled("[?] help — what is this screen?",
+            secondary.push(Span::styled("[?] all keys",
                 Style::default().fg(Color::Yellow)));
         }
     }
@@ -5301,38 +5280,39 @@ fn passwd_uid_gid(user: &str) -> Option<(u32, u32)> {
 }
 
 /// First-launch welcome — the rainbow road's starting line. Pinned to
-/// roughly 70x18; centered. Plain language, action-oriented, dismiss
-/// with any key. Marker is written when dismissed so subsequent launches
+/// roughly 70x20; centered. Key table, dismiss with any key. Marker is written when dismissed so subsequent launches
 /// skip it. Delete `~/.config/rotten-apple/welcomed` to see it again.
 fn render_first_run_welcome(f: &mut Frame, area: Rect, _state: &State) {
     let w = area.width.min(72);
     let h = area.height.min(20);
     let overlay = centered_rect_abs(w, h, area);
     f.render_widget(Clear, overlay);
+    let k = |key: &'static str, d: &'static str| Line::from(vec![
+        Span::styled(format!("  {key:<18}"), Style::default().fg(Color::Yellow)),
+        Span::raw(d),
+    ]);
     let lines = vec![
-        Line::from(Span::styled("welcome to rotten-apple",
+        Line::from(Span::styled("rotten-apple cockpit",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
         Line::raw(""),
-        Line::from("This is the cockpit — your single surface for managing the"),
-        Line::from("hypervisor below you and the guests on top of it."),
-        Line::raw(""),
-        Line::from(Span::styled("  the keys that matter most:",
+        Line::from(Span::styled("  Core keys",
             Style::default().add_modifier(Modifier::BOLD))),
-        Line::from("    ?    open the full help overlay (also: F1)"),
-        Line::from("    H    host resources — CPU + RAM, what's allocated where"),
-        Line::from("    n    new instance — pull a base image and spawn a fresh VM"),
-        Line::from("    M    edit a domain's memory policy (engine enforces it)"),
-        Line::from("    B    toggle next-boot UI (cockpit ⇄ desktop)"),
-        Line::from("    q    quit (Ctrl-C also works anywhere)"),
+        k("[↑↓]", "select domain"),
+        k("[Enter]", "act on selection (footer shows the action)"),
+        k("[D]", "guest desktop on panel"),
+        k("[t]", "guest text console"),
+        k("[b] [M]", "memory balloon / policy"),
+        k("[n] [N]", "new guest / network"),
+        k("[H]", "host resources"),
+        k("[?]", "all keys"),
+        k("[q]", "quit (confirm)"),
         Line::raw(""),
-        Line::from(Span::styled(
-            "  if anything looks weird, press ? — every action is reachable",
-            Style::default().fg(Color::DarkGray))),
-        Line::from(Span::styled(
-            "  from a single keystroke. nothing is hidden behind menus.",
-            Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled("  Returning to the cockpit",
+            Style::default().add_modifier(Modifier::BOLD))),
+        k("[Super+Shift+Esc]", "from a guest desktop (keeps running)"),
+        k("[Ctrl+]]", "from a text console"),
         Line::raw(""),
-        Line::from(Span::styled("  press any key to begin",
+        Line::from(Span::styled("  [any key] continue",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
     ];
     let p = Paragraph::new(lines)
@@ -5342,68 +5322,71 @@ fn render_first_run_welcome(f: &mut Frame, area: Rect, _state: &State) {
     f.render_widget(p, overlay);
 }
 
-/// Help. It used to be a keyboard reference — twenty keys, no context — which
-/// is only useful to someone who already knows what the screen IS. Explain
-/// that first. Nobody needs `[M] edit memory policy` until they understand
-/// that their laptop is now a hypervisor and their Ubuntu is a guest on it.
+/// Help: the complete key reference, grouped. The two escape chords that
+/// live OUTSIDE the cockpit (guest desktop, text console) come first —
+/// they are the keys an operator stranded inside a guest needs most.
 fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
     let head = |s: &'static str| Line::from(Span::styled(s,
         Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
-    let body = |s: &'static str| Line::from(Span::styled(s,
-        Style::default().fg(Color::Gray)));
     let key = |k: &'static str, d: &'static str| Line::from(vec![
-        Span::styled(format!("  {k:<9}"), Style::default().fg(Color::Yellow)),
+        Span::styled(format!("  {k:<18}"), Style::default().fg(Color::Yellow)),
         Span::styled(d, Style::default().fg(Color::Gray)),
+    ]);
+    let chord = |k: &'static str, d: &'static str| Line::from(vec![
+        Span::styled(format!("  {k:<18}"),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::styled(d, Style::default().fg(Color::White)),
     ]);
 
     let lines = vec![
-        head("WHAT IS THIS SCREEN?"),
-        body("  Your laptop now boots a tiny hypervisor (Xen) instead of booting"),
-        body("  Ubuntu directly. This is its control panel. Your real Ubuntu is"),
-        body("  still here, untouched — it now runs as a guest ON TOP of this,"),
-        body("  and this screen is how you start it and show it."),
+        head("RETURN TO COCKPIT (handled outside the cockpit)"),
+        chord("[Super+Shift+Esc]", "guest desktop on panel -> cockpit; desktop keeps running"),
+        chord("[Ctrl+]]", "guest text console -> cockpit"),
         Line::raw(""),
-        body("  Nothing here can hurt your Ubuntu install. To go back to booting"),
-        body("  it normally, reboot and pick 'Ubuntu' at the boot menu."),
+        head("NAVIGATE"),
+        key("[↑] [↓] [j] [k]", "select domain"),
+        key("[d] [u]", "page down / up (also PgDn / PgUp)"),
+        key("[Enter]", "context action, shown in footer:"),
+        key("", "running guest: text console; stopped: start;"),
+        key("", "[◌] row: create + start; dom0: none"),
         Line::raw(""),
-        head("THE ONLY TWO KEYS YOU NEED"),
-        key("↑ ↓", "pick a machine from the list (your desktop is there"),
-        body("            even before it exists — the dim ◌ row)"),
-        key("Enter", "act on what you picked — create it, start it, or show"),
-        body("            it on this screen. The green hint at the bottom"),
-        body("            always says exactly what Enter will do. Always safe."),
+        head("GUEST (selected domain)"),
+        key("[s]", "start"),
+        key("[x]", "shutdown (graceful)"),
+        Line::from(vec![
+            Span::styled(format!("  {:<18}", "[X]"), Style::default().fg(Color::Red)),
+            Span::styled("force-kill, confirm; unsaved guest state is lost",
+                Style::default().fg(Color::Gray)),
+        ]),
+        key("[c] [C]", "primary guest: create from manifest, or show it if running"),
+        key("[n]", "new guest wizard (id, base image, memory, vcpus)"),
+        key("[b]", "memory balloon (Tab: presets / MB / %)"),
+        key("[M] [m]", "memory policy: min / max / cooldown"),
         Line::raw(""),
-        head("IF YOU WANT MORE"),
-        key("D", "put its DESKTOP on this laptop's screen — your real"),
-        body("            Ubuntu desktop, mouse and keyboard and all."),
-        body("            Super+Shift+Esc brings you back here, and the"),
-        body("            desktop keeps running while you are away."),
-        key("t", "its text console (Ctrl-] comes back here)"),
-        key("x", "shut it down politely"),
-        key("X", "force-kill it — unsaved work in the guest is lost"),
-        key("b", "give it more or less memory"),
-        key("n", "create a new guest"),
-        key("H", "what hardware this host has, and who's using it"),
-        key("N", "WiFi — scan, join a network, renew the lease (dom0 radio)"),
-        key("r", "refresh — r always means refresh/rescan, everywhere"),
-        key("u d", "page long lists (no PgUp/PgDn needed)"),
-        key("Esc", "back out of any panel or prompt"),
-        key("q", "quit the cockpit (it comes straight back)"),
+        head("DISPLAY & CONSOLE"),
+        key("[D]", "desktop on panel"),
+        key("[t] [T]", "text console"),
+        key("[!]", "dom0 root shell (busybox sh); exit / Ctrl-D returns"),
         Line::raw(""),
-        Line::from(Span::styled("ADVANCED — skilled operators only",
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
-        key("!", "dom0 break-glass shell (busybox /bin/sh). Sitting at this"),
-        body("            panel already means you control dom0 — this just"),
-        body("            surfaces it. `exit` or Ctrl-D returns to the cockpit."),
+        head("HOST"),
+        key("[H] [h]", "host resources: CPU, RAM, GPUs"),
+        key("[N]", "network panel: WiFi scan, join, renew lease"),
+        key("[B]", "boot mode: cockpit <-> desktop at next boot, confirm"),
+        key("[P] [p]", "promote Xen entry to GRUB default, confirm"),
         Line::raw(""),
-        head("IF SOMETHING WENT WRONG"),
-        body("  Every failure is written to /var/lib/rotten-apple/log/ , which"),
-        body("  lives on the internal disk and survives reboots. You don't need"),
-        body("  a USB stick. Reboot into Ubuntu and run:"),
-        Line::from(Span::styled("    sudo scripts/read_dom0_state.sh",
-            Style::default().fg(Color::Cyan))),
+        head("COCKPIT"),
+        key("[r] [R]", "refresh"),
+        key("[L] [l]", "clear event log"),
+        key("[V] [v]", "cycle event verbosity"),
+        key("[?] [F1]", "this help"),
+        key("[Esc]", "close overlay / cancel"),
+        key("[q] [Q]", "quit, confirm"),
+        key("[Ctrl+C]", "quit, no confirm"),
         Line::raw(""),
-        Line::from(Span::styled("j/k scroll · Esc goes back",
+        head("LOGS"),
+        key("", "/var/lib/rotten-apple/log/ (persists across reboots)"),
+        Line::raw(""),
+        Line::from(Span::styled("[j/k] [u/d] scroll   [Esc] close",
             Style::default().fg(Color::DarkGray))),
     ];
     let overlay = centered_rect(72, 88, area);
@@ -5432,10 +5415,10 @@ fn render_balloon_prompt(
     };
     let floor_line = if is_dom0(handle) {
         Span::styled(
-            format!("  dom0: floor is {DOM0_FLOOR_MB}M (kernel-survival); ceiling is dom0_max_mem"),
+            format!("  dom0 floor {DOM0_FLOOR_MB} M; ceiling dom0_max_mem"),
             Style::default().fg(Color::DarkGray))
     } else {
-        Span::styled("  any value in [min, max] from the manifest",
+        Span::styled("  range: manifest min..max",
             Style::default().fg(Color::DarkGray))
     };
     let mode_line = Line::from(vec![
@@ -5443,7 +5426,7 @@ fn render_balloon_prompt(
         Span::styled(entry_mode.label(),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::raw("   "),
-        Span::styled("[Tab] cycles entry mode",
+        Span::styled("[Tab] cycle entry mode",
             Style::default().fg(Color::DarkGray)),
     ]);
     let target_line = match entry_mode {
@@ -5460,7 +5443,7 @@ fn render_balloon_prompt(
                 Span::styled(preview,
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::raw(" MB    "),
-                Span::styled("digits + Backspace; Enter applies",
+                Span::styled("[0-9] [BkSp] [Enter] apply",
                     Style::default().fg(Color::DarkGray)),
             ])
         }
@@ -5486,13 +5469,13 @@ fn render_balloon_prompt(
                 Span::styled(computed_str,
                     Style::default().fg(Color::Cyan)),
                 Span::raw("    "),
-                Span::styled("0-100 + Backspace; Enter applies",
+                Span::styled("[0-100] [BkSp] [Enter] apply",
                     Style::default().fg(Color::DarkGray)),
             ])
         }
     };
     let lines = vec![
-        Line::from(format!(" balloon → {handle}")),
+        Line::from(format!(" balloon: domain {handle}")),
         Line::raw(""),
         Line::from(range_line),
         Line::from(floor_line),
@@ -5523,17 +5506,17 @@ fn render_policy_editor(
     let lines = vec![
         Line::from(format!(" memory policy: domain {domid} ({name})")),
         Line::raw(""),
-        Line::from(format!("  current:  {current_mb} MB  (max {current_max_mb} MB)")),
+        Line::from(format!("  current   {current_mb} MB (max {current_max_mb} MB)")),
         Line::raw(""),
         selector_line_u64_focus("  min_mb", min_options, min_idx, "MB", focus == PolicyField::Min),
         selector_line_u64_focus("  max_mb", max_options, max_idx, "MB", focus == PolicyField::Max),
         selector_line_u64_focus("  cooldown", cooldown_options, cooldown_idx, "s", focus == PolicyField::Cooldown),
         Line::raw(""),
         Line::from(Span::styled(
-            "  Engine ticks at 1Hz; policy applies on next tick.",
+            "  Applied by the engine on its next 1 Hz tick.",
             Style::default().fg(Color::DarkGray))),
         Line::from(Span::styled(
-            "  [Tab/↑/↓] field   [←/→] choose   [Enter] submit   [Esc] cancel",
+            "  [Tab/↑/↓] field   [←/→] value   [Enter] apply   [Esc] cancel",
             Style::default().fg(Color::Yellow))),
     ];
     let p = Paragraph::new(lines)
@@ -5555,10 +5538,10 @@ fn render_instance_wizard(
     let overlay = centered_rect_abs(w, h, area);
     f.render_widget(Clear, overlay);
     let base_hint = if known_bases.is_empty() {
-        "  (no pullable images known)".to_string()
+        "  no base images known".to_string()
     } else {
-        format!("  base selector: {} choice(s); missing images auto-pull ({}/{})",
-            known_bases.len(), base_idx + 1, known_bases.len())
+        format!("  base {}/{} (Tab cycles); missing images auto-pull",
+            base_idx + 1, known_bases.len())
     };
     let base_name = known_bases.get(base_idx).map(String::as_str).unwrap_or("(none)");
     let lines = vec![
@@ -5574,10 +5557,10 @@ fn render_instance_wizard(
             Style::default().fg(Color::DarkGray))),
         Line::raw(""),
         Line::from(Span::styled(
-            "  type only the id; use [Tab/↑/↓] to move and [←/→] to choose",
+            "  [Tab/↑/↓] field   [←/→] value   type id",
             Style::default().fg(Color::DarkGray))),
         Line::from(Span::styled(
-            "  [Enter] create   [Esc] cancel",
+            "  [Enter] create + start   [Esc] cancel",
             Style::default().fg(Color::Yellow))),
     ];
     let p = Paragraph::new(lines)
@@ -5634,13 +5617,13 @@ fn wizard_text_line(label: &str, value: &str, focused: bool) -> Line<'static> {
 fn render_confirm_kill(f: &mut Frame, area: Rect, handle: &GuestHandle) {
     let card = widgets::OverlayCard {
         title: "confirm",
-        headline: Some(Line::from(Span::styled("destroy guest?",
+        headline: Some(Line::from(Span::styled("force-kill guest?",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)))),
         body: vec![
-            Line::from(format!("  This will pull the power on {handle}.")),
-            Line::from("  Unsaved guest state will be lost."),
+            Line::from(format!("  Destroys domain {handle} immediately.")),
+            Line::from("  Unsaved guest state is lost."),
         ],
-        footer: Some(Line::from(Span::styled("  [y] yes   [Esc] cancel",
+        footer: Some(Line::from(Span::styled("  [y] kill   [n/Esc] cancel",
             Style::default().fg(Color::Yellow)))),
         width: 60,
         height: 8,
@@ -5655,14 +5638,13 @@ fn render_confirm_quit(f: &mut Frame, area: Rect) {
         headline: Some(Line::from(Span::styled("quit cockpit?",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)))),
         body: vec![
-            Line::from("  On dom0 the cockpit is the console — quitting"),
-            Line::from("  leaves tty1 to the respawn loop (it returns in ~2s)."),
-            Line::from("  Guests keep running either way."),
+            Line::from("  tty1 respawns the cockpit in ~2s."),
+            Line::from("  Guests keep running."),
         ],
-        footer: Some(Line::from(Span::styled("  [y] quit   [Esc] stay",
+        footer: Some(Line::from(Span::styled("  [y] quit   [n/Esc] stay",
             Style::default().fg(Color::Yellow)))),
         width: 60,
-        height: 9,
+        height: 8,
         accent: Color::Yellow,
     };
     widgets::render_overlay_card(f, area, card);
@@ -6222,7 +6204,7 @@ mod tests {
     #[test]
     fn humanize_error_does_not_invent_a_story_it_does_not_have() {
         let (friendly, _) = humanize_error("create_guest x: something we never saw");
-        assert!(friendly.contains("don't have a friendly explanation"),
+        assert!(friendly.contains("no friendly explanation"),
                 "an unknown error must admit it is unknown: {friendly}");
     }
 
@@ -6666,6 +6648,36 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
     // box — pin that the reserved row draws nothing when idle (so it
     // never looks like a permanent empty box) and shows the live toast
     // when there is one.
+
+    #[test]
+    fn footer_fits_80_columns_for_every_selection() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for (sel, must) in [
+            (0usize, vec!["[b] memory", "[M] policy", "[?] all keys", "[q] quit"]),
+            (1usize, vec!["[Enter] console", "[D] desktop", "[x] shutdown",
+                          "[b] memory", "[M] policy", "[X] kill",
+                          "[n] new", "[N] net", "[H] host", "[B] boot",
+                          "[r] refresh", "[?] all keys", "[q] quit"]),
+            (2usize, vec!["[Enter] start", "[X] kill", "[?] all keys"]),
+        ] {
+            let mut s = state_with(vec![
+                dom("Domain-0", "0", GuestState::Running),
+                dom("user-desktop", "3", GuestState::Running),
+                dom("other", "4", GuestState::Stopped),
+            ]);
+            s.list_state.select(Some(sel));
+            let mut term = Terminal::new(TestBackend::new(80, 2)).unwrap();
+            term.draw(|f| render_footer(f, &s, f.area())).unwrap();
+            let buf = term.backend().buffer();
+            let text: String = (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for m in must {
+                assert!(text.contains(m), "sel {sel}: {m:?} cut off at 80 cols: {text}");
+            }
+        }
+    }
 
     #[test]
     fn notification_band_draws_nothing_when_idle() {

@@ -98,12 +98,12 @@ fn wpa(args: &[&str]) -> Result<String, String> {
 pub fn scan() -> (Vec<ScanNet>, Vec<String>) {
     let mut notes = Vec::new();
     if !std::path::Path::new("/sys/class/net").join(WLAN_IF).exists() {
-        notes.push(format!("no {WLAN_IF} interface — radio absent or driver dead \
-                            (see wpa/init logs below)"));
+        notes.push(format!("no {WLAN_IF} interface (radio absent or driver dead; \
+                            see logs below)"));
         return (Vec::new(), notes);
     }
     match wpa(&["scan"]) {
-        Ok(r) => notes.push(format!("scan: {r} (results fill in ~3s — [r] refreshes)")),
+        Ok(r) => notes.push(format!("scan: {r} (results in ~3s; [r] rescan)")),
         Err(e) => {
             notes.push(e);
             return (Vec::new(), notes);
@@ -264,11 +264,10 @@ pub fn join(net: &ScanNet, psk: Option<&str>) -> Vec<String> {
     step("select_network (switching)", &["select_network", &id]);
     step("re-enable known networks", &["enable_network", "all"]);
     if step("save_config (persists across reboots)", &["save_config"]) {
-        notes.push("watch the wpa.log tail below — the association story \
-                    streams there".into());
+        notes.push("association progress: wpa.log tail below".into());
     } else {
-        notes.push("NOT persisted (update_config missing in conf?) — join is \
-                    live for this boot only".into());
+        notes.push("NOT persisted (update_config missing in conf?); \
+                    join lasts this boot only".into());
     }
     if let Ok(st) = wpa(&["status"])
         && let Some(state) = st.lines().find_map(|l| l.strip_prefix("wpa_state="))
@@ -372,10 +371,17 @@ pub fn render(
     let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
-            " dom0 WiFi — scan / join / renew (persists to the state volume)",
+            " dom0 network: WiFi scan / join / renew (saved to state volume)",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )),
         status,
+        Line::from(Span::styled(
+            if psk.is_some() {
+                " [Enter] join  [Tab] show/hide  [Esc] cancel"
+            } else {
+                " [↑↓] select  [Enter] join  [r] rescan  [i] info  [l] lease  [u/d] page  [Esc] close"
+            },
+            Style::default().fg(Color::Yellow))),
         Line::raw(""),
     ];
 
@@ -390,12 +396,10 @@ pub fn render(
             format!("    {}▏", "•".repeat(p.input.chars().count()))
         };
         lines.push(Line::from(shown));
-        lines.push(Line::from(Span::styled(
-            "    Enter joins · Tab shows/hides · Esc cancels", dim)));
         lines.push(Line::raw(""));
     } else if nets.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  no scan results yet — [r] refreshes (a sweep takes ~3s)", dim)));
+            "  no scan results ([r] rescan; sweep takes ~3s)", dim)));
     } else {
         let visible = 10usize;
         let top = selected.saturating_sub(visible.saturating_sub(1));
@@ -418,7 +422,7 @@ pub fn render(
         }
         if nets.len() > visible {
             lines.push(Line::from(Span::styled(
-                format!("  … {} more ([u]/[d] page)", nets.len() - visible), dim)));
+                format!("  … {} more ([u/d] page)", nets.len() - visible), dim)));
         }
     }
 
@@ -439,7 +443,7 @@ pub fn render(
     let p = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" [N]etwork ")
+            .title(" network ")
             .border_style(Style::default().fg(Color::Cyan)),
     );
     f.render_widget(p, overlay);

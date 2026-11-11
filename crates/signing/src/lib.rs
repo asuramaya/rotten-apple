@@ -100,6 +100,7 @@ pub mod authenticode;
 pub mod bootcheck;
 pub mod efisign;
 pub mod enroll;
+pub mod firmware_drift;
 pub mod preflight;
 pub mod sign;
 pub mod sshsig;

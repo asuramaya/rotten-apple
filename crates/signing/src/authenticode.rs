@@ -1108,15 +1108,26 @@ mod tests {
                 "sbverify reports 'signature 1' on Ubuntu's shim"
             );
         }
-        for xen in ["/boot/xen-4.20-amd64.efi", "/boot/efi/EFI/xen/xen.efi"] {
-            let p = Path::new(xen);
-            if p.exists() {
-                assert_eq!(
-                    signature_state(p),
-                    SignatureState::Unsigned,
-                    "sbverify reports 'No signature table present' on {xen}"
-                );
-            }
+        // The distro hypervisor is always unsigned. The ESP copy is whatever
+        // the operator last installed (unsigned until 2026-09-14, signed
+        // since), so for it ask sbverify itself rather than pin a state a
+        // routine install flips.
+        let distro = Path::new("/boot/xen-4.20-amd64.efi");
+        if distro.exists() {
+            assert_eq!(signature_state(distro), SignatureState::Unsigned,
+                "sbverify reports 'No signature table present' on {}", distro.display());
+        }
+        let esp = Path::new("/boot/efi/EFI/xen/xen.efi");
+        let listed = std::process::Command::new("sbverify").arg("--list").arg(esp).output();
+        if let (true, Ok(out)) = (esp.exists(), listed) {
+            let text = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            let want = if text.contains("No signature table present") {
+                SignatureState::Unsigned
+            } else {
+                SignatureState::Signed
+            };
+            assert_eq!(signature_state(esp), want, "sbverify --list on {}: {text}", esp.display());
         }
     }
 }

@@ -161,6 +161,19 @@ enum Commands {
         boot: Option<PathBuf>,
     },
 
+    /// Snapshot firmware + shim state and diff it against a recorded
+    /// baseline; flag shim debug toggles (SHIM_VERBOSE can hang the boot).
+    /// Read-only. Exit 0 clean, 1 drift or warnings, 2 could not read
+    /// enough to judge.
+    FirmwareDrift {
+        /// Write the current snapshot as the new baseline.
+        #[arg(long)]
+        record: bool,
+        /// Baseline file (default: /var/lib/rotten-apple/firmware-baseline.tsv).
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+    },
+
     /// PROVE the way back before spending a Xen boot, and back up Ubuntu's
     /// own boot files so the one real failure path is recoverable.
     ///
@@ -673,6 +686,7 @@ fn main() -> ExitCode {
             cmd_node_info(key_path, node_id_path, full_pubkey),
         Commands::LiftReadiness => cmd_lift_readiness(),
         Commands::CheckBoot { esp, boot } => cmd_check_boot(esp, boot),
+        Commands::FirmwareDrift { record, baseline } => cmd_firmware_drift(record, baseline),
         Commands::Preflight { esp, backup_to, no_backup } =>
             cmd_preflight(esp, backup_to, no_backup),
         Commands::PlanLift => cmd_plan_lift(),
@@ -1601,6 +1615,94 @@ fn copy_ubuntu_boot_files(esp: &std::path::Path, dest: &std::path::Path)
     }
 }
 
+fn print_toggles(t: &rotten_apple_signing::firmware_drift::Toggles) {
+    for w in &t.warnings {
+        println!("  WARNING {w}");
+    }
+    for n in &t.notes {
+        println!("  note: {n}");
+    }
+    for u in &t.unreadable {
+        println!("  could not read {u} (root-only?): unknown, NOT absent");
+    }
+}
+
+fn cmd_firmware_drift(record: bool, baseline: Option<PathBuf>) -> ExitCode {
+    use rotten_apple_signing::firmware_drift as fd;
+    use std::path::Path;
+
+    let baseline = baseline.unwrap_or_else(|| PathBuf::from(fd::DEFAULT_BASELINE));
+    let snap = fd::snapshot(Path::new(fd::DEFAULT_EFIVARS), Path::new(fd::DEFAULT_DMI));
+    let unread = fd::unreadable_keys(&snap);
+    let tg = fd::toggles(&snap);
+    println!("rotten-apple v{} — firmware + shim drift\n", env!("CARGO_PKG_VERSION"));
+
+    if record {
+        return match fd::record(&snap, &baseline) {
+            Ok(()) => {
+                println!("  recorded baseline: {} ({} items)", baseline.display(), snap.items.len());
+                for k in &unread {
+                    println!("  recorded {k} as unreadable (run as root for full coverage)");
+                }
+                print_toggles(&tg);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("  could not write baseline {}: {e}", baseline.display());
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    let base = match fd::load(&baseline) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("  could not read baseline: {e}. Not a finding.");
+            return ExitCode::from(2);
+        }
+    };
+    let mut drift = false;
+    match &base {
+        None => {
+            println!("  no baseline at {}: current state follows; run with --record to pin it.", baseline.display());
+            print!("{}", fd::serialize(&snap).lines().map(|l| format!("  {}\n", l.replace('\t', " = "))).collect::<String>());
+        }
+        Some(b) => {
+            let changes = fd::diff(b, &snap);
+            for c in &changes {
+                match c.kind {
+                    fd::Kind::Changed => {
+                        drift = true;
+                        println!("  CHANGED {}: {} -> {}", c.key, c.old, c.new);
+                    }
+                    fd::Kind::Inconclusive => {
+                        println!("  COULD NOT COMPARE {}: {} -> {} (unreadable on one side; not a finding)", c.key, c.old, c.new);
+                    }
+                }
+            }
+            if changes.is_empty() {
+                println!("  no change since baseline.");
+            }
+        }
+    }
+    print_toggles(&tg);
+    for k in &unread {
+        println!("  unreadable: {k}");
+    }
+    let secureboot_known = !snap.items.get("SecureBoot").map_or(true, |v| v == "unreadable" || v == "absent");
+    if drift || !tg.warnings.is_empty() {
+        ExitCode::from(1)
+    } else if !unread.is_empty() || !secureboot_known {
+        println!("verdict: COULD NOT ESTABLISH — some state was unreadable or no efivars. NOT 'fine'.");
+        ExitCode::from(2)
+    } else if base.is_none() {
+        ExitCode::SUCCESS
+    } else {
+        println!("verdict: OK");
+        ExitCode::SUCCESS
+    }
+}
+
 fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
     use rotten_apple_signing::bootcheck::{check, Severity};
 
@@ -1667,6 +1769,20 @@ fn cmd_check_boot(esp: Option<PathBuf>, boot: Option<PathBuf>) -> ExitCode {
         }
     };
     let severity = v.severity.max(drift_sev);
+
+    // Shim debug toggles: SHIM_VERBOSE left on hung every shim boot for two
+    // weeks (obligation 060e8d7c). Same read as `firmware-drift`.
+    {
+        use rotten_apple_signing::firmware_drift as fd;
+        let t = fd::toggles(&fd::snapshot(
+            std::path::Path::new(fd::DEFAULT_EFIVARS),
+            std::path::Path::new(fd::DEFAULT_DMI),
+        ));
+        print_toggles(&t);
+        if !t.warnings.is_empty() {
+            println!();
+        }
+    }
 
     println!(
         "verdict: {}",

@@ -192,7 +192,9 @@ mod tests {
     /// signing has already been shown to work on this exact binary.
     #[test]
     fn signing_the_real_xen_efi_produces_something_that_verifies() {
-        let src_efi = Path::new("/boot/efi/EFI/xen/xen.efi");
+        // The distro binary, not the ESP copy: the ESP copy has been signed
+        // since 2026-09-14, and this proof needs an unsigned starting point.
+        let src_efi = Path::new("/boot/xen-4.20-amd64.efi");
         let Ok(original) = std::fs::read(src_efi) else {
             eprintln!("SKIP: {} unreadable — no staged hypervisor here", src_efi.display());
             return;

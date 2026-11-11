@@ -495,6 +495,35 @@ mode = "none"
 // ---------------------------------------------------------------------------
 // qemu-img
 
+/// Resolve `prog` to an executable file: a name containing `/` is taken
+/// as a path, otherwise each directory of `path_var` is searched.
+pub fn resolve_program(
+    prog: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &Path| {
+        p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if prog.contains('/') {
+        let p = std::path::PathBuf::from(prog);
+        return is_exec(&p).then_some(p);
+    }
+    std::env::split_paths(path_var?)
+        .map(|d| d.join(prog))
+        .find(|p| is_exec(p))
+}
+
+/// True when instance creation can run: the qcow2 overlay needs
+/// `qemu-img` (or the `ROTTEN_APPLE_QEMU_IMG` override), which the slim
+/// dom0 does not ship. Walks PATH — callers should cache the result.
+pub fn instance_creation_available() -> bool {
+    let prog = std::env::var(QEMU_IMG_OVERRIDE_ENV)
+        .unwrap_or_else(|_| "qemu-img".into());
+    resolve_program(&prog, std::env::var_os("PATH").as_deref()).is_some()
+}
+
 /// Run `qemu-img create -f qcow2 -b <base> -F qcow2 <dest>`. If the env
 /// var `ROTTEN_APPLE_QEMU_IMG` is set, that program substitutes for
 /// qemu-img — keeps unit tests off the host's real qemu install.
@@ -710,6 +739,29 @@ impl DaemonRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_program_searches_path_and_honours_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir()
+            .join(format!("ra-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("fake-img");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = d.join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = std::env::join_paths([Path::new("/nonexistent-ra"), d.as_path()]).unwrap();
+        assert_eq!(resolve_program("fake-img", Some(&path)), Some(exe.clone()));
+        assert_eq!(resolve_program("plain", Some(&path)), None, "not executable");
+        assert_eq!(resolve_program("missing", Some(&path)), None);
+        assert_eq!(resolve_program("fake-img", None), None, "no PATH");
+        assert_eq!(resolve_program(exe.to_str().unwrap(), None), Some(exe));
+        assert_eq!(resolve_program("/nonexistent-ra/x", None), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn sample_entry(id: &str) -> InstanceEntry {
         InstanceEntry {

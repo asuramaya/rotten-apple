@@ -2560,6 +2560,9 @@ struct State {
     events: std::collections::VecDeque<EventEntry>,
     mode: Mode,
     toast: Option<(Instant, String, ToastKind)>,
+    /// Whether `[n]ew` can work (qemu-img resolvable). Probed once at
+    /// startup — it walks PATH, so never per frame.
+    new_guest_available: bool,
     should_quit: bool,
     /// Auto-detected at startup and on `[r]efresh`. Walks /sys; cheap
     /// (microseconds) but kept on State so the [H] overlay redraws
@@ -3117,6 +3120,7 @@ impl State {
             events: std::collections::VecDeque::with_capacity(MAX_EVENTS),
             mode,
             toast: None,
+            new_guest_available: rotten_apple_instances::instance_creation_available(),
             should_quit: false,
             gpus: rotten_apple_detect::enumerate_gpus(),
             cpu_topology: rotten_apple_detect::CpuTopology::probe(),
@@ -3788,7 +3792,14 @@ impl State {
                 // would refuse with a toast; the wizard itself is just a
                 // form so we still let the user open it — surfacing the
                 // mode mismatch on submit gives the same diagnostic and
-                // keeps the keybinding consistent.
+                // keeps the keybinding consistent. Without qemu-img (the
+                // slim dom0) the wizard could only fail on submit, so
+                // refuse up front.
+                if !self.new_guest_available {
+                    self.toast(ToastKind::Error,
+                        "new guest unavailable: qemu-img not in dom0".into());
+                    return None;
+                }
                 let known_bases = available_base_choices();
                 let memory_options = vec![512, 1024, 2048, 4096, 8192, 16384];
                 let vcpu_options = vec![1, 2, 4, 8, 16];
@@ -4795,11 +4806,15 @@ fn render_domain_list(f: &mut Frame, state: &mut State, area: Rect) {
         Some(s) if s.domains.is_empty() && ghost.is_none() => vec![
             ListItem::new("  no domains").dim(),
             ListItem::new("").dim(),
-            ListItem::new(Line::from(vec![
-                Span::styled("  [n]", Style::default().fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)),
-                Span::raw(" new guest from base image"),
-            ])),
+            if state.new_guest_available {
+                ListItem::new(Line::from(vec![
+                    Span::styled("  [n]", Style::default().fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)),
+                    Span::raw(" new guest from base image"),
+                ]))
+            } else {
+                ListItem::new("  [n] new guest (needs qemu-img)").dim()
+            },
             ListItem::new(Line::from(vec![
                 Span::styled("  [c]", Style::default().fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD)),
@@ -5147,7 +5162,9 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
                 }
                 None => {}
             }
-            dim_push(&mut secondary, "n", " new");
+            if state.new_guest_available {
+                dim_push(&mut secondary, "n", " new");
+            }
             dim_push(&mut secondary, "N", " net");
             dim_push(&mut secondary, "H", " host");
             dim_push(&mut secondary, "B", " boot");
@@ -5732,8 +5749,37 @@ mod tests {
         let mut s = State::new(CockpitConfig::default());
         s.primary_guest = Some("user-desktop".into());
         s.autostart_deadline = None;
+        s.new_guest_available = true; // host-independent
         s.snapshot = Some(Snapshot { domains, host: None, net: NetView::default() });
         s
+    }
+
+    #[test]
+    fn n_key_is_gated_when_new_guest_unavailable() {
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.new_guest_available = false;
+        let cmd = s.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(cmd.is_none());
+        assert!(matches!(s.mode, Mode::Normal), "wizard must not open");
+        let (_, text, kind) = s.toast.clone().expect("toast");
+        assert_eq!(text, "new guest unavailable: qemu-img not in dom0");
+        assert!(matches!(kind, ToastKind::Error));
+
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(80, 2)).unwrap();
+        term.draw(|f| render_footer(f, &s, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = (0..2).map(|y| (0..80).map(|x| buf[(x, y)].symbol())
+            .collect::<String>()).collect();
+        assert!(!text.contains("[n] new"), "{text}");
+        assert!(text.contains("[N] net"), "{text}");
+    }
+
+    #[test]
+    fn n_key_opens_wizard_when_available() {
+        let mut s = state_with(vec![dom("Domain-0", "0", GuestState::Running)]);
+        s.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(s.mode, Mode::InstanceWizard { .. }));
     }
 
     #[test]

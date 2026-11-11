@@ -12,6 +12,7 @@ use std::process::ExitCode;
 mod build_dom0;
 mod build_receipt;
 mod enroll;
+mod guest_unlock;
 mod key_bridge;
 mod submit;
 mod usbip_yubikey;
@@ -83,6 +84,14 @@ enum Commands {
         /// letting the presenter own the screen.
         #[arg(long)]
         capture: Option<PathBuf>,
+    },
+
+    /// TPM-sealed key delivery so a guest's LUKS disk unlocks without a
+    /// passphrase: `enroll` (install time), `prepare` (dom0 boot),
+    /// `release` (after the guest has read the key).
+    GuestUnlock {
+        #[command(subcommand)]
+        action: guest_unlock::Action,
     },
 
     /// Guest-side USB key-bridge watcher (ruling 3f874cdb): keeps a
@@ -887,6 +896,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::GuestUnlock { action } => guest_unlock::run(action),
         Commands::KeyBridge { watch, gate, timeout_secs, user } =>
             key_bridge::cmd_key_bridge(watch, gate, timeout_secs, user),
         Commands::BootMode { target, reboot, font } =>

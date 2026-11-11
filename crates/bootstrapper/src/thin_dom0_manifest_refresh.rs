@@ -105,7 +105,20 @@ fn host_facts_from_lift_inputs(root: &Path) -> Option<UserDesktopHostFacts> {
             .get("boot_partition")
             .and_then(|v| v.as_str())
             .map(PathBuf::from),
+        // lift-inputs.json carries no unlock keys; the deployed manifest's
+        // own cmdline is the persisted truth (see guest_unlock_from_existing_manifest).
+        guest_unlock: guest_unlock_from_existing_manifest(root),
     })
+}
+
+/// Recover the TPM auto-unlock identity from the image's currently-deployed
+/// user-desktop.toml `[boot] cmdline` so a repack keeps the feature ON (and
+/// OFF stays OFF). No cmdline tokens, or no manifest, means OFF.
+fn guest_unlock_from_existing_manifest(root: &Path) -> Option<crate::thin_dom0_manifest::GuestUnlock> {
+    let path = root.join("etc/rotten-apple").join(USER_DESKTOP_MANIFEST_FILENAME);
+    let text = std::fs::read_to_string(path).ok()?;
+    let profile = rotten_apple_manifest::Profile::from_str(&text).ok()?;
+    crate::thin_dom0_manifest::GuestUnlock::from_cmdline(profile.boot.cmdline.as_deref()?)
 }
 
 /// `framebuffer_gpu_bdf` rides in lift-inputs.json alongside the 4 host
@@ -160,6 +173,7 @@ fn host_facts_from_existing_manifest(
         .find(|s| {
             *s != crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV
                 && *s != crate::thin_dom0_esp_state::OUTBOX_LOOP_DEV
+                && *s != crate::thin_dom0_esp_state::RAKEY_LOOP_DEV
         })
         .map(PathBuf::from);
 
@@ -168,7 +182,10 @@ fn host_facts_from_existing_manifest(
         .flatten();
 
     Some((
-        UserDesktopHostFacts { user_root_device, user_root_partition, boot_partition },
+        UserDesktopHostFacts {
+            user_root_device, user_root_partition, boot_partition,
+            guest_unlock: crate::thin_dom0_manifest::GuestUnlock::from_cmdline(cmdline),
+        },
         framebuffer_gpu_bdf,
     ))
 }
@@ -228,6 +245,7 @@ mod tests {
                 "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"),
             boot_partition: Some(PathBuf::from(
                 "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+            guest_unlock: None,
         }
     }
 

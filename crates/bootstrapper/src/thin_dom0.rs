@@ -199,6 +199,10 @@ pub struct ThinDom0Plan {
     /// when /boot is on the root filesystem — then there is nothing extra
     /// to pass.
     pub boot_partition: Option<PathBuf>,
+    /// TPM auto-unlock identity (LUKS UUID + mapper name from the host's
+    /// /etc/crypttab), `None` = feature OFF. See
+    /// `thin_dom0_manifest::derive_guest_unlock`.
+    pub guest_unlock: Option<crate::thin_dom0_manifest::GuestUnlock>,
     /// Filesystem type of the user's root (`ext4`, `btrfs`, `xfs`, …).
     /// Surfaced in the plan summary so the user sees what the guest
     /// will be booting against; not used for anything else yet.
@@ -403,6 +407,8 @@ impl ThinDom0Plan {
             esp_device.as_deref(),
             Some(user_root_partition.as_path()),
         ]);
+        let guest_unlock =
+            crate::thin_dom0_manifest::guest_unlock_for_this_host(&user_root_partition);
         Ok(ThinDom0Plan {
             // Refusal is the default; the operator opts out by name.
             force_unsigned: false,
@@ -419,6 +425,7 @@ impl ThinDom0Plan {
             user_root_disk,
             user_root_partition,
             boot_partition,
+            guest_unlock,
             persistent_state_dir: PathBuf::from("/var/lib/rotten-apple"),
             grub_entry_name: "rotten-apple ThinDom0".to_string(),
             has_separate_boot,
@@ -2503,6 +2510,11 @@ fn uname_release() -> Result<String> {
 /// subprocess (vs. blkid which on Ubuntu falls back to /run/blkid/blkid.tab
 /// only when running as root). Returns the first UUID whose symlink
 /// resolves to the same canonical path as `dev`.
+/// Best-effort UUID lookup for callers outside this module (None on failure).
+pub(crate) fn uuid_for_device_pub(dev: &Path) -> Option<String> {
+    uuid_for_device(dev).ok()
+}
+
 fn uuid_for_device(dev: &Path) -> Result<String> {
     uuid_for_device_under(dev, Path::new("/dev/disk/by-uuid"))
 }
@@ -3071,6 +3083,7 @@ mod tests {
             user_root_disk: PathBuf::from("/dev/nvme1n1"),
             user_root_partition: PathBuf::from("/dev/nvme1n1p3"),
             boot_partition: Some(PathBuf::from("/dev/nvme1n1p2")),
+            guest_unlock: None,
             persistent_state_dir: PathBuf::from("/var/lib/rotten-apple"),
             grub_entry_name: "rotten-apple ThinDom0".to_string(),
             has_separate_boot: true,

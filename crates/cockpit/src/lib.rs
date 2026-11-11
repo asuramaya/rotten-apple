@@ -2453,6 +2453,77 @@ fn parse_block_with_id(line: &str, kind: &str) -> Option<String> {
     Some(after[..end].to_string())
 }
 
+// ---------------------------------------------------------------------------
+// TPM guest auto-unlock: release helper (see `rotten-apple guest-unlock`)
+
+/// Where `guest-unlock prepare/release` leave their one-line outcome.
+const UNLOCK_STATUS_PATH: &str = "/run/rotten-apple/guest-unlock.status";
+const UNLOCK_BIN: &str = "/usr/local/bin/rotten-apple";
+
+/// True when the manifest's create plan carries the RAKEY key disk.
+fn profile_has_rakey_disk(p: &Profile) -> bool {
+    p.storage.extra_disks.iter().any(|d| {
+        d.source.as_deref().map(|s| s.strip_prefix("phy:").unwrap_or(s))
+            == Some(rotten_apple_bootstrapper::thin_dom0_esp_state::RAKEY_LOOP_DEV)
+    })
+}
+
+/// argv (after the binary) of the release helper.
+fn unlock_release_args(domid: &str) -> Vec<String> {
+    ["guest-unlock", "release", "--domid", domid,
+     "--vdev", rotten_apple_backend_xen::config::RAKEY_VDEV]
+        .iter().map(|s| s.to_string()).collect()
+}
+
+/// Spawn the release helper detached (own session, null stdio) and reap it
+/// on a thread so it never zombies or blocks the UI; its exit lands in the
+/// cockpit log (stderr -> cockpit-stderr.log) and the events panel.
+fn spawn_unlock_release(domid: &str, msg_tx: &Sender<Msg>) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(UNLOCK_BIN)
+        .args(unlock_release_args(domid))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let domid = domid.to_string();
+    let tx = msg_tx.clone();
+    thread::spawn(move || {
+        let what = match child.wait() {
+            Ok(st) => format!("guest-unlock release domid {domid}: exit {st}"),
+            Err(e) => format!("guest-unlock release domid {domid}: wait failed: {e}"),
+        };
+        eprintln!("{what}");
+        let _ = tx.send(Msg::Event(EventEntry::info(&what)));
+    });
+    Ok(())
+}
+
+/// After a successful create of a guest whose plan has the RAKEY disk,
+/// start the release helper. `spawn` is the seam (tests inject a recorder).
+/// Returns whether a release was started.
+fn after_create_release_rakey(
+    p: &Profile, domid: &str, spawn: &dyn Fn(&str) -> io::Result<()>,
+) -> bool {
+    if !profile_has_rakey_disk(p) { return false }
+    match spawn(domid) {
+        Ok(()) => { eprintln!("guest-unlock release: spawned for domid {domid}"); true }
+        Err(e) => { eprintln!("guest-unlock release: spawn failed: {e}"); false }
+    }
+}
+
+/// `auto-unlock: <status>` for the detail panel, clipped to stay short.
+fn unlock_status_line(status: Option<&str>) -> Option<String> {
+    let st = status?.lines().next()?.trim();
+    if st.is_empty() { return None }
+    let clipped: String = st.chars().take(60).collect();
+    Some(format!("auto-unlock: {clipped}"))
+}
+
+fn read_unlock_status() -> Option<String> {
+    std::fs::read_to_string(UNLOCK_STATUS_PATH).ok()
+}
+
 fn push_snapshot(backend: &XenBackend, msg_tx: &Sender<Msg>) {
     let summaries = backend.list();
     let domains = summaries.into_iter()
@@ -2511,6 +2582,11 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                     match backend.create_guest(&p) {
                         Ok(h) => {
                             eprintln!("create_guest {}: ok domid {h}", p.name());
+                            // The RAKEY key disk rides in the create plan; once
+                            // the guest exists, the helper waits for blkback to
+                            // show it was read, then zeroes + detaches it.
+                            after_create_release_rakey(&p, &h.0,
+                                &|d| spawn_unlock_release(d, msg_tx));
                             // libxl creates domains PAUSED; a manifest that
                             // said autostart meant "running", not "frozen
                             // until someone finds the Enter key".
@@ -2595,6 +2671,9 @@ struct State {
     /// guest auto-spawns without keypress. User can press Esc/q to
     /// cancel during the countdown.
     autostart_deadline: Option<Instant>,
+    /// First line of `/run/rotten-apple/guest-unlock.status`, refreshed with
+    /// each snapshot. Shown in the detail panel as `auto-unlock: <status>`.
+    unlock_status: Option<String>,
     /// Guest name whose DESKTOP should be put on the panel as soon as it
     /// is running — the operator's chosen ship default (2026-07-20): a
     /// lifted machine boots to its own desktop, not to a hypervisor
@@ -3129,6 +3208,7 @@ impl State {
             pending_console_attach: None,
             pending_dom0_shell: false,
             autostart_deadline,
+            unlock_status: None,
             desktop_autolaunch: None,
             primary_guest,
             last_create_error: None,
@@ -3161,6 +3241,7 @@ impl State {
             }
             Msg::Snapshot(s) => {
                 self.snapshot = Some(s);
+                self.unlock_status = read_unlock_status();
                 // Clamp against ROWS (domains + ghost), not domains alone —
                 // the ghost row must stay selectable across refreshes.
                 let rows = self.row_count();
@@ -4968,6 +5049,12 @@ fn render_detail_top(f: &mut Frame, state: &State, area: Rect) {
                     format!("{h:02}:{m:02}:{s:02}")
                 };
                 lines.push(Line::from(format!("  uptime  {uptime_str}")));
+                if state.primary_guest.as_deref() == Some(d.name.as_str())
+                    && let Some(l) = unlock_status_line(state.unlock_status.as_deref())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {l}"), Style::default().fg(Color::DarkGray))));
+                }
                 if let Some(last) = &st.last_event {
                     lines.push(Line::from(format!("  event   {last}")));
                 }
@@ -6766,6 +6853,67 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         let all_blank = (0..buf.area.height).all(|y|
             (0..buf.area.width).all(|x| buf[(x, y)].symbol() == " "));
         assert!(all_blank, "an expired toast must not linger in its dedicated row");
+    }
+
+    // ---- TPM guest auto-unlock release ---------------------------------
+
+    fn profile_with_extra(extra: &str) -> Profile {
+        Profile::from_str(&format!(r#"
+            [profile]
+            name = "user-desktop"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = {{ kind = "block", source = "/dev/nvme0n1p3", mode = "rw-exclusive" }}
+            extra_disks = [ {extra} ]
+            [tpm]
+            mode = "none"
+            [autostart]
+        "#)).expect("profile")
+    }
+
+    #[test]
+    fn rakey_loop_literals_agree_across_crates() {
+        assert_eq!(rotten_apple_backend_xen::config::RAKEY_LOOP_DEV,
+                   rotten_apple_bootstrapper::thin_dom0_esp_state::RAKEY_LOOP_DEV);
+    }
+
+    #[test]
+    fn release_is_spawned_after_create_only_for_a_rakey_guest() {
+        let with = profile_with_extra(
+            r#"{ kind = "block", source = "/dev/loop5", mode = "ro" }"#);
+        let without = profile_with_extra(
+            r#"{ kind = "block", source = "/dev/loop7", mode = "rw-exclusive" }"#);
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let spawn = |d: &str| { seen.borrow_mut().push(d.to_string()); Ok(()) };
+        assert!(after_create_release_rakey(&with, "7", &spawn));
+        assert!(!after_create_release_rakey(&without, "8", &spawn));
+        assert_eq!(*seen.borrow(), vec!["7".to_string()]);
+        // a failing spawn is logged, never propagated
+        let fail = |_: &str| Err(io::Error::other("boom"));
+        assert!(!after_create_release_rakey(&with, "9", &fail));
+    }
+
+    #[test]
+    fn release_argv_matches_the_cli_contract() {
+        assert_eq!(unlock_release_args("12"),
+                   vec!["guest-unlock", "release", "--domid", "12", "--vdev", "xvdz"]);
+    }
+
+    #[test]
+    fn unlock_status_line_is_terse() {
+        assert_eq!(unlock_status_line(Some("unavailable: no TPM\n")).as_deref(),
+                   Some("auto-unlock: unavailable: no TPM"));
+        assert_eq!(unlock_status_line(Some("")), None);
+        assert_eq!(unlock_status_line(None), None);
+        assert!(unlock_status_line(Some(&"x".repeat(300))).unwrap().len() < 80);
     }
 }
 

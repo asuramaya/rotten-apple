@@ -449,10 +449,11 @@ open_boot_report() {
 # `losetup -f`: the guest manifest is rendered at INSTALL time and must name
 # a device that will exist at BOOT time. ThinDom0 is a closed world — dom0
 # creates every loop device on this system — so fixed numbers cannot collide.
-# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV};
-# a test pins the set together.
+# These MUST match thin_dom0_esp_state::{STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV,
+# RAKEY_LOOP_DEV}; a test pins the set together.
 STATE_LOOP=/dev/loop0
 GUEST_ESP_LOOP=/dev/loop7
+RAKEY_LOOP=/dev/loop5
 
 stage() {
     msg="[init] $*"
@@ -1437,6 +1438,38 @@ case " $(cat /proc/cmdline) " in *" rotten_apple.memd=1 "*)
 esac
 
 dump_xen_logs
+
+# TPM guest auto-unlock: `guest-unlock prepare` unseals the guest's LUKS key
+# from the TPM and ALWAYS leaves $RAKEY_LOOP bound read-only to an 8M vfat
+# labelled RAKEY (with luks.key, or empty when there is no TPM/key). The
+# user-desktop manifest names $RAKEY_LOOP as a phy: disk (vdev xvdz) in its
+# CREATE plan, so the device must exist before cockpit can create the guest
+# — hence the fallback below: if prepare failed to bind it, bind an empty
+# image ourselves. It never blocks boot; an empty RAKEY just drops the guest
+# to its passphrase prompt. Placed after the ESP/state volume are mounted
+# and BEFORE the cockpit (and its autostart).
+ensure_loop_node "$RAKEY_LOOP" 5
+mkdir -p /run/rotten-apple 2>/dev/null
+if [ -x /usr/local/bin/rotten-apple ]; then
+    timeout 60 /usr/local/bin/rotten-apple guest-unlock prepare --esp /esp >> "$TMP_LOG" 2>&1
+    _ga_rc=$?
+    stage "guest-unlock prepare: rc=$_ga_rc status=$(cat /run/rotten-apple/guest-unlock.status 2>/dev/null || echo none)"
+else
+    stage "guest-unlock prepare: SKIPPED (rotten-apple binary missing)"
+fi
+if [ -s /sys/block/loop5/loop/backing_file ]; then
+    stage "guest-unlock: $RAKEY_LOOP bound -> $(cat /sys/block/loop5/loop/backing_file)"
+else
+    stage "guest-unlock: $RAKEY_LOOP unbound after prepare — binding an empty RAKEY image"
+    dd if=/dev/zero of=/run/rotten-apple/rakey.img bs=1M count=8 2>/dev/null
+    mkdosfs -n RAKEY /run/rotten-apple/rakey.img >/dev/null 2>&1 \
+        || stage "guest-unlock: mkdosfs failed (disk will be blank, still bound)"
+    if losetup -r "$RAKEY_LOOP" /run/rotten-apple/rakey.img 2>/dev/null; then
+        stage "guest-unlock: $RAKEY_LOOP bound (empty fallback image)"
+    else
+        stage "FAIL  losetup $RAKEY_LOOP (guest with auto-unlock will not create)"
+    fi
+fi
 
 # Release the host's /boot BEFORE cockpit can autostart the user-desktop
 # guest: that FILESYSTEM is handed to the guest rw-exclusive, and dom0
@@ -3365,6 +3398,7 @@ mod tests {
                     "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"),
                 boot_partition: Some(PathBuf::from(
                     "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+                guest_unlock: None,
             },
             framebuffer_gpu_bdf: None,
             framebuffer_gpu_driver: None,
@@ -5019,5 +5053,23 @@ mod boot_report_tests {
                 "the report must name where guest-create evidence is: {s}");
         assert!(s.contains("A report that ENDS at init-complete"),
                 "and say what ending there means");
+    }
+
+    #[test]
+    fn init_script_runs_guest_unlock_prepare_before_cockpit_with_fallback_bind() {
+        use crate::thin_dom0_esp_state::RAKEY_LOOP_DEV;
+        let s = render_init_script();
+        assert!(s.contains(&format!("RAKEY_LOOP={RAKEY_LOOP_DEV}")),
+                "init's RAKEY_LOOP must equal thin_dom0_esp_state::RAKEY_LOOP_DEV");
+        assert!(s.contains("ensure_loop_node \"$RAKEY_LOOP\" 5"), "loop5 node guaranteed");
+        let esp = s.find("if mount_state_volume").expect("state volume mount");
+        let prep = s.find("guest-unlock prepare --esp /esp").expect("prepare call");
+        let fallback = s.find("losetup -r \"$RAKEY_LOOP\"").expect("fallback bind");
+        let cockpit = s.find("handing off to cockpit on tty1").expect("cockpit handoff");
+        assert!(esp < prep && prep < fallback && fallback < cockpit,
+                "order: state volume -> prepare -> fallback bind -> cockpit");
+        assert!(s.contains("mkdosfs -n RAKEY"), "empty fallback image must be vfat RAKEY");
+        assert!(s.contains("guest-unlock prepare: rc="), "prepare logged to the init log");
+        assert!(s.contains("/sys/block/loop5/loop/backing_file"), "bound-check");
     }
 }

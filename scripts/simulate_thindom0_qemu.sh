@@ -92,6 +92,13 @@ Options:
       lines plus a summary, exits non-zero if any check failed. Does NOT
       authorize/promote — that half is signature-gated and covered by the
       crate tests; the sim proves the guest→dom0 transport.
+  --expect-guest-unlock
+      after the run, verify the TPM guest auto-unlock boot wiring: /init ran
+      `guest-unlock prepare` (the sim has no TPM, so the expected status is
+      "unavailable: no TPM") and /dev/loop5 (the RAKEY disk) ended up bound,
+      by prepare or by /init's empty-image fallback. Greps the extracted init
+      logs + serial; emits "GUEST-UNLOCK-VERIFY: PASS|FAIL <check>" lines plus
+      a summary, exits non-zero if any check failed.
   --dom0-mem MB
       override Xen dom0_mem for the simulated entry
       default: read /etc/grub.d/41_rotten_apple_thindom0, fallback 2048
@@ -137,6 +144,8 @@ expect_network=0
 network_pass=1
 expect_staging=0
 staging_pass=1
+expect_guest_unlock=0
+guest_unlock_pass=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -190,6 +199,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --expect-staging)
             expect_staging=1
+            shift
+            ;;
+        --expect-guest-unlock)
+            expect_guest_unlock=1
             shift
             ;;
         --dom0-mem)
@@ -755,6 +768,53 @@ if [[ $expect_staging -eq 1 ]]; then
     fi
 fi
 
+if [[ $expect_guest_unlock -eq 1 ]]; then
+    echo
+    echo "--- guest auto-unlock verification ---"
+    # /init's stage() lines go to the console (serial log) and the persistent
+    # init log; accept either so a log-extraction miss is not a false FAIL.
+    unlock_srcs=("$serial_log")
+    for f in "$workdir"/logs/init-*.log; do
+        [[ -f "$f" ]] && unlock_srcs+=("$f")
+    done
+
+    unlock_check() {
+        local check_name="$1" result="$2"
+        if [[ "$result" -eq 0 ]]; then
+            echo "GUEST-UNLOCK-VERIFY: PASS $check_name"
+        else
+            echo "GUEST-UNLOCK-VERIFY: FAIL $check_name"
+            guest_unlock_pass=0
+        fi
+    }
+
+    # `|| rc=$?`: errexit-exempt, see the network checks above.
+    rc=0
+    grep -qhE '\[init\] guest-unlock prepare: ' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
+    unlock_check prepare-ran "$rc"
+
+    # No TPM in the sim: prepare must say so and boot must proceed.
+    rc=0
+    grep -qhE 'guest-unlock prepare: .*status=unavailable: no TPM' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
+    unlock_check prepare-status-no-tpm "$rc"
+
+    rc=0
+    grep -qhE '\[init\] guest-unlock: /dev/loop5 bound' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
+    unlock_check loop5-bound "$rc"
+
+    # Boot reached the cockpit handoff after the prepare step.
+    rc=0
+    grep -qhE '\[init\] init complete' "${unlock_srcs[@]}" 2>/dev/null || rc=$?
+    unlock_check boot-proceeded "$rc"
+
+    echo
+    if [[ $guest_unlock_pass -eq 1 ]]; then
+        echo "GUEST-UNLOCK-VERIFY: SUMMARY all checks passed"
+    else
+        echo "GUEST-UNLOCK-VERIFY: SUMMARY one or more checks FAILED"
+    fi
+fi
+
 echo
 echo "artifacts:"
 echo "  xen (mb):   $workdir/xen"
@@ -773,6 +833,10 @@ if [[ $expect_network -eq 1 && $network_pass -ne 1 ]]; then
 fi
 
 if [[ $expect_staging -eq 1 && $staging_pass -ne 1 ]]; then
+    exit 1
+fi
+
+if [[ $expect_guest_unlock -eq 1 && $guest_unlock_pass -ne 1 ]]; then
     exit 1
 fi
 

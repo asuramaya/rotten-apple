@@ -94,6 +94,13 @@ pub const GUEST_ESP_LOOP_DEV: &str = "/dev/loop7";
 /// boot partition and silently misdetect it. Never reintroduce a producer
 /// against this device.
 pub const OUTBOX_LOOP_DEV: &str = "/dev/loop6";
+/// `loop5` — the RAKEY disk: an 8M vfat labelled RAKEY that carries the
+/// TPM-unsealed LUKS keyfile (`/luks.key`) to the guest's initramfs, read-only.
+/// `rotten-apple guest-unlock prepare` binds it at boot (ALWAYS — empty when
+/// no key is available, so the guest's `phy:` source can never be missing);
+/// /init guarantees it with an empty-image fallback. The guest sees it as
+/// `xvdz`. backend-xen carries a matching literal (pinned by a cockpit test).
+pub const RAKEY_LOOP_DEV: &str = "/dev/loop5";
 
 #[derive(Debug)]
 pub struct EspStateError(pub String);
@@ -371,6 +378,9 @@ mod tests {
         // Fixed, not `losetup -f`: the guest manifest is rendered at
         // install time and must name a device that exists at boot time.
         assert_ne!(STATE_LOOP_DEV, GUEST_ESP_LOOP_DEV);
+        assert_ne!(RAKEY_LOOP_DEV, STATE_LOOP_DEV);
+        assert_ne!(RAKEY_LOOP_DEV, GUEST_ESP_LOOP_DEV);
+        assert_ne!(RAKEY_LOOP_DEV, OUTBOX_LOOP_DEV);
     }
 
     #[test]

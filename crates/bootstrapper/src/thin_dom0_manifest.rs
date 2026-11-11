@@ -77,6 +77,115 @@ pub struct UserDesktopHostFacts {
     pub user_root_partition: PathBuf,
     /// The separate /boot partition, when the host has one.
     pub boot_partition: Option<PathBuf>,
+    /// TPM auto-unlock of the guest's LUKS (`None` = feature OFF). When ON
+    /// the guest gets the RAKEY key disk and four `rd.luks.*` cmdline tokens.
+    pub guest_unlock: Option<GuestUnlock>,
+}
+
+/// The guest LUKS identity the auto-unlock cmdline names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestUnlock {
+    /// LUKS container UUID (as in crypttab `UUID=...`).
+    pub uuid: String,
+    /// Mapper name — MUST equal the guest's own /etc/crypttab name, or the
+    /// installed system reopens the disk under a different mapper.
+    pub name: String,
+}
+
+impl GuestUnlock {
+    /// The four kernel cmdline tokens. `rd.luks.crypttab=no` is load-bearing:
+    /// the initramfs crypttab wins over a plain `rd.luks.key`. The per-UUID
+    /// options REPLACE the global `rd.luks.options=timeout=0` for this disk,
+    /// so `timeout=0` is repeated here — without it the passphrase fallback
+    /// would die at systemd's default prompt timeout (desk-verified with both
+    /// present, 2026-11-11).
+    pub fn cmdline_tokens(&self) -> String {
+        format!(
+            "rd.luks.crypttab=no rd.luks.name={u}={n} \
+             rd.luks.key={u}=/luks.key:LABEL=RAKEY \
+             rd.luks.options={u}=keyfile-timeout=10s,timeout=0",
+            u = self.uuid, n = self.name)
+    }
+
+    /// Inverse of `cmdline_tokens`, for regenerating from a deployed manifest.
+    pub fn from_cmdline(cmdline: &str) -> Option<GuestUnlock> {
+        if !cmdline.split_whitespace().any(|t| t == "rd.luks.crypttab=no") { return None }
+        let (uuid, name) = cmdline.split_whitespace()
+            .find_map(|t| t.strip_prefix("rd.luks.name="))?
+            .split_once('=')?;
+        Some(GuestUnlock { uuid: uuid.to_string(), name: name.to_string() })
+    }
+}
+
+/// Outcome of deriving the guest LUKS identity from the host crypttab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlockDerivation {
+    On(GuestUnlock),
+    /// Feature OFF; the string is the one-line reason the lift prints.
+    Off(String),
+}
+
+/// Pure: pick the LUKS entry of the host's /etc/crypttab that backs the root
+/// filesystem. Exactly one luks entry → it. Several → the one whose UUID
+/// equals `root_luks_uuid` (the LUKS UUID under the root, when the caller
+/// could resolve it). Zero or still ambiguous → OFF. Entries that are not
+/// UUID-addressed (`/dev/sda3`, `PARTUUID=`) cannot name the guest's
+/// `rd.luks.name=` and count as ambiguity, never guesses.
+pub fn derive_guest_unlock(crypttab: &str, root_luks_uuid: Option<&str>) -> UnlockDerivation {
+    let mut luks: Vec<(String, Option<String>)> = Vec::new(); // (name, uuid)
+    for line in crypttab.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue }
+        let mut f = line.split_whitespace();
+        let (Some(name), Some(src)) = (f.next(), f.next()) else { continue };
+        let _key = f.next();
+        let opts = f.next().unwrap_or("");
+        if opts.split(',').any(|o| matches!(o, "swap" | "plain" | "tcrypt" | "bitlk")
+                                  || o.starts_with("tmp=")) { continue }
+        let uuid = src.strip_prefix("UUID=")
+            .or_else(|| src.strip_prefix("/dev/disk/by-uuid/"))
+            .map(|u| u.to_ascii_lowercase());
+        luks.push((name.to_string(), uuid));
+    }
+    let pick = |e: &(String, Option<String>)| match &e.1 {
+        Some(u) => UnlockDerivation::On(GuestUnlock { uuid: u.clone(), name: e.0.clone() }),
+        None => UnlockDerivation::Off(format!(
+            "guest auto-unlock OFF: crypttab entry {} is not addressed by UUID", e.0)),
+    };
+    match luks.len() {
+        0 => UnlockDerivation::Off("guest auto-unlock OFF: no luks entry in /etc/crypttab".into()),
+        1 => pick(&luks[0]),
+        n => {
+            let want = root_luks_uuid.map(|u| u.to_ascii_lowercase());
+            let hits: Vec<_> = luks.iter()
+                .filter(|e| want.is_some() && e.1 == want).collect();
+            if hits.len() == 1 { pick(hits[0]) } else {
+                UnlockDerivation::Off(format!(
+                    "guest auto-unlock OFF: {n} luks entries in /etc/crypttab, \
+                     none uniquely backs the root"))
+            }
+        }
+    }
+}
+
+/// Impure wrapper for the lift: read /etc/crypttab, resolve the root LUKS
+/// UUID from the root partition, derive, and say the outcome in one line.
+pub fn guest_unlock_for_this_host(root_partition: &Path) -> Option<GuestUnlock> {
+    let text = match std::fs::read_to_string("/etc/crypttab") {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("    [unlock] guest auto-unlock OFF: cannot read /etc/crypttab: {e}");
+            return None;
+        }
+    };
+    let root_uuid = crate::thin_dom0::uuid_for_device_pub(root_partition);
+    match derive_guest_unlock(&text, root_uuid.as_deref()) {
+        UnlockDerivation::On(g) => {
+            eprintln!("    [unlock] guest auto-unlock ON: LUKS {} as {}", g.uuid, g.name);
+            Some(g)
+        }
+        UnlockDerivation::Off(why) => { eprintln!("    [unlock] {why}"); None }
+    }
 }
 
 impl From<&ThinDom0Plan> for UserDesktopHostFacts {
@@ -85,6 +194,7 @@ impl From<&ThinDom0Plan> for UserDesktopHostFacts {
             user_root_device: plan.user_root_device.clone(),
             user_root_partition: plan.user_root_partition.clone(),
             boot_partition: plan.boot_partition.clone(),
+            guest_unlock: plan.guest_unlock.clone(),
         }
     }
 }
@@ -151,6 +261,9 @@ pub fn render_user_desktop_manifest(facts: &UserDesktopHostFacts, inputs: &UserD
     let autostart = render_autostart_section(inputs.autostart_enabled, inputs.present_on_panel);
 
     let root_device = facts.user_root_device.display();
+    let unlock_tokens = facts.guest_unlock.as_ref()
+        .map(|g| format!(" {}", g.cmdline_tokens()))
+        .unwrap_or_default();
     let guest_kernel = GUEST_KERNEL_STAGED_PATH;
     let guest_initrd = GUEST_INITRD_STAGED_PATH;
 
@@ -217,7 +330,7 @@ idle_on_e_cores = false
 mode    = "direct"
 kernel  = "{guest_kernel}"
 initrd  = "{guest_initrd}"
-cmdline = "root={root_device} ro console=hvc0 plymouth.enable=0 rd.luks.options=timeout=0"
+cmdline = "root={root_device} ro console=hvc0 plymouth.enable=0 rd.luks.options=timeout=0{unlock_tokens}"
 
 [network]
 mode = "bridge"
@@ -301,6 +414,21 @@ mode   = \"rw-exclusive\"
         crate::thin_dom0_esp_state::GUEST_ESP_IMG_NAME,
         crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV,
         crate::thin_dom0_esp_state::GUEST_ESP_LOOP_DEV));
+
+    if facts.guest_unlock.is_some() {
+        // In the CREATE plan, not hotplug: hotplug races the guest's
+        // initramfs, which reads this disk once, early. backend-xen pins
+        // this loop device to vdev xvdz.
+        s.push_str(&format!(
+"\n# TPM auto-unlock key disk (RAKEY): 8M vfat, read-only to the guest.
+# `guest-unlock prepare` binds {dev} at boot (empty when no key); the
+# cockpit runs `guest-unlock release` after create to zero it.
+[[storage.extra_disks]]
+kind   = \"block\"
+source = \"{dev}\"
+mode   = \"ro\"
+", dev = crate::thin_dom0_esp_state::RAKEY_LOOP_DEV));
+    }
     s
 }
 
@@ -437,6 +565,7 @@ mod tests {
                 "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part3"),
             boot_partition: Some(PathBuf::from(
                 "/dev/disk/by-id/nvme-FakeBrand_SSD_FAKESERIAL0042-part2")),
+            guest_unlock: None,
             persistent_state_dir: PathBuf::from("/var/lib/rotten-apple"),
             grub_entry_name: "rotten-apple ThinDom0".to_string(),
             has_separate_boot: true,
@@ -781,5 +910,116 @@ mod tests {
                 "autostart itself must still render: {m}");
         assert!(!m.contains("present_on_panel"),
                 "present_on_panel must be omitted, not rendered false: {m}");
+    }
+
+    // ---- TPM guest auto-unlock ----------------------------------------
+
+    const U1: &str = "1b2c3d4e-0000-4000-8000-aaaaaaaaaaaa";
+    const U2: &str = "9f8e7d6c-0000-4000-8000-bbbbbbbbbbbb";
+
+    fn on(u: &str, n: &str) -> UnlockDerivation {
+        UnlockDerivation::On(GuestUnlock { uuid: u.into(), name: n.into() })
+    }
+
+    #[test]
+    fn crypttab_single_entry_uuid_form() {
+        let t = format!("# comment\n\ndm_crypt-0 UUID={U1} none luks,discard\n");
+        assert_eq!(derive_guest_unlock(&t, None), on(U1, "dm_crypt-0"));
+    }
+
+    #[test]
+    fn crypttab_single_entry_by_uuid_path_form() {
+        let t = format!("dm_crypt-0 /dev/disk/by-uuid/{U1} none luks\n");
+        assert_eq!(derive_guest_unlock(&t, None), on(U1, "dm_crypt-0"));
+    }
+
+    #[test]
+    fn crypttab_none_is_off() {
+        for t in ["", "# nothing here\n", "   \n"] {
+            assert!(matches!(derive_guest_unlock(t, None), UnlockDerivation::Off(_)));
+        }
+        // swap-on-random is not a luks entry
+        let t = "cryptswap /dev/sda5 /dev/urandom swap,cipher=aes-xts-plain64\n";
+        assert!(matches!(derive_guest_unlock(t, None), UnlockDerivation::Off(_)));
+    }
+
+    #[test]
+    fn crypttab_two_entries_is_ambiguous_without_a_root_hint() {
+        let t = format!("a UUID={U1} none luks\nb UUID={U2} none luks\n");
+        assert!(matches!(derive_guest_unlock(&t, None), UnlockDerivation::Off(_)));
+        // a hint that matches neither stays OFF
+        assert!(matches!(derive_guest_unlock(&t, Some("deadbeef")), UnlockDerivation::Off(_)));
+    }
+
+    #[test]
+    fn crypttab_two_entries_root_hint_picks_one() {
+        let t = format!("# c\na UUID={U1} none luks\nb /dev/disk/by-uuid/{U2} none luks\n");
+        assert_eq!(derive_guest_unlock(&t, Some(U2)), on(U2, "b"));
+        assert_eq!(derive_guest_unlock(&t, Some(&U1.to_uppercase())), on(U1, "a"));
+    }
+
+    #[test]
+    fn crypttab_device_node_source_is_off_not_guessed() {
+        let t = "dm_crypt-0 /dev/nvme0n1p3 none luks\n";
+        assert!(matches!(derive_guest_unlock(t, None), UnlockDerivation::Off(_)));
+    }
+
+    fn unlock_facts(g: Option<GuestUnlock>) -> UserDesktopHostFacts {
+        let mut f = UserDesktopHostFacts::from(&sample_plan());
+        f.guest_unlock = g;
+        f
+    }
+
+    fn render_with(g: Option<GuestUnlock>) -> String {
+        render_user_desktop_manifest(&unlock_facts(g), &UserDesktopInputs {
+            gpu_bdf: None,
+            display_mode: UserDesktopDisplayMode::ParavirtOnly,
+            tpm_mode: TpmMode::None,
+            autostart_enabled: true,
+            present_on_panel: false,
+        })
+    }
+
+    #[test]
+    fn cmdline_has_exactly_the_four_unlock_tokens_when_on() {
+        let m = render_with(Some(GuestUnlock { uuid: U1.into(), name: "dm_crypt-0".into() }));
+        let parsed = rotten_apple_manifest::Profile::from_str(&m).expect("parses");
+        let cmdline = parsed.boot.cmdline.expect("cmdline");
+        let toks: Vec<&str> = cmdline.split_whitespace()
+            .filter(|t| t.starts_with("rd.luks.") && !t.starts_with("rd.luks.options=timeout"))
+            .collect();
+        assert_eq!(toks, vec![
+            "rd.luks.crypttab=no".to_string(),
+            format!("rd.luks.name={U1}=dm_crypt-0"),
+            format!("rd.luks.key={U1}=/luks.key:LABEL=RAKEY"),
+            format!("rd.luks.options={U1}=keyfile-timeout=10s,timeout=0"),
+        ]);
+        assert!(cmdline.contains("rd.luks.options=timeout=0"), "passphrase fallback kept");
+        assert_eq!(GuestUnlock::from_cmdline(&cmdline),
+                   Some(GuestUnlock { uuid: U1.into(), name: "dm_crypt-0".into() }));
+    }
+
+    #[test]
+    fn cmdline_has_no_unlock_tokens_when_off() {
+        let m = render_with(None);
+        let parsed = rotten_apple_manifest::Profile::from_str(&m).expect("parses");
+        let cmdline = parsed.boot.cmdline.expect("cmdline");
+        assert!(!cmdline.contains("rd.luks.crypttab"), "{cmdline}");
+        assert!(!cmdline.contains("RAKEY"), "{cmdline}");
+        assert_eq!(cmdline.matches("rd.luks.").count(), 1, "only timeout=0 remains: {cmdline}");
+        assert_eq!(GuestUnlock::from_cmdline(&cmdline), None);
+    }
+
+    #[test]
+    fn rakey_disk_is_in_the_create_plan_read_only_only_when_on() {
+        let dev = crate::thin_dom0_esp_state::RAKEY_LOOP_DEV;
+        let off = rotten_apple_manifest::Profile::from_str(&render_with(None)).unwrap();
+        assert!(!off.storage.extra_disks.iter().any(|d| d.source.as_deref() == Some(dev)));
+        let m = render_with(Some(GuestUnlock { uuid: U1.into(), name: "n".into() }));
+        let on = rotten_apple_manifest::Profile::from_str(&m).unwrap();
+        let d = on.storage.extra_disks.iter()
+            .find(|d| d.source.as_deref() == Some(dev)).expect("RAKEY disk in storage");
+        assert_eq!(d.mode, "ro");
+        assert_eq!(on.storage.extra_disks.len(), off.storage.extra_disks.len() + 1);
     }
 }

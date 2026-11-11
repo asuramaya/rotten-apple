@@ -185,12 +185,22 @@ impl DomainConfigPlan {
                     "extra_disks[].source or extra_disks[].path is required"))?;
             let _ = i;
             let (fmt, be) = pick_format_backend(&extra.kind);
-            disks.push(DiskPlan {
-                source: strip_phy_prefix(src).to_string(),
+            let src_dev = strip_phy_prefix(src);
+            // The auto-unlock key disk keeps a FIXED vdev: the guest's
+            // rd.luks.key names it by LABEL, but `xvdz` is the contract
+            // with `guest-unlock release --vdev xvdz`, and a positional
+            // letter would shift with the boot/ESP disks.
+            let vdev = if src_dev == RAKEY_LOOP_DEV {
+                RAKEY_VDEV.to_string()
+            } else {
                 // Letter follows the disks already planned, not the loop
                 // index: with a passthrough root there is no xvda, so the
                 // first extra disk is xvda rather than a gap at xvdb.
-                vdev: format!("xvd{}", (b'a' + (disks.len() as u8)) as char),
+                format!("xvd{}", (b'a' + (disks.len() as u8)) as char)
+            };
+            disks.push(DiskPlan {
+                source: src_dev.to_string(),
+                vdev,
                 readwrite: !is_readonly_mode(&extra.mode),
                 format: fmt,
                 backend: be,
@@ -349,6 +359,13 @@ impl DomainConfigPlan {
         };
     }
 }
+
+/// Loop device /init binds the RAKEY (TPM auto-unlock key) image to; MUST
+/// equal `thin_dom0_esp_state::RAKEY_LOOP_DEV` (backend-xen does not depend
+/// on the bootstrapper, so a bootstrapper test pins the pair).
+pub const RAKEY_LOOP_DEV: &str = "/dev/loop5";
+/// Fixed vdev of the RAKEY disk in the guest.
+pub const RAKEY_VDEV: &str = "xvdz";
 
 fn strip_phy_prefix(s: &str) -> &str {
     s.strip_prefix("phy:").unwrap_or(s)
@@ -1839,6 +1856,37 @@ mod tests {
         assert_eq!(plan.disks[2].vdev, "xvdc");
         assert!(plan.disks[1].readwrite);
         assert!(!plan.disks[2].readwrite, "ro should map to readwrite=false");
+    }
+
+    #[test]
+    fn rakey_loop_disk_gets_fixed_xvdz_and_stays_read_only() {
+        let p = load(r#"
+            [profile]
+            name = "x"
+            type = "desktop"
+            [meta]
+            [resources]
+            memory_active = "1G"
+            memory_idle = "1G"
+            memory_minimum = "512M"
+            vcpus_active = 1
+            vcpus_idle = 1
+            vcpus_minimum = 1
+            [storage]
+            root = { kind = "block", source = "/dev/nvme0n1", mode = "rw-exclusive" }
+            extra_disks = [
+                { kind = "block", source = "/dev/sdb", mode = "rw-exclusive" },
+                { kind = "block", source = "/dev/loop5", mode = "ro" },
+            ]
+            [tpm]
+            mode = "none"
+            [autostart]
+        "#);
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert_eq!(plan.disks[1].vdev, "xvdb");
+        assert_eq!(plan.disks[2].source, "/dev/loop5");
+        assert_eq!(plan.disks[2].vdev, "xvdz");
+        assert!(!plan.disks[2].readwrite);
     }
 
     #[test]

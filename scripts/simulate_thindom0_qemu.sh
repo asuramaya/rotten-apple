@@ -562,6 +562,11 @@ echo
 echo "booting nested ThinDom0 (direct multiboot, no GRUB/OVMF)..."
 
 set +e
+# stdin from /dev/null: `-serial stdio` READS stdin, and `timeout` runs QEMU
+# outside the terminal's foreground process group, so the first read from a
+# tty gets SIGTTIN and the kernel STOPS QEMU. A stopped process never acts
+# on timeout's SIGTERM either -- the sim hung for 21 hours this way when run
+# from a script under sudo (2026-11-11). The serial console needs no input.
 timeout "${timeout_sec}s" qemu-system-x86_64 \
     -machine "q35,accel=$qemu_accel" \
     -cpu "$qemu_cpu" \
@@ -574,7 +579,7 @@ timeout "${timeout_sec}s" qemu-system-x86_64 \
     "${extra_drive_args[@]:+"${extra_drive_args[@]}"}" \
     "${net_args[@]}" \
     -vga none -display none -serial stdio -monitor none -no-reboot \
-    >"$serial_log" 2>&1
+    </dev/null >"$serial_log" 2>&1
 qemu_rc=$?
 set -e
 

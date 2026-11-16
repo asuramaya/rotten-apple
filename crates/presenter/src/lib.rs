@@ -36,6 +36,7 @@
 pub mod displif_backend;
 pub mod evclone;
 pub mod kbdif_backend;
+pub mod kms;
 pub mod metal;
 pub mod protocol;
 

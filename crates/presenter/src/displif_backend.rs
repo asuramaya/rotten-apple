@@ -380,6 +380,10 @@ struct Dbuf {
     buffer_sz: u32,
     data_ofs: u32,
     height: u32,
+    /// The frontend's domain and the buffer's grant refs, kept so a sink can
+    /// re-export the same pages (zero-copy KMS: gntdev dma-buf).
+    domid: u32,
+    grefs: Vec<u32>,
 }
 
 struct Fb {
@@ -387,6 +391,22 @@ struct Fb {
     dbuf_cookie: u64,
     width: u32,
     height: u32,
+    /// displif pixel_format (a DRM fourcc).
+    pixel_format: u32,
+}
+
+/// Everything a sink needs to scan a guest buffer out without copying it.
+/// `grefs` is the buffer's page list (`ceil(buffer_sz/4096)` refs); the
+/// pixels start `data_ofs` bytes in; `stride` is bytes per row.
+pub struct DbufView<'a> {
+    pub domid: u32,
+    pub cookie: u64,
+    pub grefs: &'a [u32],
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fourcc: u32,
+    pub data_ofs: u32,
 }
 
 // --------------------------------------------------------------- fbdev sink
@@ -399,6 +419,13 @@ pub trait Sink {
     /// Panel-owning sinks honor possession changes here, so a release does
     /// not wait for the next frame of an idle desktop.
     fn tick(&mut self) {}
+    /// Zero-copy path: scan the guest's buffer out by its grant refs, without
+    /// the CPU ever touching the pixels. Return true if the frame is on the
+    /// panel (or deliberately not painted, e.g. panel not wanted); false makes
+    /// the serve loop fall back to `present` with the mapped bytes.
+    fn present_dbuf(&mut self, _d: &DbufView) -> bool { false }
+    /// A dbuf was destroyed or its fb detached: drop anything cached for it.
+    fn release_dbuf(&mut self, _cookie: u64) {}
 }
 
 /// A sink that CANNOT touch the panel: it counts frames, measures whether
@@ -726,7 +753,7 @@ impl FbdevSink {
 /// panel (1920x1200 into 3840x2400) precisely so each source pixel becomes
 /// a clean 2x2 block. A fractional scale would need filtering and would
 /// soften text on a HiDPI panel — the one thing a desktop must not do.
-fn integer_scale(w: u32, h: u32, fb_w: u32, fb_h: u32) -> u32 {
+pub(crate) fn integer_scale(w: u32, h: u32, fb_w: u32, fb_h: u32) -> u32 {
     if w == 0 || h == 0 {
         return 1;
     }
@@ -937,6 +964,124 @@ impl Drop for FbdevSink {
         // Hand the panel back to the console, so a dying presenter never
         // black-holes the screen. Only touches the VT if we ever took it.
         self.release_panel();
+    }
+}
+
+/// The production panel sink: zero-copy KMS when it works, `FbdevSink` always
+/// underneath as the automatic CPU fallback.
+///
+/// COMPOSITION, not inheritance: `FbdevSink` keeps owning possession (VT
+/// switch, KD_GRAPHICS, `want`, the escape-armed rule, the lost-VT check,
+/// release/repaint) because that discipline was bought with two power
+/// cycles; `PanelSink` calls into it rather than re-implementing it. The KMS
+/// half ([`crate::kms::KmsSink`]) only ever acts while `FbdevSink` says the
+/// panel is held, and is released (CRTC restored, DRM master dropped) BEFORE
+/// the VT is handed back, so fbcon's repaint is not blocked by our master.
+/// If zero-copy fails at any step it releases itself and `present_dbuf`
+/// returns false from then on, so the serve loop's CPU `present` path runs
+/// on the same, already-held VT. Super+Shift+Esc semantics are unchanged: it
+/// clears `want`, and every entry point here honours that first.
+pub struct PanelSink {
+    fbdev: FbdevSink,
+    kms: Option<crate::kms::KmsSink>,
+}
+
+impl PanelSink {
+    pub fn open(
+        target_vt: i32,
+        want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        log: impl Fn(&str) + Clone + 'static,
+    ) -> std::io::Result<Self> {
+        let fbdev = FbdevSink::open(target_vt, want)?;
+        let kms = match crate::kms::KmsSink::open(Box::new(log.clone())) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                log(&format!("zero-copy unavailable ({e}); CPU fbdev path"));
+                None
+            }
+        };
+        Ok(PanelSink { fbdev, kms })
+    }
+
+    /// See [`FbdevSink::arm_escape`].
+    pub fn arm_escape(&mut self, keyboards: usize) {
+        self.fbdev.arm_escape(keyboards);
+    }
+
+    fn kms_live(&self) -> bool {
+        self.kms.as_ref().is_some_and(|k| !k.failed())
+    }
+
+    fn wanted(&self) -> bool {
+        self.fbdev.want.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// KMS first (drop master, restore CRTC), then the VT dance.
+    fn release_all(&mut self) {
+        if let Some(k) = &mut self.kms { k.release(); }
+        self.fbdev.release_panel();
+    }
+}
+
+impl Sink for PanelSink {
+    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
+        // CPU path (zero-copy unavailable or failed): make sure KMS is not
+        // holding the CRTC under fbdev's pwrite.
+        if let Some(k) = &mut self.kms { k.release(); }
+        self.fbdev.present(src, src_stride, width, height);
+    }
+
+    fn present_dbuf(&mut self, d: &DbufView) -> bool {
+        if !self.kms_live() {
+            return false;
+        }
+        if !self.wanted() {
+            self.release_all();
+            return true; // nothing to paint; do not burn CPU on a copy
+        }
+        if self.fbdev.holding && !self.fbdev.still_own_vt() {
+            eprintln!(
+                "    [presenter] VT{} lost to tty{} -- not painting over it; \
+                 panel released (SIGUSR1 re-takes)",
+                self.fbdev.target_vt, active_vt().unwrap_or(-1));
+            if let Some(k) = &mut self.kms { k.release(); }
+            self.fbdev.holding = false;
+            self.fbdev.want.store(false, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        self.fbdev.take_panel();
+        if !self.fbdev.holding || !self.fbdev.still_own_vt() {
+            return true; // refused (no escape armed) or VT not ours: paint nothing
+        }
+        // false (and already self-released) on failure -> CPU path.
+        self.kms.as_mut().is_some_and(|k| k.present(d))
+    }
+
+    fn release_dbuf(&mut self, cookie: u64) {
+        if let Some(k) = &mut self.kms { k.detach(cookie); }
+    }
+
+    fn tick(&mut self) {
+        if !self.kms_live() {
+            self.fbdev.tick();
+            return;
+        }
+        let want = self.wanted();
+        if !want && self.fbdev.holding {
+            self.release_all();
+        } else if want && !self.fbdev.holding && self.kms.as_ref().is_some_and(|k| k.has_last()) {
+            self.fbdev.take_panel();
+            if self.fbdev.holding && self.fbdev.still_own_vt() {
+                if let Some(k) = &mut self.kms { k.reshow(); }
+            }
+        }
+    }
+}
+
+impl Drop for PanelSink {
+    fn drop(&mut self) {
+        // KMS gives the CRTC back before FbdevSink's Drop hands over the VT.
+        self.release_all();
     }
 }
 
@@ -1237,10 +1382,10 @@ pub fn serve(
                         gref_directory, data_ofs,
                     } => {
                         match map_dbuf(gt, domid, gref_directory, buffer_sz) {
-                            Ok((va, num_pages)) => {
+                            Ok((va, num_pages, grefs)) => {
                                 dbufs.push(Dbuf {
                                     cookie: dbuf_cookie, va, num_pages, buffer_sz,
-                                    data_ofs, height,
+                                    data_ofs, height, domid, grefs,
                                 });
                                 ring.push_response(&make_resp(id, OP_DBUF_CREATE, 0, None));
                                 log(&format!(
@@ -1258,6 +1403,7 @@ pub fn serve(
                     Req::DbufDestroy { dbuf_cookie } => {
                         if let Some(pos) = dbufs.iter().position(|d| d.cookie == dbuf_cookie) {
                             let d = dbufs.remove(pos);
+                            sink.release_dbuf(d.cookie);
                             unsafe { xengnttab_unmap(gt, d.va, d.num_pages) };
                         }
                         ring.push_response(&make_resp(id, OP_DBUF_DESTROY, 0, None));
@@ -1278,7 +1424,7 @@ pub fn serve(
                         // hence the operational rule that the presenter
                         // starts BEFORE the compositor (2026-07-19).
                         let known = dbufs.iter().any(|d| d.cookie == dbuf_cookie);
-                        fbs.push(Fb { cookie: fb_cookie, dbuf_cookie, width, height });
+                        fbs.push(Fb { cookie: fb_cookie, dbuf_cookie, width, height, pixel_format });
                         ring.push_response(&make_resp(id, OP_FB_ATTACH, 0, None));
                         produced = true;
                         if !known {
@@ -1372,6 +1518,9 @@ pub fn serve(
                         }
                     }
                     Req::FbDetach { fb_cookie } => {
+                        if let Some(f) = fbs.iter().find(|f| f.cookie == fb_cookie) {
+                            sink.release_dbuf(f.dbuf_cookie);
+                        }
                         fbs.retain(|f| f.cookie != fb_cookie);
                         ring.push_response(&make_resp(id, OP_FB_DETACH, 0, None));
                         produced = true;
@@ -1490,6 +1639,16 @@ fn present_fb(sink: &mut impl Sink, fbs: &[Fb], dbufs: &[Dbuf], fb_cookie: u64) 
     let src = unsafe {
         std::slice::from_raw_parts((dbuf.va as *const u8).add(data_ofs), total - data_ofs)
     };
+    // Zero-copy first: a sink that can scan the grant pages out directly
+    // never needs the mapped bytes. false = fall back to the CPU path.
+    let view = DbufView {
+        domid: dbuf.domid, cookie: dbuf.cookie, grefs: &dbuf.grefs,
+        width: fb.width, height: fb.height, stride: stride as u32,
+        fourcc: fb.pixel_format, data_ofs: dbuf.data_ofs,
+    };
+    if sink.present_dbuf(&view) {
+        return;
+    }
     sink.present(src, stride, fb.width, fb.height);
 }
 
@@ -1500,7 +1659,7 @@ fn map_dbuf(
     domid: u32,
     gref_directory: u32,
     buffer_sz: u32,
-) -> Result<(*mut c_void, u32), String> {
+) -> Result<(*mut c_void, u32, Vec<u32>), String> {
     // A zero/absurd size means we decoded a slot that is not a live request
     // (stale ring content, or a frontend bug). Refuse it here rather than
     // handing count=0 to the hypervisor.
@@ -1540,7 +1699,7 @@ fn map_dbuf(
     if va.is_null() {
         return Err(format!("map_domain_grant_refs({num_pages}) failed"));
     }
-    Ok((va, num_pages))
+    Ok((va, num_pages, grefs))
 }
 
 #[cfg(test)]
@@ -1729,9 +1888,9 @@ mod tests {
         buf[0] = 0xAB;
         let dbufs = vec![Dbuf {
             cookie: 100, va: buf.as_mut_ptr() as *mut c_void, num_pages: 1,
-            buffer_sz: 32, data_ofs: 0, height: 2,
+            buffer_sz: 32, data_ofs: 0, height: 2, domid: 1, grefs: vec![],
         }];
-        let fbs = vec![Fb { cookie: 200, dbuf_cookie: 100, width: 4, height: 2 }];
+        let fbs = vec![Fb { cookie: 200, dbuf_cookie: 100, width: 4, height: 2, pixel_format: 0 }];
         let mut sink = RecordSink { frames: Vec::new() };
         present_fb(&mut sink, &fbs, &dbufs, 200);
         assert_eq!(sink.frames, vec![(16, 4, 2, 0xAB)]);

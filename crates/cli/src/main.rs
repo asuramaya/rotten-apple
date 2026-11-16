@@ -889,8 +889,10 @@ fn main() -> ExitCode {
                     }
                 }
                 None => {
-                    match rotten_apple_presenter::displif_backend::FbdevSink::open(
-                        vt, want.clone(),
+                    // PanelSink = zero-copy KMS scanout (decision 92ca3e14)
+                    // with FbdevSink underneath as the automatic CPU fallback.
+                    match rotten_apple_presenter::displif_backend::PanelSink::open(
+                        vt, want.clone(), |l: &str| println!("    [presenter] {l}"),
                     ) {
                         Ok(mut sink) => {
                             // Prove the hatch to the sink; without this it

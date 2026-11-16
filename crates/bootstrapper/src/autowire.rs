@@ -87,6 +87,13 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
         eprintln!("    [autowire firmware-drift] {EFI_SYSFS} absent (not EFI) — skipping");
     }
 
+    // Units that probe hardware dom0 owns must stay quiet in the guest.
+    // Same install, two lives: bare metal keeps them, Xen skips them.
+    let quieted = quiet_dom0_hardware_units(dry_run);
+    if !quieted.is_empty() {
+        installed.push("guest hardware quiet (NVIDIA units skip under Xen)");
+    }
+
     let mcp = dir.join("rotten-apple-mcp");
     if mcp.exists() {
         install_mcp_binary(&mcp, dry_run)?;
@@ -101,6 +108,75 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
     }
 
     Ok(installed)
+}
+
+// ---------------------------------------------------------------------------
+// Guest: units that probe hardware dom0 owns
+
+/// Units that probe the NVIDIA dGPU. Under Xen the guest has no dGPU (dom0
+/// owns it; it is leased per application, never whole-host), and
+/// nvidia-cdi-refresh.service ships `Restart=on-failure RestartSec=1s`: on
+/// the first guest boot (2026-11-16) it failed, reloaded the 14 MB nvidia
+/// module and logged "NVRM: No NVIDIA GPU found" 154 times in six minutes,
+/// spamming the console and stealing CPU from an already software-blitted
+/// desktop. The guest and bare metal are ONE install, so the fix is a
+/// condition, not a disable: bare metal keeps every unit.
+const DOM0_HARDWARE_UNITS: [&str; 4] = [
+    "nvidia-cdi-refresh.path",
+    "nvidia-cdi-refresh.service",
+    "nvidia-powerd.service",
+    "nvidia-persistenced.service",
+];
+
+const XEN_QUIET_DROPIN: &str = "rotten-apple-skip-under-xen.conf";
+
+fn render_xen_quiet_dropin() -> String {
+    "# Written by rotten-apple install. This unit probes hardware that the Xen\n\
+     # dom0 owns; inside a Xen guest it can only fail and retry. Bare metal is\n\
+     # unaffected: the condition holds whenever we are NOT a Xen guest.\n\
+     [Unit]\n\
+     ConditionVirtualization=!xen\n".to_string()
+}
+
+/// The subset of `DOM0_HARDWARE_UNITS` this system actually ships, given
+/// the unit names present in its unit directories. Pure, so it is testable
+/// without a real /usr/lib/systemd.
+fn present_hardware_units(available: &[String]) -> Vec<&'static str> {
+    DOM0_HARDWARE_UNITS.iter().copied()
+        .filter(|u| available.iter().any(|a| a == u))
+        .collect()
+}
+
+/// Write the skip-under-Xen drop-in for every hardware unit present.
+/// Never fatal: a failure here costs console noise, not a boot.
+fn quiet_dom0_hardware_units(dry_run: bool) -> Vec<&'static str> {
+    let mut available = Vec::new();
+    for d in ["/usr/lib/systemd/system", "/lib/systemd/system", "/etc/systemd/system"] {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            available.extend(rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    let units = present_hardware_units(&available);
+    let mut done = Vec::new();
+    for unit in units {
+        let dir = Path::new("/etc/systemd/system").join(format!("{unit}.d"));
+        let path = dir.join(XEN_QUIET_DROPIN);
+        if dry_run {
+            eprintln!("    [autowire xen-quiet] would write {}", path.display());
+            done.push(unit);
+            continue;
+        }
+        match std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, render_xen_quiet_dropin()))
+        {
+            Ok(()) => { eprintln!("    [autowire xen-quiet] → {}", path.display()); done.push(unit); }
+            Err(e) => eprintln!("    [autowire xen-quiet] {unit}: {e} — skipped"),
+        }
+    }
+    if !done.is_empty() && !dry_run {
+        let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+    }
+    done
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +804,17 @@ mod tests {
         assert!(unit.contains("WantedBy=multi-user.target"), "{unit}");
         assert!(!unit.contains("Before="), "must not order ahead of anything: {unit}");
         assert!(!unit.contains("Requires="), "{unit}");
+    }
+
+    #[test]
+    fn xen_quiet_dropin_skips_only_under_xen_and_only_present_units() {
+        let d = render_xen_quiet_dropin();
+        assert!(d.contains("[Unit]\nConditionVirtualization=!xen\n"), "{d}");
+        let avail: Vec<String> = ["nvidia-cdi-refresh.service", "nvidia-cdi-refresh.path",
+                                  "gdm.service"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(present_hardware_units(&avail),
+                   vec!["nvidia-cdi-refresh.path", "nvidia-cdi-refresh.service"]);
+        assert!(present_hardware_units(&[]).is_empty(), "no NVIDIA stack: nothing written");
     }
 
     #[test]

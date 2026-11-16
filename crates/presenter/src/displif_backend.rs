@@ -566,6 +566,23 @@ const VT_ACTIVATE: c_ulong = 0x5606;
 const VT_WAITACTIVE: c_ulong = 0x5607;
 use std::os::raw::c_ulong;
 
+/// The VT currently on screen, from sysfs ("tty3" -> 3). None when it
+/// cannot be read -- callers treat that as "assume we still own it", so a
+/// missing sysfs never blanks a working panel.
+fn active_vt() -> Option<i32> {
+    std::fs::read_to_string("/sys/class/tty/tty0/active")
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("tty")?.parse().ok())
+}
+
+/// Where release hands the screen back to. The VT we started on, unless
+/// that WAS our own VT (a presenter started while its VT was showing),
+/// which would hand the panel straight back to ourselves; then tty1, where
+/// the cockpit lives.
+fn return_vt(prev_vt: i32, target_vt: i32) -> i32 {
+    if prev_vt == target_vt || prev_vt <= 0 { 1 } else { prev_vt }
+}
+
 impl FbdevSink {
     /// Take over `target_vt` for graphics and map the panel framebuffer.
     /// `want` gates panel possession — see the field's doc.
@@ -660,18 +677,38 @@ impl FbdevSink {
     }
 
     /// Give the panel back to the console. Idempotent.
+    ///
+    /// The console must be REPAINTED, not just reactivated. On metal
+    /// (2026-11-16) the active VT was already the cockpit's tty1 when the
+    /// chord fired, so VT_ACTIVATE(prev) was a no-op, fbcon never redrew,
+    /// and the last guest frame stayed frozen on the panel over a cockpit
+    /// the operator could not see. Activating our VT and then the return VT
+    /// forces fbcon to repaint the return VT's text.
     pub fn release_panel(&mut self) {
         if !self.holding {
             return;
         }
+        let back = return_vt(self.prev_vt, self.target_vt);
         // Safety: restore text mode on our VT and switch back.
         unsafe {
             libc::ioctl(self.vt.as_raw_fd(), KDSETMODE, KD_TEXT as c_ulong);
             if let Ok(tty0) = std::fs::File::open("/dev/tty0") {
-                libc::ioctl(tty0.as_raw_fd(), VT_ACTIVATE, self.prev_vt as c_ulong);
+                if active_vt() == Some(back) {
+                    libc::ioctl(tty0.as_raw_fd(), VT_ACTIVATE, self.target_vt as c_ulong);
+                    libc::ioctl(tty0.as_raw_fd(), VT_WAITACTIVE, self.target_vt as c_ulong);
+                }
+                libc::ioctl(tty0.as_raw_fd(), VT_ACTIVATE, back as c_ulong);
             }
         }
         self.holding = false;
+    }
+
+    /// Do we still own the screen? Something else can switch VTs under us
+    /// (the cockpit, a respawn, a console key). Painting /dev/fb0 while
+    /// another VT is active draws the guest OVER that console -- which is
+    /// how the panel showed the desktop with tty1 active (metal, 2026-11-16).
+    fn still_own_vt(&self) -> bool {
+        active_vt().is_none_or(|v| v == self.target_vt)
     }
 
     /// True once real pixels have been shown (and the panel is held).
@@ -837,9 +874,23 @@ impl Sink for FbdevSink {
             self.release_panel(); // idempotent; serve keeps answering
             return;
         }
+        if self.holding && !self.still_own_vt() {
+            // Switched away under us: stop painting and drop possession, so
+            // a re-take (SIGUSR1 / [D]) re-activates our VT instead of
+            // blitting blind over another console.
+            eprintln!(
+                "    [presenter] VT{} lost to tty{} -- not painting over it; \
+                 panel released (SIGUSR1 re-takes)",
+                self.target_vt, active_vt().unwrap_or(-1));
+            self.holding = false;
+            self.want.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         // First wanted frame earns the panel (safety invariant above).
         self.take_panel();
-        self.blit(src, src_stride, width, height);
+        if self.still_own_vt() {
+            self.blit(src, src_stride, width, height);
+        }
     }
 
     fn tick(&mut self) {
@@ -852,7 +903,9 @@ impl Sink for FbdevSink {
             && let Some((buf, st, w, h)) = self.last.take()
         {
             self.take_panel();
-            self.blit(&buf, st, w, h);
+            if self.still_own_vt() {
+                self.blit(&buf, st, w, h);
+            }
             self.last = Some((buf, st, w, h));
         }
     }
@@ -1524,6 +1577,14 @@ mod tests {
         assert_eq!(rd_u32(&r, 8), 0); // edid_sz
         let neg = make_resp(1, 0x99, -38, None);
         assert_eq!(i32::from_le_bytes([neg[4], neg[5], neg[6], neg[7]]), -38);
+    }
+
+    #[test]
+    fn release_never_hands_the_panel_back_to_our_own_vt() {
+        assert_eq!(return_vt(1, 2), 1, "normal: back where we came from");
+        assert_eq!(return_vt(3, 2), 3);
+        assert_eq!(return_vt(2, 2), 1, "started on our own VT: go to the cockpit's tty1");
+        assert_eq!(return_vt(0, 2), 1, "VT_GETSTATE failed: tty1");
     }
 
     #[test]

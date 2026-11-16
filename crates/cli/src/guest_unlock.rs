@@ -92,12 +92,17 @@ pub enum Action {
         /// Guest-side device name of the RAKEY disk, e.g. xvdz.
         #[arg(long)]
         vdev: String,
+        /// Guest-side name of the guest's ROOT disk; its first write marks
+        /// the unlock as done.
+        #[arg(long, default_value = "xvda")]
+        root_vdev: String,
         #[arg(long, default_value = DEFAULT_IMG)]
         img: PathBuf,
         #[arg(long = "loop", default_value = DEFAULT_LOOP)]
         loop_dev: String,
-        /// Absolute cap on the wait, in seconds.
-        #[arg(long, default_value_t = 180)]
+        /// Absolute cap on the wait, in seconds. Long enough for a person
+        /// to type the passphrase when the key could not be used.
+        #[arg(long, default_value_t = 600)]
         timeout: u64,
         #[arg(long, default_value = DEFAULT_STATUS)]
         status: PathBuf,
@@ -129,14 +134,15 @@ pub fn run(action: Action) -> ExitCode {
             println!("{line}");
             ExitCode::SUCCESS // the boot never fails on this
         }
-        Action::Release { domid, vdev, img, loop_dev, timeout, status } => {
-            let Some(devid) = vbd_devid(&vdev) else {
-                eprintln!("guest-unlock release: unsupported vdev '{vdev}' (want xvdX)");
+        Action::Release { domid, vdev, root_vdev, img, loop_dev, timeout, status } => {
+            let (Some(devid), Some(root_devid)) = (vbd_devid(&vdev), vbd_devid(&root_vdev)) else {
+                eprintln!("guest-unlock release: unsupported vdev '{vdev}'/'{root_vdev}' (want xvdX)");
                 return ExitCode::from(2);
             };
-            let stat = PathBuf::from(format!(
-                "/sys/bus/xen-backend/devices/vbd-{domid}-{devid}/statistics/rd_req"));
-            let line = run_release(&stat, domid, &vdev, &img, &loop_dev,
+            let stat = |id: u32, f: &str| PathBuf::from(format!(
+                "/sys/bus/xen-backend/devices/vbd-{domid}-{id}/statistics/{f}"));
+            let line = run_release(&stat(devid, "rd_req"), &stat(root_devid, "wr_req"),
+                                   domid, &vdev, &img, &loop_dev,
                                    Duration::from_secs(timeout), &status);
             println!("{line}");
             if line.starts_with("DETACH FAILED") {
@@ -684,34 +690,35 @@ pub fn vbd_devid(vdev: &str) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase { Waiting, Touched, Consumed, TimedOut }
 
-/// Pure touched -> consumed -> timeout machine, fed (time, counter)
-/// samples. First nonzero counter = touched; counter unchanged for
-/// `quiet_ms` after that = consumed (the initramfs read it and stopped);
-/// `timeout_ms` of total elapsed time caps everything. Terminal phases
-/// stick.
+/// Pure touched -> consumed -> timeout machine, fed (time, key-disk reads,
+/// root-disk writes) samples. Key disk read at all = touched; the guest's
+/// ROOT disk written = consumed. `timeout_ms` caps everything; terminal
+/// phases stick.
+///
+/// WHY root writes and not "key disk quiet for N seconds": the first metal
+/// boot (2026-11-16) detached the key in the guest kernel's own partition
+/// scan -- that read touched the disk, five quiet seconds passed, and the
+/// key was zeroed before the initramfs ever looked for LABEL=RAKEY. Nothing
+/// writes the root disk until it has been unlocked (unlocking itself does
+/// not write), and once the guest switches root, journald and friends
+/// write at once. So the first root write means "unlocked" -- by our key
+/// or by a typed passphrase -- with no timing guess.
 pub struct ConsumeWatch {
-    quiet_ms: u64, timeout_ms: u64,
-    phase: Phase, last: u64, changed_at: u64,
+    timeout_ms: u64,
+    phase: Phase,
 }
 
 impl ConsumeWatch {
-    pub fn new(quiet_ms: u64, timeout_ms: u64) -> Self {
-        ConsumeWatch { quiet_ms, timeout_ms, phase: Phase::Waiting, last: 0, changed_at: 0 }
+    pub fn new(timeout_ms: u64) -> Self {
+        ConsumeWatch { timeout_ms, phase: Phase::Waiting }
     }
-    pub fn step(&mut self, now_ms: u64, counter: Option<u64>) -> Phase {
+    pub fn step(&mut self, now_ms: u64, key_reads: Option<u64>, root_writes: Option<u64>) -> Phase {
         if matches!(self.phase, Phase::Consumed | Phase::TimedOut) { return self.phase; }
-        let c = counter.unwrap_or(0);
-        match self.phase {
-            Phase::Waiting if c > 0 => {
-                self.phase = Phase::Touched; self.last = c; self.changed_at = now_ms;
-            }
-            Phase::Touched => {
-                if c != self.last { self.last = c; self.changed_at = now_ms; }
-                else if now_ms.saturating_sub(self.changed_at) >= self.quiet_ms {
-                    self.phase = Phase::Consumed;
-                }
-            }
-            _ => {}
+        if self.phase == Phase::Waiting && key_reads.unwrap_or(0) > 0 {
+            self.phase = Phase::Touched;
+        }
+        if self.phase == Phase::Touched && root_writes.unwrap_or(0) > 0 {
+            self.phase = Phase::Consumed;
         }
         if self.phase != Phase::Consumed && now_ms >= self.timeout_ms { self.phase = Phase::TimedOut; }
         self.phase
@@ -757,12 +764,13 @@ fn run_timeout(mut c: Command, limit: Duration) -> Result<(), String> {
     }
 }
 
-fn run_release(stat: &Path, domid: u32, vdev: &str, img: &Path, loop_dev: &str,
-               timeout: Duration, status: &Path) -> String {
-    let mut w = ConsumeWatch::new(5_000, timeout.as_millis() as u64);
+fn run_release(key_stat: &Path, root_stat: &Path, domid: u32, vdev: &str, img: &Path,
+               loop_dev: &str, timeout: Duration, status: &Path) -> String {
+    let mut w = ConsumeWatch::new(timeout.as_millis() as u64);
     let t0 = Instant::now();
     let phase = loop {
-        let ph = w.step(t0.elapsed().as_millis() as u64, read_counter(stat));
+        let ph = w.step(t0.elapsed().as_millis() as u64,
+                        read_counter(key_stat), read_counter(root_stat));
         if matches!(ph, Phase::Consumed | Phase::TimedOut) { break ph; }
         std::thread::sleep(Duration::from_millis(250));
     };
@@ -874,27 +882,38 @@ mod tests {
     #[test]
     fn release_state_machine() {
         // Never touched -> times out.
-        let mut w = ConsumeWatch::new(5_000, 20_000);
-        assert_eq!(w.step(0, Some(0)), Phase::Waiting);
-        assert_eq!(w.step(10_000, None), Phase::Waiting);
-        assert_eq!(w.step(20_000, Some(0)), Phase::TimedOut);
-        assert_eq!(w.step(21_000, Some(9)), Phase::TimedOut); // sticky
+        let mut w = ConsumeWatch::new(20_000);
+        assert_eq!(w.step(0, Some(0), Some(0)), Phase::Waiting);
+        assert_eq!(w.step(10_000, None, None), Phase::Waiting);
+        assert_eq!(w.step(20_000, Some(0), Some(0)), Phase::TimedOut);
+        assert_eq!(w.step(21_000, Some(9), Some(9)), Phase::TimedOut); // sticky
 
-        // Touched, keeps changing, then quiet for 5s -> consumed.
-        let mut w = ConsumeWatch::new(5_000, 180_000);
-        assert_eq!(w.step(0, Some(0)), Phase::Waiting);
-        assert_eq!(w.step(1_000, Some(4)), Phase::Touched);
-        assert_eq!(w.step(3_000, Some(40)), Phase::Touched);
-        assert_eq!(w.step(7_999, Some(40)), Phase::Touched); // 4999ms quiet
-        assert_eq!(w.step(8_000, Some(40)), Phase::Consumed);
-        assert_eq!(w.step(9_000, Some(99)), Phase::Consumed); // sticky
+        // THE METAL REGRESSION (2026-11-16): the kernel's partition scan
+        // touches the key disk, then nothing reads it for a while. Quiet is
+        // NOT consumed -- no root write yet, so the key stays attached.
+        let mut w = ConsumeWatch::new(600_000);
+        assert_eq!(w.step(0, Some(0), Some(0)), Phase::Waiting);
+        assert_eq!(w.step(500, Some(2), Some(0)), Phase::Touched);   // partition scan
+        assert_eq!(w.step(8_000, Some(2), Some(0)), Phase::Touched); // 7.5 s quiet
+        assert_eq!(w.step(9_000, Some(6), Some(0)), Phase::Touched); // initramfs reads key
+        assert_eq!(w.step(12_000, Some(6), Some(1)), Phase::Consumed); // root written
+        assert_eq!(w.step(13_000, Some(6), Some(50)), Phase::Consumed); // sticky
 
-        // Touched but reads never settle -> the absolute cap wins.
-        let mut w = ConsumeWatch::new(5_000, 12_000);
-        assert_eq!(w.step(1_000, Some(1)), Phase::Touched);
-        assert_eq!(w.step(4_000, Some(2)), Phase::Touched);
-        assert_eq!(w.step(8_000, Some(3)), Phase::Touched);
-        assert_eq!(w.step(12_000, Some(4)), Phase::TimedOut);
+        // Root writes before the key disk was ever read do not count:
+        // consumed requires touched first.
+        let mut w = ConsumeWatch::new(600_000);
+        assert_eq!(w.step(0, Some(0), Some(3)), Phase::Waiting);
+
+        // Passphrase typed slowly: touched, root written only after minutes.
+        let mut w = ConsumeWatch::new(600_000);
+        assert_eq!(w.step(1_000, Some(4), Some(0)), Phase::Touched);
+        assert_eq!(w.step(240_000, Some(4), Some(0)), Phase::Touched);
+        assert_eq!(w.step(241_000, Some(4), Some(2)), Phase::Consumed);
+
+        // Unlock never happens -> the absolute cap wins.
+        let mut w = ConsumeWatch::new(12_000);
+        assert_eq!(w.step(1_000, Some(1), Some(0)), Phase::Touched);
+        assert_eq!(w.step(12_000, Some(1), Some(0)), Phase::TimedOut);
     }
 
     #[test]

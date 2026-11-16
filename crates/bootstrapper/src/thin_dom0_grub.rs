@@ -577,16 +577,17 @@ mod tests {
 
     #[test]
     fn xen_cmdline_drops_dom0_vcpus_pin() {
-        // With dom0_max_vcpus=1, dom0_vcpus_pin would pin to physical
-        // CPU 0 (a P-core on hybrid Intel) — exactly what we want to
-        // leave for the user-desktop guest. Pin its absence.
+        // dom0_vcpus_pin would pin dom0's vCPUs to physical CPUs 0..N
+        // (P-cores on hybrid Intel) — exactly what we want to leave for
+        // the user-desktop guest. Pin its absence.
         let s = render_grub_script(&sample_inputs());
         let xen_line = s.lines().find(|l| l.contains("multiboot2"))
             .expect("xen multiboot2 line");
         assert!(!xen_line.contains("dom0_vcpus_pin"),
                 "Xen cmdline must NOT include dom0_vcpus_pin: {xen_line}");
+        // The fixture plan asks for 1; the cap must come from the plan.
         assert!(xen_line.contains("dom0_max_vcpus=1"),
-                "Xen cmdline must cap to 1 vcpu: {xen_line}");
+                "Xen cmdline must carry the plan's vcpu cap: {xen_line}");
     }
 
     #[test]

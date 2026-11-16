@@ -101,7 +101,13 @@ pub const THINDOM0_DOM0_MEM_MB: u64 = 4096;
 /// `THINDOM0_DOM0_MEM_MB` (Xen rejects a `max:` below the boot allocation)
 /// and should match `dom0-memd`'s `--max-mb`.
 pub const THINDOM0_DOM0_MEM_MAX_MB: u64 = 4096;
-pub const THINDOM0_DOM0_VCPUS: u32 = 1;
+/// dom0 vCPUs. Was 1 (operator, 2026-05-07: "about 1gb 1 core") while
+/// dom0 only orchestrated. Since the presenter, dom0 PAINTS the guest's
+/// desktop: every frame is scaled 2x in software to the 3840x2400 panel,
+/// and on one core that was the lag the operator called unusable
+/// (2026-11-16: dom0 pinned flat out, the 20-core guest idle). The band
+/// blit parallelises across these. Memory stays at the 1 GiB steady state.
+pub const THINDOM0_DOM0_VCPUS: u32 = 4;
 
 /// Guest-side login hook for hvc* consoles (see lift Step 3b). Kept as a
 /// const so the file lift installs and the file a human reads in

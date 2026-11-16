@@ -557,6 +557,8 @@ pub struct FbdevSink {
     escape_armed: bool,
     /// Log the refusal once, not once per frame.
     warned_no_escape: bool,
+    /// Per-band output buffers, reused across frames (see `blit`).
+    scratch: Vec<Vec<u8>>,
 }
 
 const KDSETMODE: c_ulong = 0x4B3A;
@@ -635,6 +637,7 @@ impl FbdevSink {
             // Refuses the panel until arm_escape() proves a hatch exists.
             escape_armed: false,
             warned_no_escape: false,
+            scratch: Vec::new(),
         })
     }
 
@@ -815,23 +818,41 @@ impl FbdevSink {
         // Full-width fill: output rows are contiguous, so one pwrite/band.
         let contiguous = off_x == 0 && out_row_bytes == fb_stride;
 
+        // Band buffers persist across frames. Allocating them per frame
+        // meant a fresh, zero-filled ~37 MB (the whole 3840x2400 panel)
+        // on EVERY frame -- page faults plus a memset before any useful
+        // work, on a dom0 with one core (metal, 2026-11-16). scale_band
+        // overwrites every byte, so a reused buffer needs no clearing.
+        let band_bytes = rows_per_band * scale * out_row_bytes;
+        let scratch = &mut self.scratch;
+        if contiguous {
+            scratch.resize_with(bands, Vec::new);
+            for s in scratch.iter_mut() {
+                if s.len() != band_bytes {
+                    s.resize(band_bytes, 0);
+                }
+            }
+        }
+
         std::thread::scope(|scope| {
+            let mut bufs = scratch.iter_mut();
             for b in 0..bands {
                 let y0 = b * rows_per_band;
                 if y0 >= h {
                     break;
                 }
                 let y1 = (y0 + rows_per_band).min(h);
+                let slot = if contiguous { bufs.next() } else { None };
                 scope.spawn(move || {
-                    if contiguous {
+                    if let Some(slot) = slot {
                         let band_rows = (y1 - y0) * scale;
-                        let mut buf = vec![0u8; band_rows * out_row_bytes];
-                        scale_band(src, src_stride, w, scale, y0, y1, &mut buf);
+                        let buf = &mut slot[..band_rows * out_row_bytes];
+                        scale_band(src, src_stride, w, scale, y0, y1, buf);
                         let d = (off_y + y0 * scale) * fb_stride;
                         if d + buf.len() <= fb_len {
                             // pwrite, not mmap — see the `fb` field: only the
                             // write path generates fbdev damage on this panel.
-                            let _ = fb.write_at(&buf, d as u64);
+                            let _ = fb.write_at(buf, d as u64);
                         }
                     } else {
                         // Letterboxed: rows not contiguous in fb memory, so

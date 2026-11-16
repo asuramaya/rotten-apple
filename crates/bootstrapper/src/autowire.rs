@@ -91,7 +91,7 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
     // Same install, two lives: bare metal keeps them, Xen skips them.
     let quieted = quiet_dom0_hardware_units(dry_run);
     if !quieted.is_empty() {
-        installed.push("guest hardware quiet (NVIDIA units skip under Xen)");
+        installed.push("NVIDIA units skip when no NVIDIA GPU is present (guest without passthrough)");
     }
 
     let mcp = dir.join("rotten-apple-mcp");
@@ -113,29 +113,36 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
 // ---------------------------------------------------------------------------
 // Guest: units that probe hardware dom0 owns
 
-/// Units that probe the NVIDIA dGPU. Under Xen the guest has no dGPU (dom0
-/// owns it; it is leased per application, never whole-host), and
-/// nvidia-cdi-refresh.service ships `Restart=on-failure RestartSec=1s`: on
-/// the first guest boot (2026-11-16) it failed, reloaded the 14 MB nvidia
-/// module and logged "NVRM: No NVIDIA GPU found" 154 times in six minutes,
-/// spamming the console and stealing CPU from an already software-blitted
-/// desktop. The guest and bare metal are ONE install, so the fix is a
-/// condition, not a disable: bare metal keeps every unit.
-const DOM0_HARDWARE_UNITS: [&str; 4] = [
-    "nvidia-cdi-refresh.path",
+/// Services that probe the NVIDIA dGPU. nvidia-cdi-refresh.service ships
+/// `Restart=on-failure RestartSec=1s`: on the first guest boot with no dGPU
+/// (2026-11-16) it failed, reloaded the 14 MB nvidia module and logged "NVRM:
+/// No NVIDIA GPU found" 154 times in six minutes, spamming the console and
+/// stealing CPU from an already software-blitted desktop.
+///
+/// The condition is the DEVICE, not the hypervisor: bare metal has the dGPU,
+/// and so does a guest the dGPU is passed through to -- both must keep the
+/// driver stack. Only a guest WITHOUT it skips. ExecCondition (not
+/// Condition*) because a failed ExecCondition skips the start cleanly and
+/// never triggers Restart=. Service units only; the .path unit merely
+/// starts the service, which then skips.
+const DOM0_HARDWARE_UNITS: [&str; 3] = [
     "nvidia-cdi-refresh.service",
     "nvidia-powerd.service",
     "nvidia-persistenced.service",
 ];
 
-const XEN_QUIET_DROPIN: &str = "rotten-apple-skip-under-xen.conf";
+const XEN_QUIET_DROPIN: &str = "rotten-apple-needs-nvidia-gpu.conf";
 
 fn render_xen_quiet_dropin() -> String {
-    "# Written by rotten-apple install. This unit probes hardware that the Xen\n\
-     # dom0 owns; inside a Xen guest it can only fail and retry. Bare metal is\n\
-     # unaffected: the condition holds whenever we are NOT a Xen guest.\n\
-     [Unit]\n\
-     ConditionVirtualization=!xen\n".to_string()
+    "# Written by rotten-apple install. Skip this unit unless an NVIDIA display\n\
+     # device (PCI vendor 0x10de, class 0x03xxxx) is actually present: true on\n\
+     # bare metal and in a guest the dGPU is passed through to, false in a\n\
+     # guest without it, where the unit can only fail and retry.\n\
+     [Service]\n\
+     ExecCondition=/bin/sh -c 'for d in /sys/bus/pci/devices/*; do \
+     [ \"$(cat $d/vendor 2>/dev/null)\" = 0x10de ] || continue; \
+     case \"$(cat $d/class 2>/dev/null)\" in 0x03*) exit 0;; esac; done; exit 1'\n"
+        .to_string()
 }
 
 /// The subset of `DOM0_HARDWARE_UNITS` this system actually ships, given
@@ -807,13 +814,15 @@ mod tests {
     }
 
     #[test]
-    fn xen_quiet_dropin_skips_only_under_xen_and_only_present_units() {
+    fn nvidia_units_skip_only_without_an_nvidia_display_device() {
         let d = render_xen_quiet_dropin();
-        assert!(d.contains("[Unit]\nConditionVirtualization=!xen\n"), "{d}");
+        assert!(d.contains("[Service]\nExecCondition=/bin/sh -c"), "{d}");
+        assert!(d.contains("0x10de") && d.contains("0x03*"), "conditioned on the device: {d}");
+        assert!(!d.contains("ConditionVirtualization"),
+                "never on the hypervisor: a passed-through dGPU needs the stack: {d}");
         let avail: Vec<String> = ["nvidia-cdi-refresh.service", "nvidia-cdi-refresh.path",
                                   "gdm.service"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(present_hardware_units(&avail),
-                   vec!["nvidia-cdi-refresh.path", "nvidia-cdi-refresh.service"]);
+        assert_eq!(present_hardware_units(&avail), vec!["nvidia-cdi-refresh.service"]);
         assert!(present_hardware_units(&[]).is_empty(), "no NVIDIA stack: nothing written");
     }
 

@@ -113,6 +113,9 @@ const DRM_IOCTL_MODE_GETPROPERTY: c_ulong = drm_iowr(0xAA, 64);
 const DRM_IOCTL_MODE_RMFB: c_ulong = drm_iowr(0xAF, 4);
 const DRM_IOCTL_MODE_GETPLANERESOURCES: c_ulong = drm_iowr(0xB5, 16);
 const DRM_IOCTL_MODE_GETPLANE: c_ulong = drm_iowr(0xB6, 32);
+const DRM_IOCTL_MODE_CREATE_DUMB: c_ulong = drm_iowr(0xB2, 32);
+const DRM_IOCTL_MODE_MAP_DUMB: c_ulong = drm_iowr(0xB3, 16);
+const DRM_IOCTL_MODE_DESTROY_DUMB: c_ulong = drm_iowr(0xB4, 4);
 const DRM_IOCTL_MODE_ADDFB2: c_ulong = drm_iowr(0xB8, 104);
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: c_ulong = drm_iowr(0xB9, 32);
 const DRM_IOCTL_MODE_ATOMIC: c_ulong = drm_iowr(0xBC, 56);
@@ -185,6 +188,12 @@ struct AtomicCmd {
 struct CreateBlob { data: u64, length: u32, blob_id: u32 }
 #[repr(C)] #[derive(Default)]
 struct PrimeHandle { handle: u32, flags: u32, fd: i32 }
+#[repr(C)] #[derive(Default)]
+struct CreateDumb { height: u32, width: u32, bpp: u32, flags: u32, handle: u32, pitch: u32, size: u64 }
+#[repr(C)] #[derive(Default)]
+struct MapDumb { handle: u32, pad: u32, offset: u64 }
+#[repr(C)] #[derive(Default)]
+struct DestroyDumb { handle: u32 }
 #[repr(C)]
 struct SetClientCap { capability: u64, value: u64 }
 
@@ -207,6 +216,75 @@ fn dioctl_none(fd: RawFd, req: c_ulong) -> Result<(), i32> {
 
 // ----------------------------------------------------------- the abstraction
 
+/// `GNTDEV_DMA_FLAG_WC` (gntdev.h): back the dma-buf with dma_alloc_wc memory.
+pub const GNTDEV_DMA_FLAG_WC: u32 = 1 << 0;
+/// `GNTDEV_DMA_FLAG_COHERENT` (gntdev.h): back it with dma_alloc_coherent.
+pub const GNTDEV_DMA_FLAG_COHERENT: u32 = 1 << 1;
+
+/// The gntdev export flag ladder, tried in this order per buffer.
+///
+/// * `0` - header: "by default dma-buf is backed by system memory pages":
+///   the guest's own granted pages, genuinely zero-copy, no extra dom0 DMA
+///   allocation. Cheapest and least constrained, so first; it is also the one
+///   i915 is most likely to refuse under a PV dom0 (foreign pages).
+/// * `WC` - gntdev allocates dom0-local write-combine DMA pages and maps the
+///   grants over them. Write-combine is what scanout wants and the memory is
+///   guaranteed device-visible, but it needs a dma_alloc_wc of the whole buffer.
+/// * `COHERENT` - same with dma_alloc_coherent: strictest, physically
+///   contiguous and uncached-or-snooped, so a ~9 MB request is the likeliest
+///   to fail on a 1 GB dom0. Last resort.
+pub const EXPORT_LADDER: [u32; 3] = [0, GNTDEV_DMA_FLAG_WC, GNTDEV_DMA_FLAG_COHERENT];
+
+/// Human name for an export flag value, for log lines.
+pub fn flag_name(flags: u32) -> String {
+    match flags {
+        0 => "default".into(),
+        GNTDEV_DMA_FLAG_WC => "WC".into(),
+        GNTDEV_DMA_FLAG_COHERENT => "COHERENT".into(),
+        f => format!("{f:#x}"),
+    }
+}
+
+/// Order to try the rungs for a NEW buffer: the remembered winner first (it
+/// worked before), then the remaining rungs in ladder order.
+pub fn rung_order(winner: Option<u32>) -> Vec<u32> {
+    let mut v = Vec::with_capacity(EXPORT_LADDER.len());
+    if let Some(w) = winner { v.push(w); }
+    v.extend(EXPORT_LADDER.iter().copied().filter(|f| Some(*f) != winner));
+    v
+}
+
+/// Row-by-row copy honouring both strides, no scaling: `rows` rows of
+/// `row_bytes` each from `src` (stride `src_stride`) into `dst` (pitch
+/// `dst_pitch`). Err(()) if either side is too small or a stride is shorter
+/// than a row; nothing is written past either slice.
+pub fn copy_rows(dst: &mut [u8], dst_pitch: usize, src: &[u8], src_stride: usize,
+                 row_bytes: usize, rows: usize) -> Result<(), ()> {
+    if rows == 0 || row_bytes == 0 { return Ok(()); }
+    if src_stride < row_bytes || dst_pitch < row_bytes { return Err(()); }
+    if src.len() < (rows - 1) * src_stride + row_bytes { return Err(()); }
+    if dst.len() < (rows - 1) * dst_pitch + row_bytes { return Err(()); }
+    if src_stride == dst_pitch {
+        let n = (rows - 1) * src_stride + row_bytes;
+        dst[..n].copy_from_slice(&src[..n]);
+        return Ok(());
+    }
+    for r in 0..rows {
+        dst[r * dst_pitch..r * dst_pitch + row_bytes]
+            .copy_from_slice(&src[r * src_stride..r * src_stride + row_bytes]);
+    }
+    Ok(())
+}
+
+/// CPU-writable mapping of a dumb buffer (munmap'd on drop).
+pub trait DumbMem {
+    fn bytes(&mut self) -> &mut [u8];
+}
+
+/// A freshly created dumb buffer: GEM handle, row pitch, size in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DumbInfo { pub handle: u32, pub pitch: u32, pub size: u64 }
+
 /// The device operations the pipeline needs. `Err(i32)` is an errno.
 pub trait KmsOps {
     fn mode_size(&self) -> (u32, u32);
@@ -214,8 +292,9 @@ pub trait KmsOps {
     fn acquire(&mut self) -> Result<(), i32>;
     /// Restore the saved CRTC state and drop master. Best effort.
     fn release(&mut self);
-    /// gntdev dma-buf export of the guest's grant refs; returns the dma-buf fd.
-    fn export_dmabuf(&mut self, domid: u32, grefs: &[u32]) -> Result<RawFd, i32>;
+    /// gntdev dma-buf export of the guest's grant refs with a
+    /// `GNTDEV_DMA_FLAG_*` value; returns the dma-buf fd.
+    fn export_dmabuf(&mut self, domid: u32, grefs: &[u32], flags: u32) -> Result<RawFd, i32>;
     /// PRIME fd -> GEM handle. Takes ownership of (closes) the fd.
     fn prime_import(&mut self, fd: RawFd) -> Result<u32, i32>;
     /// ADDFB2 (LINEAR) -> fb id.
@@ -224,21 +303,67 @@ pub trait KmsOps {
     fn remove_fb(&mut self, fb: u32, handle: u32);
     /// Scan `fb` out on the primary plane, src full buffer, dst rect.
     fn show(&mut self, fb: u32, src_w: u32, src_h: u32, dst: (i32, i32, u32, u32)) -> Result<(), i32>;
+    /// DRM_IOCTL_MODE_CREATE_DUMB, 32 bpp.
+    fn dumb_create(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32>;
+    /// MAP_DUMB + mmap.
+    fn dumb_map(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32>;
+    /// RMFB (if `fb != 0`) then DESTROY_DUMB. Best effort.
+    fn dumb_free(&mut self, fb: u32, handle: u32);
 }
 
 struct Entry { fb: u32, handle: u32, w: u32, h: u32 }
 
-/// The pure zero-copy state machine: cookie->fb cache plus the sticky
-/// `failed` flag. Any error at any step logs ONE line, flips `failed`, undoes
-/// possession, and from then on every call returns false without touching the
-/// device (the caller's CPU path takes over).
+struct DumbBuf { info: DumbInfo, fb: u32, mem: Box<dyn DumbMem> }
+
+/// The KMS-copy tier's state: two dumb buffers at the guest's size/format.
+struct CopyState {
+    w: u32,
+    h: u32,
+    fourcc: u32,
+    bufs: Vec<DumbBuf>,
+    /// Index of the buffer currently on the plane.
+    shown: Option<usize>,
+}
+
+/// Which display path is active (logged as `display tier: ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// Zero-copy; `None` until the first buffer has found a working flag.
+    ZeroCopy(Option<u32>),
+    KmsCopy,
+    CpuScale,
+}
+
+impl Tier {
+    pub fn describe(&self) -> String {
+        match self {
+            Tier::ZeroCopy(Some(f)) => format!("display tier: zero-copy (flags={f:#x})"),
+            Tier::ZeroCopy(None) => "display tier: zero-copy (flags=untested)".into(),
+            Tier::KmsCopy => "display tier: kms-copy".into(),
+            Tier::CpuScale => "display tier: cpu-scale".into(),
+        }
+    }
+}
+
+/// The pure display-tier state machine over any `KmsOps`: zero-copy (cookie->fb
+/// cache, export-flag ladder, sticky `failed`), then the KMS-copy tier (two
+/// dumb buffers, sticky `copy_failed`). Any exhausted tier logs, undoes
+/// possession, and from then on returns false without touching the device;
+/// the last tier (the caller's `FbdevSink` CPU path) is mandatory.
 pub struct ZeroCopy<O: KmsOps> {
     ops: O,
     cache: HashMap<u64, Entry>,
+    /// Zero-copy ladder exhausted (or a non-ladder step failed): sticky.
     failed: bool,
+    /// KMS-copy failed: sticky.
+    copy_failed: bool,
     held: bool,
     /// Last dbuf shown, so a re-take can recommit without a new frame.
     last: Option<u64>,
+    /// The export flag that worked; later buffers start here.
+    winner: Option<u32>,
+    copy: Option<CopyState>,
+    tier: Tier,
     log: Box<dyn Fn(&str)>,
 }
 
@@ -248,18 +373,40 @@ fn strerr(e: i32) -> String {
 
 impl<O: KmsOps> ZeroCopy<O> {
     pub fn new(ops: O, log: Box<dyn Fn(&str)>) -> Self {
-        ZeroCopy { ops, cache: HashMap::new(), failed: false, held: false, last: None, log }
+        ZeroCopy {
+            ops, cache: HashMap::new(), failed: false, copy_failed: false, held: false,
+            last: None, winner: None, copy: None, tier: Tier::ZeroCopy(None), log,
+        }
     }
     pub fn failed(&self) -> bool { self.failed }
+    pub fn copy_failed(&self) -> bool { self.copy_failed }
+    /// Zero-copy is out and the KMS-copy tier is still usable.
+    pub fn copy_live(&self) -> bool { self.failed && !self.copy_failed }
     pub fn holding(&self) -> bool { self.held }
-    pub fn has_last(&self) -> bool { self.last.is_some() && !self.failed }
+    pub fn tier(&self) -> Tier { self.tier }
+    pub fn winner(&self) -> Option<u32> { self.winner }
+    pub fn has_last(&self) -> bool {
+        (self.last.is_some() && !self.failed)
+            || (!self.copy_failed && self.copy.as_ref().is_some_and(|c| c.shown.is_some()))
+    }
     pub fn cached(&self, cookie: u64) -> Option<u32> { self.cache.get(&cookie).map(|e| e.fb) }
     pub fn cache_len(&self) -> usize { self.cache.len() }
+
+    /// Log the starting tier (called once by `open`).
+    pub fn announce_tier(&self) { (self.log)(&self.tier.describe()); }
+
+    fn set_tier(&mut self, t: Tier) {
+        if self.tier != t {
+            self.tier = t;
+            (self.log)(&t.describe());
+        }
+    }
 
     fn fail(&mut self, step: &str, e: i32) -> bool {
         if !self.failed {
             self.failed = true;
             (self.log)(&format!("zero-copy disabled: {step}: {}", strerr(e)));
+            self.set_tier(if self.copy_failed { Tier::CpuScale } else { Tier::KmsCopy });
         }
         self.release();
         let ents: Vec<Entry> = self.cache.drain().map(|(_, e)| e).collect();
@@ -276,48 +423,185 @@ impl<O: KmsOps> ZeroCopy<O> {
         Ok(())
     }
 
-    fn show_cached(&mut self, cookie: u64) -> bool {
-        let Some(e) = self.cache.get(&cookie) else { return false };
+    /// Commit a cached entry to the plane (possession already ensured).
+    fn commit_cached(&mut self, cookie: u64) -> Result<(), i32> {
+        let Some(e) = self.cache.get(&cookie) else { return Err(libc::ENOENT) };
         let (fb, w, h) = (e.fb, e.w, e.h);
-        if let Err((s, er)) = self.ensure_held() { return self.fail(s, er); }
         let (mw, mh) = self.ops.mode_size();
-        let dst = dst_rect(w, h, mw, mh);
-        if let Err(er) = self.ops.show(fb, w, h, dst) { return self.fail("atomic-commit", er); }
+        self.ops.show(fb, w, h, dst_rect(w, h, mw, mh))?;
         self.last = Some(cookie);
-        true
+        Ok(())
+    }
+
+    fn show_cached(&mut self, cookie: u64) -> bool {
+        if !self.cache.contains_key(&cookie) { return false; }
+        if let Err((s, er)) = self.ensure_held() { return self.fail(s, er); }
+        match self.commit_cached(cookie) {
+            Ok(()) => true,
+            Err(er) => self.fail("atomic-commit", er),
+        }
+    }
+
+    /// One whole-chain attempt for a new buffer at `flags`: export -> PRIME ->
+    /// ADDFB2 -> first commit. Cleans up after itself on error.
+    fn try_rung(&mut self, v: &DbufView, fmt: u32, flags: u32) -> Result<(), (&'static str, i32)> {
+        let fd = self.ops.export_dmabuf(v.domid, v.grefs, flags)
+            .map_err(|e| ("gntdev-dmabuf-export", e))?;
+        let handle = self.ops.prime_import(fd).map_err(|e| ("prime-fd-to-handle", e))?;
+        let fb = match self.ops.add_fb(handle, v.width, v.height, fmt, v.stride, v.data_ofs) {
+            Ok(f) => f,
+            Err(e) => {
+                self.ops.remove_fb(0, handle);
+                return Err(("addfb2", e));
+            }
+        };
+        self.cache.insert(v.cookie, Entry { fb, handle, w: v.width, h: v.height });
+        if let Err(e) = self.commit_cached(v.cookie) {
+            self.cache.remove(&v.cookie);
+            self.ops.remove_fb(fb, handle);
+            return Err(("atomic-commit", e));
+        }
+        Ok(())
     }
 
     /// Present one guest buffer. True = it is on the plane (no CPU copy
-    /// needed); false = use the CPU path (and always false once failed).
+    /// needed); false = use the next tier (and always false once failed).
     pub fn present(&mut self, v: &DbufView) -> bool {
         if self.failed { return false; }
-        if !self.cache.contains_key(&v.cookie) {
-            let Some(fmt) = drm_format_for(v.fourcc) else {
-                return self.fail("fourcc", libc::EINVAL);
-            };
-            let fd = match self.ops.export_dmabuf(v.domid, v.grefs) {
-                Ok(fd) => fd, Err(e) => return self.fail("gntdev-dmabuf-export", e),
-            };
-            let handle = match self.ops.prime_import(fd) {
-                Ok(h) => h, Err(e) => return self.fail("prime-fd-to-handle", e),
-            };
-            let fb = match self.ops.add_fb(handle, v.width, v.height, fmt, v.stride, v.data_ofs) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.ops.remove_fb(0, handle);
-                    return self.fail("addfb2", e);
-                }
-            };
-            (self.log)(&format!("imported dbuf {:#x} -> fb {fb}", v.cookie));
-            self.cache.insert(v.cookie, Entry { fb, handle, w: v.width, h: v.height });
+        if self.cache.contains_key(&v.cookie) {
+            return self.show_cached(v.cookie);
         }
-        self.show_cached(v.cookie)
+        let Some(fmt) = drm_format_for(v.fourcc) else {
+            return self.fail("fourcc", libc::EINVAL);
+        };
+        if let Err((s, e)) = self.ensure_held() { return self.fail(s, e); }
+        let mut last_err = ("gntdev-dmabuf-export", libc::EINVAL);
+        for flags in rung_order(self.winner) {
+            match self.try_rung(v, fmt, flags) {
+                Ok(()) => {
+                    if self.winner != Some(flags) {
+                        self.winner = Some(flags);
+                        (self.log)(&format!(
+                            "zero-copy: gntdev export flags={flags:#x} ({}) worked", flag_name(flags)));
+                        self.set_tier(Tier::ZeroCopy(Some(flags)));
+                    }
+                    (self.log)(&format!("imported dbuf {:#x} -> fb {}", v.cookie, self.cache[&v.cookie].fb));
+                    return true;
+                }
+                Err((step, e)) => {
+                    (self.log)(&format!(
+                        "zero-copy rung flags={flags:#x} ({}) failed: {step}: {}",
+                        flag_name(flags), strerr(e)));
+                    last_err = (step, e);
+                }
+            }
+        }
+        self.fail(last_err.0, last_err.1)
     }
 
     /// Recommit the last shown buffer (panel re-take on an idle desktop).
     pub fn reshow(&mut self) -> bool {
-        if self.failed { return false; }
-        match self.last { Some(c) => self.show_cached(c), None => false }
+        if !self.failed {
+            return match self.last { Some(c) => self.show_cached(c), None => false };
+        }
+        if self.copy_failed { return false; }
+        let Some(i) = self.copy.as_ref().and_then(|c| c.shown) else { return false };
+        match self.commit_copy(i) {
+            Ok(()) => true,
+            Err((s, e)) => self.fail_copy(s, e),
+        }
+    }
+
+    // ------------------------------------------------------------ KMS copy
+
+    fn free_copy(&mut self) {
+        if let Some(c) = self.copy.take() {
+            for b in c.bufs {
+                drop(b.mem); // munmap before the handle goes away
+                self.ops.dumb_free(b.fb, b.info.handle);
+            }
+        }
+    }
+
+    fn fail_copy(&mut self, step: &str, e: i32) -> bool {
+        if !self.copy_failed {
+            self.copy_failed = true;
+            (self.log)(&format!("kms-copy disabled: {step}: {}", strerr(e)));
+            self.set_tier(Tier::CpuScale);
+        }
+        self.release();
+        self.free_copy();
+        false
+    }
+
+    /// Allocate the two dumb buffers (create, map, ADDFB2 each).
+    fn alloc_copy(&mut self, w: u32, h: u32, fourcc: u32) -> Result<(), (&'static str, i32)> {
+        let mut st = CopyState { w, h, fourcc, bufs: Vec::new(), shown: None };
+        for _ in 0..2 {
+            let info = match self.ops.dumb_create(w, h) {
+                Ok(i) => i,
+                Err(e) => { self.copy = Some(st); self.free_copy(); return Err(("create-dumb", e)); }
+            };
+            let mem = match self.ops.dumb_map(&info) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.ops.dumb_free(0, info.handle);
+                    self.copy = Some(st); self.free_copy();
+                    return Err(("map-dumb", e));
+                }
+            };
+            match self.ops.add_fb(info.handle, w, h, fourcc, info.pitch, 0) {
+                Ok(fb) => st.bufs.push(DumbBuf { info, fb, mem }),
+                Err(e) => {
+                    drop(mem);
+                    self.ops.dumb_free(0, info.handle);
+                    self.copy = Some(st); self.free_copy();
+                    return Err(("addfb2", e));
+                }
+            }
+        }
+        self.copy = Some(st);
+        Ok(())
+    }
+
+    fn commit_copy(&mut self, i: usize) -> Result<(), (&'static str, i32)> {
+        self.ensure_held()?;
+        let (fb, w, h) = {
+            let c = self.copy.as_ref().ok_or(("atomic-commit", libc::ENOENT))?;
+            (c.bufs[i].fb, c.w, c.h)
+        };
+        let (mw, mh) = self.ops.mode_size();
+        self.ops.show(fb, w, h, dst_rect(w, h, mw, mh)).map_err(|e| ("atomic-commit", e))?;
+        if let Some(c) = &mut self.copy { c.shown = Some(i); }
+        Ok(())
+    }
+
+    /// KMS-copy tier: memcpy the guest's mapped frame (`src`, row stride
+    /// `src_stride`) into the back dumb buffer and flip to it with the same
+    /// hardware scaling as zero-copy. True = on the plane; false = use the CPU
+    /// path (always false once this tier has failed).
+    pub fn present_copy(&mut self, src: &[u8], src_stride: usize, w: u32, h: u32, fourcc: u32) -> bool {
+        if self.copy_failed { return false; }
+        let Some(fmt) = drm_format_for(fourcc) else { return self.fail_copy("fourcc", libc::EINVAL) };
+        if let Err((s, e)) = self.ensure_held() { return self.fail_copy(s, e); }
+        if self.copy.as_ref().is_some_and(|c| (c.w, c.h, c.fourcc) != (w, h, fmt)) {
+            self.free_copy(); // guest changed mode: reallocate at the new size
+        }
+        if self.copy.is_none() {
+            if let Err((s, e)) = self.alloc_copy(w, h, fmt) { return self.fail_copy(s, e); }
+            (self.log)(&format!("kms-copy: two {w}x{h} dumb buffers"));
+        }
+        let c = self.copy.as_mut().unwrap();
+        let back = match c.shown { Some(i) => 1 - i, None => 0 };
+        let b = &mut c.bufs[back];
+        let pitch = b.info.pitch as usize;
+        if copy_rows(b.mem.bytes(), pitch, src, src_stride, w as usize * 4, h as usize).is_err() {
+            return self.fail_copy("copy-rows", libc::EINVAL);
+        }
+        match self.commit_copy(back) {
+            Ok(()) => true,
+            Err((s, e)) => self.fail_copy(s, e),
+        }
     }
 
     /// Drop the cached fb for a destroyed/detached dbuf.
@@ -337,6 +621,7 @@ impl<O: KmsOps> Drop for ZeroCopy<O> {
         self.release();
         let ents: Vec<Entry> = self.cache.drain().map(|(_, e)| e).collect();
         for e in ents { self.ops.remove_fb(e.fb, e.handle); }
+        self.free_copy();
     }
 }
 
@@ -352,7 +637,9 @@ impl KmsSink {
             "zero-copy KMS: {}, crtc {}, plane {}, mode {}x{}",
             dev.card, dev.crtc_id, dev.plane_id, dev.mode.hdisplay, dev.mode.vdisplay
         ));
-        Ok(ZeroCopy::new(dev, log))
+        let z = ZeroCopy::new(dev, log);
+        z.announce_tier();
+        Ok(z)
     }
 }
 
@@ -596,14 +883,14 @@ impl KmsOps for DrmDevice {
         self.modeset_done = false;
     }
 
-    fn export_dmabuf(&mut self, domid: u32, grefs: &[u32]) -> Result<RawFd, i32> {
+    fn export_dmabuf(&mut self, domid: u32, grefs: &[u32], flags: u32) -> Result<RawFd, i32> {
         if self.gntdev.is_none() {
             let f = std::fs::OpenOptions::new().read(true).write(true)
                 .open("/dev/xen/gntdev").map_err(|e| e.raw_os_error().unwrap_or(libc::ENODEV))?;
             self.gntdev = Some(f.into());
         }
         // {flags, count, fd, domid, refs[count]} -- header field order.
-        let mut buf: Vec<u32> = vec![0, grefs.len() as u32, 0, domid];
+        let mut buf: Vec<u32> = vec![flags, grefs.len() as u32, 0, domid];
         buf.extend_from_slice(grefs);
         // Safety: buf has GNTDEV_HDR_U32S + count u32s, as the kernel reads.
         let r = unsafe {
@@ -639,6 +926,15 @@ impl KmsOps for DrmDevice {
         let _ = dioctl(raw, DRM_IOCTL_GEM_CLOSE, &mut g);
     }
 
+    fn dumb_create(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32> { self.dumb_create_impl(w, h) }
+    fn dumb_map(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32> { self.dumb_map_impl(d) }
+    fn dumb_free(&mut self, fb: u32, handle: u32) {
+        let raw = self.fd.as_raw_fd();
+        if fb != 0 { let mut id = fb; let _ = dioctl(raw, DRM_IOCTL_MODE_RMFB, &mut id); }
+        let mut d = DestroyDumb { handle };
+        let _ = dioctl(raw, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+    }
+
     fn show(&mut self, fb: u32, src_w: u32, src_h: u32, dst: (i32, i32, u32, u32)) -> Result<(), i32> {
         let (sx, sy, sw, sh) = src_rect_16_16(src_w, src_h);
         let pp = &self.p_plane;
@@ -669,6 +965,43 @@ impl KmsOps for DrmDevice {
     }
 }
 
+/// mmap of a dumb buffer on the DRM fd.
+struct MmapMem { ptr: *mut u8, len: usize }
+impl DumbMem for MmapMem {
+    fn bytes(&mut self) -> &mut [u8] {
+        // Safety: ptr/len came from a successful MAP_SHARED mmap we own.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+impl Drop for MmapMem {
+    fn drop(&mut self) {
+        // Safety: unmapping exactly what mmap returned.
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len); }
+    }
+}
+
+impl DrmDevice {
+    fn dumb_create_impl(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32> {
+        let mut c = CreateDumb { width: w, height: h, bpp: 32, ..Default::default() };
+        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CREATE_DUMB, &mut c)?;
+        Ok(DumbInfo { handle: c.handle, pitch: c.pitch, size: c.size })
+    }
+}
+
+impl DrmDevice {
+    fn dumb_map_impl(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32> {
+        let mut m = MapDumb { handle: d.handle, ..Default::default() };
+        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_MAP_DUMB, &mut m)?;
+        // Safety: standard dumb-buffer mmap of the fake offset the kernel gave.
+        let p = unsafe {
+            libc::mmap(std::ptr::null_mut(), d.size as usize, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED, self.fd.as_raw_fd(), m.offset as libc::off_t)
+        };
+        if p == libc::MAP_FAILED { return Err(errno()); }
+        Ok(Box::new(MmapMem { ptr: p as *mut u8, len: d.size as usize }))
+    }
+}
+
 impl Drop for DrmDevice {
     fn drop(&mut self) {
         if self.mode_blob != 0 {
@@ -683,6 +1016,7 @@ impl Drop for DrmDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::size_of;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -731,12 +1065,19 @@ mod tests {
         assert_eq!(DRM_IOCTL_MODE_RMFB as u64, 0xc00464af);
         assert_eq!(DRM_IOCTL_MODE_GETPLANERESOURCES as u64, 0xc01064b5);
         assert_eq!(DRM_IOCTL_MODE_GETPLANE as u64, 0xc02064b6);
+        assert_eq!(DRM_IOCTL_MODE_CREATE_DUMB as u64, 0xc02064b2);
+        assert_eq!(DRM_IOCTL_MODE_MAP_DUMB as u64, 0xc01064b3);
+        assert_eq!(DRM_IOCTL_MODE_DESTROY_DUMB as u64, 0xc00464b4);
+        assert_eq!(GNTDEV_DMA_FLAG_WC, 1); // gntdev.h via gcc
+        assert_eq!(GNTDEV_DMA_FLAG_COHERENT, 2);
+        assert_eq!(size_of::<CreateDumb>(), 32);
+        assert_eq!(size_of::<MapDumb>(), 16);
+        assert_eq!(size_of::<DestroyDumb>(), 4);
         assert_eq!(DRM_IOCTL_MODE_ADDFB2 as u64, 0xc06864b8);
         assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES as u64, 0xc02064b9);
         assert_eq!(DRM_IOCTL_MODE_ATOMIC as u64, 0xc03864bc);
         assert_eq!(DRM_IOCTL_MODE_CREATEPROPBLOB as u64, 0xc01064bd);
         assert_eq!(DRM_IOCTL_MODE_DESTROYPROPBLOB as u64, 0xc00464be);
-        use std::mem::size_of;
         assert_eq!(size_of::<CardRes>(), 64);
         assert_eq!(size_of::<ModeInfo>(), 68);
         assert_eq!(size_of::<CrtcCmd>(), 104);
@@ -757,18 +1098,47 @@ mod tests {
 
     #[derive(Default)]
     struct Calls { v: Vec<String> }
-    struct Fake { calls: Rc<RefCell<Calls>>, fail_at: Option<&'static str>, next_fb: u32 }
+
+    /// Shared, test-inspectable dumb memory.
+    struct SharedMem(Rc<std::cell::UnsafeCell<Vec<u8>>>);
+    impl DumbMem for SharedMem {
+        fn bytes(&mut self) -> &mut [u8] {
+            // Safety: single-threaded test; no other reference is live while
+            // the state machine writes.
+            unsafe { &mut *self.0.get() }
+        }
+    }
+    type Mems = Rc<RefCell<Vec<Rc<std::cell::UnsafeCell<Vec<u8>>>>>>;
+
+    struct Fake {
+        calls: Rc<RefCell<Calls>>,
+        /// The step that fails (for any flag unless `works_with` matches).
+        fail_at: Option<&'static str>,
+        /// When set, `fail_at` only fails for exports with a different flag.
+        works_with: Option<u32>,
+        cur_flag: u32,
+        next_fb: u32,
+        pitch: u32,
+        mems: Mems,
+    }
     impl Fake {
         fn step(&self, s: &str) -> Result<(), i32> {
             self.calls.borrow_mut().v.push(s.to_string());
-            if self.fail_at == Some(s) { Err(libc::EINVAL) } else { Ok(()) }
+            let bad = self.fail_at == Some(s)
+                && self.works_with.is_none_or(|w| w != self.cur_flag);
+            if bad { Err(libc::EINVAL) } else { Ok(()) }
         }
     }
     impl KmsOps for Fake {
         fn mode_size(&self) -> (u32, u32) { (3840, 2400) }
-        fn acquire(&mut self) -> Result<(), i32> { self.step("set-master") }
+        fn acquire(&mut self) -> Result<(), i32> {
+            self.calls.borrow_mut().v.push("set-master".into());
+            if self.fail_at == Some("set-master") { Err(libc::EINVAL) } else { Ok(()) }
+        }
         fn release(&mut self) { self.calls.borrow_mut().v.push("release".into()); }
-        fn export_dmabuf(&mut self, _: u32, _: &[u32]) -> Result<RawFd, i32> {
+        fn export_dmabuf(&mut self, _: u32, _: &[u32], flags: u32) -> Result<RawFd, i32> {
+            self.cur_flag = flags;
+            self.calls.borrow_mut().v.push(format!("export{flags}"));
             self.step("gntdev-dmabuf-export").map(|_| 99)
         }
         fn prime_import(&mut self, _: RawFd) -> Result<u32, i32> {
@@ -778,20 +1148,48 @@ mod tests {
             self.step("addfb2")?; self.next_fb += 1; Ok(self.next_fb)
         }
         fn remove_fb(&mut self, fb: u32, _: u32) { self.calls.borrow_mut().v.push(format!("rmfb{fb}")); }
-        fn show(&mut self, _: u32, _: u32, _: u32, _: (i32, i32, u32, u32)) -> Result<(), i32> {
+        fn show(&mut self, fb: u32, _: u32, _: u32, _: (i32, i32, u32, u32)) -> Result<(), i32> {
+            self.calls.borrow_mut().v.push(format!("show{fb}"));
             self.step("atomic-commit")
+        }
+        fn dumb_create(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32> {
+            self.step("create-dumb")?;
+            let n = self.mems.borrow().len() as u32;
+            let pitch = self.pitch.max(w * 4);
+            Ok(DumbInfo { handle: 100 + n, pitch, size: pitch as u64 * h as u64 })
+        }
+        fn dumb_map(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32> {
+            self.step("map-dumb")?;
+            let m = Rc::new(std::cell::UnsafeCell::new(vec![0u8; d.size as usize]));
+            self.mems.borrow_mut().push(m.clone());
+            Ok(Box::new(SharedMem(m)))
+        }
+        fn dumb_free(&mut self, fb: u32, handle: u32) {
+            self.calls.borrow_mut().v.push(format!("dumbfree fb{fb} h{handle}"));
         }
     }
 
-    fn pipe(fail_at: Option<&'static str>)
-        -> (ZeroCopy<Fake>, Rc<RefCell<Calls>>, Rc<RefCell<Vec<String>>>) {
+    struct Rig {
+        z: ZeroCopy<Fake>,
+        calls: Rc<RefCell<Calls>>,
+        logs: Rc<RefCell<Vec<String>>>,
+        mems: Mems,
+    }
+    fn rig(fail_at: Option<&'static str>, works_with: Option<u32>, pitch: u32) -> Rig {
         let calls = Rc::new(RefCell::new(Calls::default()));
         let logs = Rc::new(RefCell::new(Vec::new()));
+        let mems: Mems = Rc::new(RefCell::new(Vec::new()));
         let l = logs.clone();
         let z = ZeroCopy::new(
-            Fake { calls: calls.clone(), fail_at, next_fb: 40 },
+            Fake { calls: calls.clone(), fail_at, works_with, cur_flag: 0, next_fb: 40, pitch,
+                   mems: mems.clone() },
             Box::new(move |s| l.borrow_mut().push(s.to_string())));
-        (z, calls, logs)
+        Rig { z, calls, logs, mems }
+    }
+    fn pipe(fail_at: Option<&'static str>)
+        -> (ZeroCopy<Fake>, Rc<RefCell<Calls>>, Rc<RefCell<Vec<String>>>) {
+        let r = rig(fail_at, None, 0);
+        (r.z, r.calls, r.logs)
     }
 
     const XR24: u32 = DRM_FORMAT_XRGB8888;
@@ -799,6 +1197,9 @@ mod tests {
         DbufView { domid: 3, cookie, grefs, width: 1920, height: 1200, stride: 7680, fourcc, data_ofs: 0 }
     }
     fn n(c: &Rc<RefCell<Calls>>, s: &str) -> usize { c.borrow().v.iter().filter(|x| *x == s).count() }
+    fn count_logs(l: &Rc<RefCell<Vec<String>>>, prefix: &str) -> usize {
+        l.borrow().iter().filter(|s| s.starts_with(prefix)).count()
+    }
 
     #[test]
     fn success_imports_once_per_cookie_and_logs_it() {
@@ -808,28 +1209,96 @@ mod tests {
         assert!(z.present(&view(0xabc, XR24, &g)));
         assert_eq!(n(&calls, "gntdev-dmabuf-export"), 1);
         assert_eq!(n(&calls, "atomic-commit"), 2);
-        assert_eq!(logs.borrow().as_slice(), ["imported dbuf 0xabc -> fb 41"]);
+        assert_eq!(logs.borrow().as_slice(), [
+            "zero-copy: gntdev export flags=0x0 (default) worked",
+            "display tier: zero-copy (flags=0x0)",
+            "imported dbuf 0xabc -> fb 41",
+        ]);
         assert!(z.holding());
+        assert_eq!(z.tier(), Tier::ZeroCopy(Some(0)));
     }
 
     #[test]
-    fn an_error_at_each_step_is_sticky_and_never_retried() {
-        for step in ["gntdev-dmabuf-export", "prime-fd-to-handle", "addfb2", "set-master", "atomic-commit"] {
+    fn an_error_at_each_step_exhausts_the_ladder_then_is_sticky() {
+        for step in ["gntdev-dmabuf-export", "prime-fd-to-handle", "addfb2", "atomic-commit"] {
             let (mut z, calls, logs) = pipe(Some(step));
             let g = [1u32];
             assert!(!z.present(&view(1, XR24, &g)), "{step}");
             assert!(z.failed(), "{step}");
+            // Every rung was tried once, in ladder order.
+            let exports: Vec<_> = calls.borrow().v.iter().filter(|s| s.starts_with("export")).cloned().collect();
+            assert_eq!(exports, ["export0", "export1", "export2"], "{step}");
+            assert_eq!(count_logs(&logs, "zero-copy rung flags="), 3, "{step}");
             let before = calls.borrow().v.len();
             assert!(!z.present(&view(1, XR24, &g)), "{step}");
             assert!(!z.present(&view(2, XR24, &g)), "{step}");
-            assert!(!z.reshow());
+            assert!(!z.reshow() || z.copy_live());
             assert_eq!(calls.borrow().v.len(), before, "{step}: retried the device");
             let l = logs.borrow();
             let disabled: Vec<_> = l.iter().filter(|s| s.starts_with("zero-copy disabled")).collect();
             assert_eq!(disabled.len(), 1, "{step}");
             assert!(disabled[0].starts_with(&format!("zero-copy disabled: {step}: errno 22")), "{}", disabled[0]);
             assert!(!z.holding(), "{step}: still holding after failure");
+            assert_eq!(z.tier(), Tier::KmsCopy, "{step}");
+            assert!(z.cache_len() == 0, "{step}: leaked a cache entry");
         }
+    }
+
+    #[test]
+    fn set_master_failure_is_sticky_with_no_ladder() {
+        let (mut z, calls, logs) = pipe(Some("set-master"));
+        assert!(!z.present(&view(1, XR24, &[1])));
+        assert!(z.failed());
+        assert_eq!(n(&calls, "export0"), 0);
+        assert_eq!(count_logs(&logs, "zero-copy rung"), 0);
+        assert!(logs.borrow().iter().any(|s| s.starts_with("zero-copy disabled: set-master: errno 22")));
+    }
+
+    #[test]
+    fn ladder_advances_per_rung_remembers_the_winner_and_logs_once() {
+        for (win, name) in [(1u32, "WC"), (2, "COHERENT")] {
+            // Fail at addfb2 on every flag except `win`.
+            let mut r = rig(Some("addfb2"), Some(win), 0);
+            let g = [1u32];
+            assert!(r.z.present(&view(1, XR24, &g)));
+            assert_eq!(r.z.winner(), Some(win));
+            let rungs = if win == 1 { 1 } else { 2 };
+            assert_eq!(count_logs(&r.logs, "zero-copy rung flags="), rungs);
+            assert_eq!(count_logs(&r.logs, "zero-copy: gntdev export flags="), 1);
+            assert!(r.logs.borrow().iter().any(|s|
+                s == &format!("zero-copy: gntdev export flags={win:#x} ({name}) worked")));
+            assert!(r.logs.borrow().iter().any(|s| s == &format!("display tier: zero-copy (flags={win:#x})")));
+            // A failed rung's handle is released (addfb2 failure -> rmfb0).
+            assert_eq!(n(&r.calls, "rmfb0"), rungs);
+            // The next buffer starts at the winner: no further rung failures.
+            let before = r.logs.borrow().len();
+            let exports_before = r.calls.borrow().v.iter().filter(|s| s.starts_with("export")).count();
+            assert!(r.z.present(&view(2, XR24, &g)));
+            let exports: Vec<_> = r.calls.borrow().v.iter().filter(|s| s.starts_with("export")).cloned().collect();
+            assert_eq!(exports[exports_before], format!("export{win}"));
+            assert_eq!(exports.len(), exports_before + 1);
+            assert_eq!(r.logs.borrow().len(), before + 1); // just "imported dbuf"
+            assert!(!r.z.failed());
+        }
+    }
+
+    #[test]
+    fn a_first_commit_failure_on_one_rung_retries_the_whole_chain() {
+        let mut r = rig(Some("atomic-commit"), Some(2), 0);
+        assert!(r.z.present(&view(1, XR24, &[1])));
+        assert_eq!(r.z.winner(), Some(2));
+        // The two failed rungs' fbs were removed again; only the winner is cached.
+        assert_eq!(r.z.cache_len(), 1);
+        assert_eq!(n(&r.calls, "rmfb41") + n(&r.calls, "rmfb42"), 2);
+        assert_eq!(r.z.cached(1), Some(43));
+    }
+
+    #[test]
+    fn rung_order_puts_the_winner_first() {
+        assert_eq!(rung_order(None), [0, 1, 2]);
+        assert_eq!(rung_order(Some(1)), [1, 0, 2]);
+        assert_eq!(rung_order(Some(2)), [2, 0, 1]);
+        assert_eq!(rung_order(Some(0)), [0, 1, 2]);
     }
 
     #[test]
@@ -869,5 +1338,158 @@ mod tests {
         assert!(z.reshow());
         assert_eq!(n(&calls, "gntdev-dmabuf-export"), 1);
         assert_eq!(n(&calls, "set-master"), 2);
+    }
+
+    // ---- stride-honouring copy
+
+    #[test]
+    fn copy_rows_honours_both_strides_and_never_overruns() {
+        // 3 rows of 8 bytes; src stride 12, dst pitch 16.
+        let src: Vec<u8> = (0..(2 * 12 + 8) as u8).collect();
+        let mut dst = vec![0xEEu8; 2 * 16 + 8];
+        assert!(copy_rows(&mut dst, 16, &src, 12, 8, 3).is_ok());
+        for r in 0..3 {
+            assert_eq!(&dst[r * 16..r * 16 + 8], &src[r * 12..r * 12 + 8], "row {r}");
+        }
+        // Padding in the destination is untouched.
+        assert_eq!(&dst[8..16], &[0xEE; 8]);
+        // Equal strides take the single-memcpy path with the same result.
+        let mut d2 = vec![0u8; src.len()];
+        assert!(copy_rows(&mut d2, 12, &src, 12, 8, 3).is_ok());
+        assert_eq!(&d2[12..20], &src[12..20]);
+        // Short source, short destination, stride shorter than a row: refused.
+        assert!(copy_rows(&mut dst, 16, &src[..src.len() - 1], 12, 8, 3).is_err());
+        let mut small = vec![0u8; 2 * 16 + 7];
+        assert!(copy_rows(&mut small, 16, &src, 12, 8, 3).is_err());
+        assert!(copy_rows(&mut dst, 16, &src, 7, 8, 3).is_err());
+    }
+
+    // ---- tier transitions and the KMS-copy tier
+
+    fn copy_rig(fail_at: Option<&'static str>) -> Rig {
+        // Dumb pitch wider than a 4x2 frame's rows (64 > 16) to prove strides.
+        let mut r = rig(fail_at, None, 64);
+        // Force zero-copy out first (fourcc is irrelevant: use a failing export).
+        r.z.failed = true;
+        r.z.tier = Tier::KmsCopy;
+        r
+    }
+    fn frame(fill: u8) -> Vec<u8> {
+        // 4x2 XR24 frame, source stride 24 (8 bytes of padding per row).
+        let mut f = vec![0xAAu8; 24 * 2];
+        for r in 0..2 { for b in 0..16 { f[r * 24 + b] = fill.wrapping_add((r * 16 + b) as u8); } }
+        f
+    }
+
+    #[test]
+    fn zero_copy_failure_then_kms_copy_then_cpu_scale() {
+        let mut r = rig(Some("gntdev-dmabuf-export"), None, 0);
+        assert!(!r.z.present(&view(1, XR24, &[1])));
+        assert_eq!(r.z.tier(), Tier::KmsCopy);
+        assert!(r.z.copy_live());
+        // KMS copy works on this fake (the export step is not on its path).
+        let f = frame(1);
+        assert!(r.z.present_copy(&f, 24, 4, 2, XR24));
+        assert!(r.z.copy_live());
+        assert_eq!(r.z.tier(), Tier::KmsCopy);
+        // Now KMS copy fails too (commit refused): sticky -> cpu-scale.
+        r.z.ops.fail_at = Some("atomic-commit");
+        assert!(!r.z.present_copy(&f, 24, 4, 2, XR24));
+        assert_eq!(r.z.tier(), Tier::CpuScale);
+        assert!(r.z.copy_failed() && !r.z.copy_live());
+        let before = r.calls.borrow().v.len();
+        assert!(!r.z.present_copy(&f, 24, 4, 2, XR24));
+        assert!(!r.z.reshow());
+        assert_eq!(r.calls.borrow().v.len(), before, "retried the device after sticky failure");
+        let tiers: Vec<String> = r.logs.borrow().iter().filter(|s| s.starts_with("display tier:")).cloned().collect();
+        assert_eq!(tiers, ["display tier: kms-copy", "display tier: cpu-scale"]);
+        assert_eq!(count_logs(&r.logs, "kms-copy disabled: atomic-commit: errno 22"), 1);
+        // Both dumb buffers were freed when the tier failed.
+        assert_eq!(n(&r.calls, "dumbfree fb41 h100") + n(&r.calls, "dumbfree fb42 h101"), 2);
+    }
+
+    #[test]
+    fn kms_copy_alternates_buffers_and_copies_rows_with_strides() {
+        let mut r = copy_rig(None);
+        let (f1, f2) = (frame(10), frame(50));
+        assert!(r.z.present_copy(&f1, 24, 4, 2, XR24));
+        assert!(r.z.present_copy(&f2, 24, 4, 2, XR24));
+        assert!(r.z.present_copy(&f1, 24, 4, 2, XR24));
+        // Buffers alternate: fb41, fb42, fb41 (first alloc used fb 41/42).
+        let shows: Vec<String> = r.calls.borrow().v.iter().filter(|s| s.starts_with("show")).cloned().collect();
+        assert_eq!(shows, ["show41", "show42", "show41"]);
+        // Buffer 1 holds f2's rows at the dumb pitch (64), not the source stride.
+        let mems = r.mems.borrow();
+        let m1 = unsafe { &*mems[1].get() };
+        for row in 0..2 {
+            assert_eq!(&m1[row * 64..row * 64 + 16], &f2[row * 24..row * 24 + 16], "row {row}");
+        }
+        assert_eq!(count_logs(&r.logs, "kms-copy: two 4x2 dumb buffers"), 1);
+        assert!(r.z.has_last());
+    }
+
+    #[test]
+    fn kms_copy_reshow_and_mode_change() {
+        let mut r = copy_rig(None);
+        let f = frame(3);
+        assert!(r.z.present_copy(&f, 24, 4, 2, XR24));
+        r.z.release();
+        assert!(!r.z.holding());
+        assert!(r.z.has_last());
+        assert!(r.z.reshow());
+        assert!(r.z.holding());
+        // New guest size: the old pair is freed, a new pair allocated.
+        let big = vec![0u8; 8 * 4 * 4];
+        assert!(r.z.present_copy(&big, 32, 8, 4, XR24));
+        assert_eq!(n(&r.calls, "dumbfree fb41 h100") + n(&r.calls, "dumbfree fb42 h101"), 2);
+        assert_eq!(count_logs(&r.logs, "kms-copy: two 8x4 dumb buffers"), 1);
+    }
+
+    #[test]
+    fn dumb_buffers_are_freed_on_drop() {
+        let r = {
+            let mut r = copy_rig(None);
+            assert!(r.z.present_copy(&frame(1), 24, 4, 2, XR24));
+            r
+        };
+        let Rig { z, calls, .. } = r;
+        assert_eq!(n(&calls, "dumbfree fb41 h100"), 0);
+        drop(z);
+        assert_eq!(n(&calls, "dumbfree fb41 h100"), 1);
+        assert_eq!(n(&calls, "dumbfree fb42 h101"), 1);
+        // ...and DRM master was handed back before they went.
+        let v = calls.borrow().v.clone();
+        let rel = v.iter().rposition(|s| s == "release").unwrap();
+        let fr = v.iter().position(|s| s.starts_with("dumbfree")).unwrap();
+        assert!(rel < fr);
+    }
+
+    #[test]
+    fn kms_copy_failure_at_each_step_is_sticky_and_cleans_up() {
+        for step in ["set-master", "create-dumb", "map-dumb", "addfb2", "atomic-commit"] {
+            let mut r = copy_rig(Some(step));
+            assert!(!r.z.present_copy(&frame(1), 24, 4, 2, XR24), "{step}");
+            assert!(r.z.copy_failed(), "{step}");
+            assert_eq!(r.z.tier(), Tier::CpuScale, "{step}");
+            assert!(!r.z.holding(), "{step}");
+            assert_eq!(count_logs(&r.logs, &format!("kms-copy disabled: {step}: errno 22")), 1, "{step}");
+            let before = r.calls.borrow().v.len();
+            assert!(!r.z.present_copy(&frame(1), 24, 4, 2, XR24));
+            assert_eq!(r.calls.borrow().v.len(), before, "{step}");
+        }
+        // Source too small for the frame: refused without touching the plane.
+        let mut r = copy_rig(None);
+        assert!(!r.z.present_copy(&[0u8; 10], 24, 4, 2, XR24));
+        assert_eq!(n(&r.calls, "show41"), 0);
+        assert!(r.z.copy_failed());
+    }
+
+    #[test]
+    fn announce_tier_names_the_start() {
+        let r = rig(None, None, 0);
+        r.z.announce_tier();
+        assert_eq!(r.logs.borrow().as_slice(), ["display tier: zero-copy (flags=untested)"]);
+        assert_eq!(Tier::CpuScale.describe(), "display tier: cpu-scale");
+        assert_eq!(Tier::KmsCopy.describe(), "display tier: kms-copy");
     }
 }

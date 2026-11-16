@@ -984,6 +984,9 @@ impl Drop for FbdevSink {
 pub struct PanelSink {
     fbdev: FbdevSink,
     kms: Option<crate::kms::KmsSink>,
+    /// Guest pixel format, noted from `present_dbuf` (the CPU-shaped
+    /// `present` does not carry it); the KMS-copy tier needs it for ADDFB2.
+    last_fourcc: u32,
 }
 
 impl PanelSink {
@@ -996,11 +999,12 @@ impl PanelSink {
         let kms = match crate::kms::KmsSink::open(Box::new(log.clone())) {
             Ok(k) => Some(k),
             Err(e) => {
-                log(&format!("zero-copy unavailable ({e}); CPU fbdev path"));
+                log(&format!("KMS unavailable ({e}); CPU fbdev path"));
+                log(&crate::kms::Tier::CpuScale.describe());
                 None
             }
         };
-        Ok(PanelSink { fbdev, kms })
+        Ok(PanelSink { fbdev, kms, last_fourcc: crate::kms::DRM_FORMAT_XRGB8888 })
     }
 
     /// See [`FbdevSink::arm_escape`].
@@ -1008,8 +1012,19 @@ impl PanelSink {
         self.fbdev.arm_escape(keyboards);
     }
 
+    /// Zero-copy has not been given up on.
     fn kms_live(&self) -> bool {
         self.kms.as_ref().is_some_and(|k| !k.failed())
+    }
+
+    /// Zero-copy is out but the KMS-copy tier is usable.
+    fn kms_copy_live(&self) -> bool {
+        self.kms.as_ref().is_some_and(|k| k.copy_live())
+    }
+
+    /// Either KMS tier owns the panel (so `tick` runs the KMS possession rules).
+    fn kms_active(&self) -> bool {
+        self.kms_live() || self.kms_copy_live()
     }
 
     fn wanted(&self) -> bool {
@@ -1021,23 +1036,14 @@ impl PanelSink {
         if let Some(k) = &mut self.kms { k.release(); }
         self.fbdev.release_panel();
     }
-}
 
-impl Sink for PanelSink {
-    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
-        // CPU path (zero-copy unavailable or failed): make sure KMS is not
-        // holding the CRTC under fbdev's pwrite.
-        if let Some(k) = &mut self.kms { k.release(); }
-        self.fbdev.present(src, src_stride, width, height);
-    }
-
-    fn present_dbuf(&mut self, d: &DbufView) -> bool {
-        if !self.kms_live() {
-            return false;
-        }
+    /// FbdevSink's possession rules, applied before any KMS tier acts.
+    /// True = the panel is held, wanted and still ours: KMS may paint now.
+    /// False = paint nothing (not wanted / VT lost / takeover refused).
+    fn kms_gate(&mut self) -> bool {
         if !self.wanted() {
             self.release_all();
-            return true; // nothing to paint; do not burn CPU on a copy
+            return false;
         }
         if self.fbdev.holding && !self.fbdev.still_own_vt() {
             eprintln!(
@@ -1047,13 +1053,42 @@ impl Sink for PanelSink {
             if let Some(k) = &mut self.kms { k.release(); }
             self.fbdev.holding = false;
             self.fbdev.want.store(false, std::sync::atomic::Ordering::Relaxed);
-            return true;
+            return false;
         }
         self.fbdev.take_panel();
-        if !self.fbdev.holding || !self.fbdev.still_own_vt() {
-            return true; // refused (no escape armed) or VT not ours: paint nothing
+        self.fbdev.holding && self.fbdev.still_own_vt()
+    }
+}
+
+impl Sink for PanelSink {
+    fn present(&mut self, src: &[u8], src_stride: usize, width: u32, height: u32) {
+        // Middle tier: zero-copy is out, DRM still works -> one memcpy into a
+        // dumb buffer and a hardware-scaled flip, instead of FbdevSink's CPU
+        // 2x scale. Possession rules are FbdevSink's, via the gate.
+        if self.kms_copy_live() {
+            if !self.kms_gate() {
+                return; // nothing to paint (kms_gate already released as needed)
+            }
+            let fourcc = self.last_fourcc;
+            if self.kms.as_mut().is_some_and(|k| k.present_copy(src, src_stride, width, height, fourcc)) {
+                return;
+            }
+            // present_copy failed (sticky, self-released): CPU path below.
         }
-        // false (and already self-released) on failure -> CPU path.
+        // Last tier: make sure KMS is not holding the CRTC under fbdev's pwrite.
+        if let Some(k) = &mut self.kms { k.release(); }
+        self.fbdev.present(src, src_stride, width, height);
+    }
+
+    fn present_dbuf(&mut self, d: &DbufView) -> bool {
+        self.last_fourcc = d.fourcc;
+        if !self.kms_live() {
+            return false;
+        }
+        if !self.kms_gate() {
+            return true; // nothing to paint; do not burn CPU on a copy
+        }
+        // false (and already self-released) on failure -> next tier.
         self.kms.as_mut().is_some_and(|k| k.present(d))
     }
 
@@ -1062,7 +1097,7 @@ impl Sink for PanelSink {
     }
 
     fn tick(&mut self) {
-        if !self.kms_live() {
+        if !self.kms_active() {
             self.fbdev.tick();
             return;
         }

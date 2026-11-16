@@ -3973,10 +3973,13 @@ mod pci_seam_census {
                 PciFunctionOf::Function(_) => func += 1,
                 PciFunctionOf::NotBehindPci => {
                     virt += 1;
-                    // loop/dm/zram are virtual BY CONSTRUCTION. If one of
-                    // them ever lands elsewhere the seam has moved wrong.
+                    // loop/dm/zram are virtual BY CONSTRUCTION, and so is
+                    // xvd* (Xen blkfront) when the suite runs inside a Xen
+                    // guest -- as it now does on the lifted laptop. If any
+                    // other device lands here the seam has moved wrong.
                     assert!(name.starts_with("loop") || name.starts_with("dm-")
-                            || name.starts_with("zram") || name.starts_with("md"),
+                            || name.starts_with("zram") || name.starts_with("md")
+                            || name.starts_with("xvd"),
                             "{name} classified not-behind-PCI — is that right?");
                 }
                 PciFunctionOf::Undetermined => unknown += 1,

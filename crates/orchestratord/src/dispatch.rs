@@ -107,9 +107,9 @@ pub fn dispatch(actor: &ActorHandle, engine: &EngineHandle, req: &Request) -> Re
             Err(e) => invalid_resp(e, id),
             // Platform power gate (#12): refuse a passthrough-GPU create on
             // battery BEFORE it reaches libxl — a passthrough GPU can't be
-            // runtime-suspended from dom0. Prefer phanspeed's oracle, fall
-            // back to /sys/class/power_supply so the gate holds even before
-            // phanspeed runs in dom0. Fails open on an unknown power state.
+            // runtime-suspended from dom0. dom0 reads
+            // /sys/class/power_supply itself (phanspeed is a guest client,
+            // not a dom0 oracle). Fails open on an unknown power state.
             Ok(profile) => match crate::platform::gpu_create_refusal(
                 &profile.gpu.mode,
                 &crate::platform::PowerView::probe(),

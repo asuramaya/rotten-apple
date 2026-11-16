@@ -1,11 +1,10 @@
 //! AC/battery power state from `/sys/class/power_supply` (#12).
 //!
-//! This is rotten-apple's DIRECT read of the kernel's power state — the
-//! fallback the create-time GPU gate uses so it enforces even before
-//! phanspeed's oracle is running in dom0 (phanspeed remains the richer
-//! source: mission, negotiated wall budget, per-slice E-core policy). One
-//! writer per knob still holds: we READ `/sys/class/power_supply` and
-//! phanspeed's status file, we never write either.
+//! This is rotten-apple's own read of the kernel's power state, and the
+//! sole source for the create-time GPU gate: dom0 reads `/sys` itself.
+//! phanspeed runs in a guest and consumes `host.telemetry`; it is a client
+//! of this reading, not an oracle dom0 consults. We READ
+//! `/sys/class/power_supply`, never write it.
 //!
 //! Pure `fs::read_to_string` against a root prefix, so [`PowerState::probe_at`]
 //! is testable against a fixture tree with no real hardware.
@@ -16,7 +15,7 @@ use std::path::Path;
 pub const SYSFS_POWER_SUPPLY: &str = "/sys/class/power_supply";
 
 /// AC/battery snapshot. Deliberately small — the create gate needs only
-/// "on battery?"; richer power policy comes from phanspeed's contract.
+/// "on battery?"; richer policy lives guest-side (phanspeed, via host.telemetry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerState {
     /// True when the machine is running on battery (no AC mains present).

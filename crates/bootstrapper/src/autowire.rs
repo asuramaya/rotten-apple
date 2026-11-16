@@ -71,6 +71,17 @@ pub fn install_adjuncts(cli_binary: &Path, dry_run: bool)
         Err(e) => eprintln!("    [autowire key-bridge] skipped: {e}"),
     }
 
+    // Guest-side evdev cloning client (evclone). Enabled, NOT started:
+    // ConditionVirtualization=xen keeps it inert on bare metal, and the
+    // subcommand itself no-ops in dom0.
+    match write_input_clone_systemd_unit(cli_binary, dry_run)
+        .and_then(|()| enable_input_clone(dry_run))
+    {
+        Ok(()) => installed.push(
+            "input-clone (evdev cloning from dom0 for the guest's libinput; xen-only unit enabled)"),
+        Err(e) => eprintln!("    [autowire input-clone] skipped: {e}"),
+    }
+
     // Firmware-drift check: read-only, once per boot, never blocks boot.
     // EFI-only; non-fatal in every way.
     if Path::new(EFI_SYSFS).exists() {
@@ -457,6 +468,65 @@ fn enable_and_restart_key_bridge(dry_run: bool) -> Result<(), LiftError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Guest-side evdev cloning client (`rotten-apple input-clone`)
+
+/// Pure unit rendering. `ConditionVirtualization=xen` makes the unit a
+/// no-op on bare metal (same rootfs boots both ways); the subcommand
+/// additionally refuses dom0.
+fn render_input_clone_unit(cli_binary: &Path) -> String {
+    format!(
+        r#"[Unit]
+Description=rotten-apple input-clone — dom0's touchpad, touchscreen and mice, cloned into this guest
+ConditionVirtualization=xen
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart={} input-clone --connect 10.42.0.1:7845
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        cli_binary.display()
+    )
+}
+
+fn write_input_clone_systemd_unit(cli_binary: &Path, dry_run: bool) -> Result<(), LiftError> {
+    let unit = render_input_clone_unit(cli_binary);
+    let path = Path::new("/etc/systemd/system/rotten-apple-input-clone.service");
+    if dry_run {
+        eprintln!("    [autowire input-clone] would write {} ({} bytes)",
+                  path.display(), unit.len());
+        return Ok(());
+    }
+    std::fs::write(path, unit).map_err(|e|
+        LiftError::Command {
+            step: "install input-clone systemd unit",
+            detail: format!("write {}: {e}", path.display()),
+        })?;
+    eprintln!("    [autowire input-clone] → {}", path.display());
+    Ok(())
+}
+
+/// Enable only; never start (the Condition handles bare metal, and a
+/// domU picks it up at next boot).
+fn enable_input_clone(dry_run: bool) -> Result<(), LiftError> {
+    if dry_run {
+        eprintln!("    [autowire input-clone] would daemon-reload + enable");
+        return Ok(());
+    }
+    run("systemctl daemon-reload", &["daemon-reload"])?;
+    run("systemctl enable input-clone", &["enable", "rotten-apple-input-clone.service"])?;
+    Ok(())
+}
+
 const EFI_SYSFS: &str = "/sys/firmware/efi";
 const FIRMWARE_BASELINE: &str = "/var/lib/rotten-apple/firmware-baseline.tsv";
 
@@ -796,6 +866,18 @@ mod tests {
         assert!(unit.contains("StandardOutput=journal") && unit.contains("StandardError=journal"),
                 "must route through the already-capped journal, not a bespoke log file: {unit}");
         assert!(unit.contains("Restart=always"), "a crashed watcher must come back: {unit}");
+    }
+
+    #[test]
+    fn input_clone_unit_is_xen_only_and_restarts() {
+        let u = render_input_clone_unit(Path::new("/usr/local/bin/rotten-apple"));
+        assert!(u.contains("ConditionVirtualization=xen"), "{u}");
+        assert!(u.contains("Type=simple") && u.contains("Restart=always")
+                && u.contains("RestartSec=2"), "{u}");
+        assert!(u.contains("After=network-online.target")
+                && u.contains("Wants=network-online.target"), "{u}");
+        assert!(u.contains("WantedBy=multi-user.target"), "{u}");
+        assert!(u.contains("ExecStart=/usr/local/bin/rotten-apple input-clone --connect 10.42.0.1:7845\n"), "{u}");
     }
 
     #[test]

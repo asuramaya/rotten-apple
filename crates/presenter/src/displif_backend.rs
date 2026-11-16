@@ -1354,11 +1354,21 @@ pub fn serve(
                                  out of the desktop session and back in, or restart \
                                  the compositor itself."));
                         } else {
-                            log(&format!(
-                                "FB_ATTACH fb={fb_cookie:#x} dbuf={dbuf_cookie:#x} \
-                                 {width}x{height} fourcc={:?}",
-                                std::str::from_utf8(&pixel_format.to_le_bytes())
-                                    .unwrap_or("?")));
+                            // Compositors re-attach framebuffers on every flip:
+                            // logged unthrottled this wrote a line per frame to
+                            // the state volume (18k lines in 25 min, metal
+                            // 2026-11-16). The first few show the setup; after
+                            // that, a heartbeat.
+                            static ATTACHES: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let n = ATTACHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n < 8 || n % 5000 == 0 {
+                                log(&format!(
+                                    "FB_ATTACH #{n} fb={fb_cookie:#x} dbuf={dbuf_cookie:#x} \
+                                     {width}x{height} fourcc={:?}",
+                                    std::str::from_utf8(&pixel_format.to_le_bytes())
+                                        .unwrap_or("?")));
+                            }
                         }
                     }
                     Req::FbDetach { fb_cookie } => {

@@ -13,6 +13,7 @@ mod build_dom0;
 mod build_receipt;
 mod enroll;
 mod guest_unlock;
+mod input_clone;
 mod key_bridge;
 mod submit;
 mod usbip_yubikey;
@@ -125,6 +126,16 @@ enum Commands {
         /// daemon started by systemd has no SUDO_USER to fall back on.
         #[arg(long)]
         user: String,
+    },
+
+    /// Guest-side evdev cloning client: connects to dom0's presenter
+    /// (evclone) and re-creates its touchpad/touchscreen/mice through
+    /// uinput so the guest's own libinput drives them. Runs as a root
+    /// systemd unit; a no-op (exit 0) on bare metal and in dom0.
+    InputClone {
+        /// dom0's evclone endpoint.
+        #[arg(long, default_value = "10.42.0.1:7845")]
+        connect: String,
     },
 
     /// Print this node's mesh identity: NodeId + Ed25519 pubkey
@@ -826,6 +837,16 @@ fn main() -> ExitCode {
             // operator is still working) forwards nothing, and panel mode
             // grabs while `want` holds and swallows Super+Shift+Esc on the
             // way past.
+            if capture.is_none() && !no_input && rotten_apple_presenter::evclone::EVCLONE_ENABLED {
+                // Pointer/touchpad/touchscreen clones for the guest's own
+                // libinput — an independent thread: no client, or a client
+                // that drops, never touches the panel.
+                let (q, w) = (quit.clone(), want.clone());
+                std::thread::spawn(move || {
+                    rotten_apple_presenter::evclone::serve(
+                        w, q, |line| println!("    [presenter] {line}"));
+                });
+            }
             if capture.is_none() && !no_input {
                 let q = quit.clone();
                 let w = want.clone();
@@ -899,6 +920,7 @@ fn main() -> ExitCode {
         Commands::GuestUnlock { action } => guest_unlock::run(action),
         Commands::KeyBridge { watch, gate, timeout_secs, user } =>
             key_bridge::cmd_key_bridge(watch, gate, timeout_secs, user),
+        Commands::InputClone { connect } => input_clone::cmd_input_clone(&connect),
         Commands::BootMode { target, reboot, font } =>
             cmd_boot_mode(target, reboot, font),
         Commands::Rebuild { source } => cmd_rebuild(source),

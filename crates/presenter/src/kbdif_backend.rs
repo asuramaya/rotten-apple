@@ -400,7 +400,18 @@ pub fn serve_input(
 
     // Open every forwardable device dom0 has.
     let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-    let devs = parse_input_devices(&text, &log);
+    let mut devs = parse_input_devices(&text, &log);
+    // evclone owns pointers/touch when enabled (see crate::evclone): kbdif
+    // carries keyboards only, so the guest never gets double input.
+    if crate::evclone::EVCLONE_ENABLED {
+        devs.retain(|d| {
+            let keep = crate::evclone::kbdif_should_forward(d.keyboard, true);
+            if !keep {
+                log(&format!("vkbd: leaving \"{}\" ({}) to evclone", d.name, d.path));
+            }
+            keep
+        });
+    }
     let mut files: Vec<(InputDev, std::fs::File)> = Vec::new();
     for d in devs {
         match std::fs::File::open(&d.path) {

@@ -34,6 +34,7 @@
 //! and is built once the handshake below is proven. The traits are the seam.
 
 pub mod displif_backend;
+pub mod evclone;
 pub mod kbdif_backend;
 pub mod metal;
 pub mod protocol;

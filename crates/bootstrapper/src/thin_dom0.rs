@@ -101,13 +101,15 @@ pub const THINDOM0_DOM0_MEM_MB: u64 = 4096;
 /// `THINDOM0_DOM0_MEM_MB` (Xen rejects a `max:` below the boot allocation)
 /// and should match `dom0-memd`'s `--max-mb`.
 pub const THINDOM0_DOM0_MEM_MAX_MB: u64 = 4096;
-/// dom0 vCPUs. Was 1 (operator, 2026-05-07: "about 1gb 1 core") while
-/// dom0 only orchestrated. Since the presenter, dom0 PAINTS the guest's
-/// desktop: every frame is scaled 2x in software to the 3840x2400 panel,
-/// and on one core that was the lag the operator called unusable
-/// (2026-11-16: dom0 pinned flat out, the 20-core guest idle). The band
-/// blit parallelises across these. Memory stays at the 1 GiB steady state.
-pub const THINDOM0_DOM0_VCPUS: u32 = 4;
+/// dom0 vCPUs: ONE. The keystone (operator, 2026-05-07: "about 1gb 1
+/// core"; reaffirmed 2026-11-16). dom0 orchestrates; it does not paint.
+/// The guest desktop reaches the panel by zero-copy KMS scanout (decision
+/// 92ca3e14): the iGPU's display engine reads the guest's pages and scales
+/// them, so no dom0 CPU touches a pixel. A 4-vCPU interim (3213b31) paid
+/// for the CPU blit and was reverted once scanout landed. If zero-copy
+/// falls back on some machine, the fix is the scanout path, never more
+/// dom0 cores; the CPU blit is a degraded safety net, not a design point.
+pub const THINDOM0_DOM0_VCPUS: u32 = 1;
 
 /// Guest-side login hook for hvc* consoles (see lift Step 3b). Kept as a
 /// const so the file lift installs and the file a human reads in

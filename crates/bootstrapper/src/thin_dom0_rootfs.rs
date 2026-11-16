@@ -1377,16 +1377,24 @@ network_snapshot
 (sleep 15; network_snapshot) &
 
 # Dropbear host keys + daemon for SSH-from-guest after iGPU passthrough.
-mkdir -p /etc/dropbear /root/.ssh
-chmod 700 /root/.ssh 2>/dev/null
-try "dropbear ed25519 host key" \
-    sh -c '[ -f /etc/dropbear/dropbear_ed25519_host_key ] || \
-           dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key'
-try "dropbear ecdsa host key" \
-    sh -c '[ -f /etc/dropbear/dropbear_ecdsa_host_key ] || \
-           dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key'
-stage "starting dropbear"
-(dropbear -R -s -E -p 22 </dev/null >/var/log/dropbear.log 2>&1) &
+# Host keys live on the STATE VOLUME, generated once: dom0 runs from RAM, so
+# keys under /etc were new on every boot and the guest saw "REMOTE HOST
+# IDENTIFICATION HAS CHANGED" each time (metal, 2026-11-16) -- training
+# people to click through the one warning that matters. /etc is the
+# fallback only when the state volume is not mounted.
+DB_KEYS=/etc/dropbear
+grep -q ' /var/lib/rotten-apple ' /proc/mounts && DB_KEYS=/var/lib/rotten-apple/dropbear
+mkdir -p "$DB_KEYS" /root/.ssh
+chmod 700 "$DB_KEYS" /root/.ssh 2>/dev/null
+try "dropbear ed25519 host key ($DB_KEYS)" \
+    sh -c "[ -f $DB_KEYS/dropbear_ed25519_host_key ] || \
+           dropbearkey -t ed25519 -f $DB_KEYS/dropbear_ed25519_host_key"
+try "dropbear ecdsa host key ($DB_KEYS)" \
+    sh -c "[ -f $DB_KEYS/dropbear_ecdsa_host_key ] || \
+           dropbearkey -t ecdsa -f $DB_KEYS/dropbear_ecdsa_host_key"
+stage "starting dropbear (host keys in $DB_KEYS)"
+(dropbear -r "$DB_KEYS/dropbear_ed25519_host_key" -r "$DB_KEYS/dropbear_ecdsa_host_key" \
+    -s -E -p 22 </dev/null >/var/log/dropbear.log 2>&1) &
 
 # dom0 memory governor: dom0 booted high enough to unpack the initramfs into
 # RAM; hand that headroom back now by ballooning dom0 down to its steady floor,

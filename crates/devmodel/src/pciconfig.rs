@@ -358,6 +358,10 @@ pub const MSIX_VECTOR_COUNT: usize = 3;
 
 const CAP_LIST_START: u8 = 0x40;
 
+/// MSI-X Message Control: after the common, ISR, notify and device
+/// capabilities (16 + 16 + 20 + 16 bytes), two bytes in. Checked by a test.
+const MSIX_CONTROL_OFFSET: u8 = CAP_LIST_START + 68 + 2;
+
 /// Assemble the five-capability chain in one pass, so the byte offsets
 /// baked into `cap_next` fields and the LENGTHS used to compute them can
 /// never drift apart (they're the same `u8` arithmetic, not two
@@ -679,11 +683,18 @@ pub struct CommonCfg {
     queues: Vec<QueueState>,
     isr_status: u8,
     last_notified_queue: Option<u16>,
+    /// What this device offers, VERSION_1 included.
+    features: u64,
 }
 
 impl CommonCfg {
     pub fn new(num_queues: u16) -> Self {
+        Self::with_features(num_queues, DEVICE_FEATURES)
+    }
+
+    pub fn with_features(num_queues: u16, features: u64) -> Self {
         Self {
+            features,
             device_feature_select: 0,
             driver_feature_select: 0,
             driver_feature: [0, 0],
@@ -696,6 +707,28 @@ impl CommonCfg {
             isr_status: 0,
             last_notified_queue: None,
         }
+    }
+
+    pub fn device_status(&self) -> u8 {
+        self.device_status
+    }
+
+    /// Tell the driver the device has given up; it must reset us.
+    pub fn set_needs_reset(&mut self) {
+        self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+    }
+
+    /// The driver's rings, for each queue it enabled.
+    pub fn layouts(&self) -> Vec<Option<crate::virtqueue::QueueLayout>> {
+        self.queues.iter().map(|q| (q.enable != 0).then_some(crate::virtqueue::QueueLayout {
+            size: q.size, desc: q.desc, avail: q.driver, used: q.device,
+        })).collect()
+    }
+
+    /// The MSI-X vector the driver chose for `queue`, if any.
+    pub fn queue_vector(&self, queue: usize) -> Option<usize> {
+        let v = self.queues.get(queue)?.msix_vector;
+        (v != VIRTIO_MSI_NO_VECTOR).then_some(v as usize)
     }
 
     fn current_queue(&self) -> Option<&QueueState> {
@@ -714,8 +747,8 @@ impl CommonCfg {
     /// (select=0) offer nothing at all.
     fn device_feature_word(&self) -> u32 {
         match self.device_feature_select {
-            0 => DEVICE_FEATURES as u32,
-            1 => (DEVICE_FEATURES >> 32) as u32,
+            0 => self.features as u32,
+            1 => (self.features >> 32) as u32,
             // The spec defines no word beyond 1; answer 0 rather than
             // wrapping back to a word we do offer.
             _ => 0,
@@ -726,8 +759,8 @@ impl CommonCfg {
     /// in `driver_feature` is a driver bug (Ra XXXII msg 1180 point 2,
     /// the spec's own FEATURES_OK validation requirement).
     fn accepted_features_are_a_subset_of_offered(&self) -> bool {
-        let offered_low = DEVICE_FEATURES as u32;
-        let offered_high = (DEVICE_FEATURES >> 32) as u32;
+        let offered_low = self.features as u32;
+        let offered_high = (self.features >> 32) as u32;
         (self.driver_feature[0] & !offered_low) == 0 && (self.driver_feature[1] & !offered_high) == 0
     }
 
@@ -929,9 +962,22 @@ pub struct PciFunction {
     pub config: ConfigSpace,
     pub msix: MsixState,
     pub common_cfg: CommonCfg,
+    /// The device-specific config window; empty reads as unclaimed.
+    pub device_cfg: Vec<u8>,
 }
 
 impl PciFunction {
+    /// A config-space write, including the MSI-X enable and mask bits.
+    pub fn config_write(&mut self, offset: u8, size: u32, value: u32) -> Vec<MsixOutcome> {
+        self.config.write(offset, size, value);
+        if self.msix.vectors.is_empty() {
+            return Vec::new();
+        }
+        let control = self.config.read(MSIX_CONTROL_OFFSET, 2);
+        self.msix.enabled = control & 0x8000 != 0;
+        self.msix.set_function_mask(control & 0x4000 != 0).into_iter().map(|(_, o)| o).collect()
+    }
+
     /// Read `size` bytes at `bar_offset` (an offset WITHIN BAR0, already
     /// translated from the guest-physical address by the caller).
     /// COMMON_CFG and ISR_CFG are real as of Phase C1 (Ra XXXII msg
@@ -945,6 +991,10 @@ impl PciFunction {
             self.common_cfg.read(bar_offset - BAR0_COMMON_CFG_OFFSET, size)
         } else if bar_offset == BAR0_ISR_CFG_OFFSET {
             self.common_cfg.isr_read_and_clear(size)
+        } else if (BAR0_DEVICE_CFG_OFFSET..BAR0_MSIX_TABLE_OFFSET).contains(&bar_offset) && !self.device_cfg.is_empty() {
+            let at = (bar_offset - BAR0_DEVICE_CFG_OFFSET) as usize;
+            (0..size.min(8) as usize)
+                .fold(0, |v, i| v | u64::from(self.device_cfg.get(at + i).copied().unwrap_or(0)) << (8 * i))
         } else if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
             self.msix_table_read(bar_offset - BAR0_MSIX_TABLE_OFFSET, size)
         } else if bar_offset >= BAR0_MSIX_PBA_OFFSET {
@@ -1063,7 +1113,7 @@ pub fn host_bridge_function() -> PciFunction {
         header_type: 0x00,
     };
     let config = ConfigSpace::new([BarKind::None; BAR_COUNT]).with_identity(&identity);
-    PciFunction { config, msix: MsixState::new(0), common_cfg: CommonCfg::new(0) }
+    PciFunction { config, msix: MsixState::new(0), common_cfg: CommonCfg::new(0), device_cfg: Vec::new() }
 }
 
 /// `00:01.0` — virtio-input (Ra XXXII msg 1178): vendor 0x1AF4, device
@@ -1073,25 +1123,40 @@ pub fn host_bridge_function() -> PciFunction {
 /// answers at — derived from `HVM_BELOW_4G_MMIO_START`, never a literal
 /// (see `probe.rs`'s registration site for why).
 pub fn virtio_input_function(bar0_base: u32) -> PciFunction {
+    // base=0x09 (input device), subclass=0x80 (other), prog_if=0x00
+    virtio_function(18, 0x09_80_00, bar0_base, DEVICE_FEATURES, Vec::new())
+}
+
+/// The virtio-gpu function: class 0x0380, "display, other".
+pub fn virtio_gpu_function(bar0_base: u32, features: u64, config: &[u8]) -> PciFunction {
+    virtio_function(crate::gpu::VIRTIO_ID_GPU, 0x03_80_00, bar0_base, DEVICE_FEATURES | features, config.to_vec())
+}
+
+/// Every device we present has two queues and three vectors.
+fn virtio_function(virtio_id: u16, class_code: u32, bar0_base: u32, features: u64, device_cfg: Vec<u8>) -> PciFunction {
     let identity = FunctionIdentity {
         vendor_id: 0x1AF4,
-        device_id: 0x1052,
+        device_id: 0x1040 + virtio_id,
         revision_id: 0x01,
-        class_code: 0x09_80_00, // base=0x09 (input device), subclass=0x80 (other), prog_if=0x00
+        class_code,
         subsystem_vendor_id: 0x1AF4,
-        subsystem_id: 18, // the virtio device-type number itself, per convention
+        subsystem_id: virtio_id, // the virtio device-type number itself, per convention
         header_type: 0x00,
     };
     let mut bars = [BarKind::None; BAR_COUNT];
     bars[0] = BarKind::Memory32 { size: BAR0_SIZE, prefetchable: false };
     let mut config = ConfigSpace::new(bars).with_identity(&identity);
-    // Program BAR0 to its derived base immediately — a real BIOS/UEFI or
-    // the guest's own PCI bus enumeration would normally do this, but
-    // Phase B answers `lspci` before any such enumeration necessarily
-    // runs a full assign pass, so the device starts already placed.
+    // Program BAR0 to its derived base immediately: a PVH guest has no
+    // firmware to do it, so the device starts already placed.
     config.write(BAR0_OFFSET as u8, 4, bar0_base);
-    let config = config.with_capabilities(CAP_LIST_START, &build_capability_list());
-    PciFunction { config, msix: MsixState::new(MSIX_VECTOR_COUNT), common_cfg: CommonCfg::new(NUM_QUEUES) }
+    let mut config = config.with_capabilities(CAP_LIST_START, &build_capability_list());
+    config.wmask[MSIX_CONTROL_OFFSET as usize + 1] = 0xC0; // Enable, Function Mask
+    PciFunction {
+        config,
+        msix: MsixState::new(MSIX_VECTOR_COUNT),
+        common_cfg: CommonCfg::with_features(NUM_QUEUES, features),
+        device_cfg,
+    }
 }
 
 /// An abstract memory-mapping action — this module has no real address
@@ -1138,6 +1203,23 @@ pub fn bar_relocation_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msix_control_is_where_the_capability_says() {
+        let mut f = virtio_gpu_function(0xF000_0000, 2, &[1, 0, 0, 0, 5]);
+        assert_eq!(f.config.read(MSIX_CONTROL_OFFSET - 2, 1), u32::from(PCI_CAP_ID_MSIX));
+        assert_eq!(f.config.read(0, 4), 0x1050_1AF4);
+        // Linux: enable with everything masked, then unmask the function.
+        f.msix.raise(1);
+        assert!(f.config_write(MSIX_CONTROL_OFFSET, 2, 0xC002).is_empty());
+        assert!(f.msix.enabled);
+        assert_eq!(f.config.read(MSIX_CONTROL_OFFSET, 2), 0xC002, "the table size is not writable");
+        f.msix.set_masked(1, false);
+        assert_eq!(f.config_write(MSIX_CONTROL_OFFSET, 2, 0x8000).len(), 1, "the held interrupt goes out");
+        assert_eq!(f.mmio_read(BAR0_DEVICE_CFG_OFFSET + 4, 4), 5);
+        assert_eq!(f.mmio_read(BAR0_DEVICE_CFG_OFFSET, 4), 1);
+        assert_eq!(f.mmio_read(BAR0_COMMON_CFG_OFFSET + 4, 4), 2, "offers its own features");
+    }
 
     #[test]
     fn unimplemented_bars_read_as_zero_and_reject_every_write() {

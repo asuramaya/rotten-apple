@@ -70,15 +70,15 @@ fn last_os_error() -> std::io::Error {
 /// is optional in principle — it exists only to read the domain's vcpu
 /// count — but E1 cannot proceed without it, so failure to open it is
 /// fatal same as the other two.
-struct Handles {
+pub(crate) struct Handles {
     dmod: *mut sys::xendevicemodel_handle,
     fmem: *mut sys::xenforeignmemory_handle,
-    xce: *mut sys::xenevtchn_handle,
+    pub(crate) xce: *mut sys::xenevtchn_handle,
     xch: *mut sys::xc_interface,
 }
 
 impl Handles {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn open() -> Result<Self, String> {
         // SAFETY: logger=NULL is explicitly sanctioned (msg 1165: "logger
         // may be NULL") — none of these three return anything beyond a
         // plain errno on failure, unlike libxl's opaque-error-via-logger-
@@ -120,7 +120,7 @@ impl Handles {
     /// holds a slot for. Fails loudly if the domain doesn't exist: this
     /// IS the "safe to run when the domid does not exist" requirement —
     /// it's the very first domain-specific call E1 makes.
-    fn max_vcpu_id(&self, domid: u32) -> Result<u32, String> {
+    pub(crate) fn max_vcpu_id(&self, domid: u32) -> Result<u32, String> {
         let mut info: sys::xc_domaininfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe { sys::xc_domain_getinfo_single(self.xch, domid, &mut info) };
         if rc != 0 {
@@ -130,6 +130,29 @@ impl Handles {
             ));
         }
         Ok(info.max_vcpu_id)
+    }
+
+    /// Wait up to `timeout_ms` for an event channel; returns its port, already
+    /// unmasked. None on a timeout or a signal.
+    pub(crate) fn next_event(&self, timeout_ms: i32) -> Result<Option<sys::evtchn_port_t>, String> {
+        // SAFETY: a live handle throughout, and a valid pollfd.
+        unsafe {
+            let mut pfd = libc::pollfd { fd: sys::xenevtchn_fd(self.xce), events: libc::POLLIN, revents: 0 };
+            let n = libc::poll(&mut pfd, 1, timeout_ms);
+            if n < 0 {
+                let e = last_os_error();
+                return if e.kind() == std::io::ErrorKind::Interrupted { Ok(None) } else { Err(format!("poll: {e}")) };
+            }
+            if n == 0 || pfd.revents & libc::POLLIN == 0 {
+                return Ok(None);
+            }
+            let port = sys::xenevtchn_pending(self.xce);
+            if port < 0 {
+                return Err(format!("xenevtchn_pending: {}", last_os_error()));
+            }
+            sys::xenevtchn_unmask(self.xce, port as sys::evtchn_port_t);
+            Ok(Some(port as sys::evtchn_port_t))
+        }
     }
 }
 
@@ -151,10 +174,10 @@ impl Drop for Handles {
 /// order, so dom0 never leaves an enabled-but-being-torn-down server
 /// dangling (msg 1165: "a leaked ioreq server on a live domain is a mess
 /// I do not want to debug later").
-struct IoreqServer<'a> {
+pub(crate) struct IoreqServer<'a> {
     handles: &'a Handles,
     domid: u32,
-    id: sys::ioservid_t,
+    pub(crate) id: sys::ioservid_t,
     enabled: bool,
 }
 
@@ -162,7 +185,7 @@ impl<'a> IoreqServer<'a> {
     /// The one call msg 1165 singles out: "if THIS fails, my source read
     /// was wrong. Stop, report, do not work around it." No retry, no
     /// fallback — the caller surfaces this verbatim.
-    fn create(handles: &'a Handles, domid: u32) -> Result<Self, String> {
+    pub(crate) fn create(handles: &'a Handles, domid: u32) -> Result<Self, String> {
         let mut id: sys::ioservid_t = 0;
         let rc = unsafe {
             sys::xendevicemodel_create_ioreq_server(
@@ -183,7 +206,7 @@ impl<'a> IoreqServer<'a> {
         Ok(Self { handles, domid, id, enabled: false })
     }
 
-    fn map_port_range(&self, start: u16, end: u16) -> Result<(), String> {
+    pub(crate) fn map_port_range(&self, start: u16, end: u16) -> Result<(), String> {
         let rc = unsafe {
             sys::xendevicemodel_map_io_range_to_ioreq_server(
                 self.handles.dmod,
@@ -206,7 +229,7 @@ impl<'a> IoreqServer<'a> {
     /// Register a memory (MMIO) range with the ioreq server — same
     /// underlying hypercall as `map_port_range`, `is_mmio=1` instead of
     /// 0. `end` is INCLUSIVE, matching the header's own convention.
-    fn map_mmio_range(&self, base: u64, size: u64) -> Result<(), String> {
+    pub(crate) fn map_mmio_range(&self, base: u64, size: u64) -> Result<(), String> {
         let end = base + size - 1;
         let rc = unsafe {
             sys::xendevicemodel_map_io_range_to_ioreq_server(
@@ -233,7 +256,7 @@ impl<'a> IoreqServer<'a> {
     /// arrive as `IOREQ_TYPE_PCI_CONFIG` with `addr = (sbdf << 32) |
     /// reg`, pre-decoded by Xen, matched against exactly the functions
     /// registered here.
-    fn map_pcidev(&self, segment: u16, bus: u8, device: u8, function: u8) -> Result<(), String> {
+    pub(crate) fn map_pcidev(&self, segment: u16, bus: u8, device: u8, function: u8) -> Result<(), String> {
         let rc = unsafe {
             sys::xendevicemodel_map_pcidev_to_ioreq_server(
                 self.handles.dmod,
@@ -265,6 +288,30 @@ impl<'a> IoreqServer<'a> {
         }
         self.enabled = true;
         Ok(())
+    }
+
+    /// Enable the server, then bind one event channel per vCPU, as (local
+    /// port, vcpu). In that order: Xen writes each `vp_eport` into the page
+    /// only when the server is enabled (4.20 xen/common/ioreq.c). Binding
+    /// first read port 0 and failed with EINVAL (nested Xen, 2026-12-22).
+    pub(crate) fn enable_and_bind(
+        &mut self, page: &MappedPage, max_vcpu_id: u32,
+    ) -> Result<Vec<(sys::evtchn_port_t, u32)>, String> {
+        self.enable()?;
+        (0..=max_vcpu_id).map(|vcpu| {
+            let remote = read_slot(page.slot(vcpu)).vp_eport as sys::evtchn_port_t;
+            // SAFETY: a live handle.
+            let local = unsafe { sys::xenevtchn_bind_interdomain(self.handles.xce, self.domid, remote) };
+            if local < 0 {
+                return Err(format!("bind event channel {remote} of vcpu {vcpu}: {}", last_os_error()));
+            }
+            Ok((local as sys::evtchn_port_t, vcpu))
+        }).collect()
+    }
+
+    /// Take over a server created earlier, to be removed on drop.
+    pub(crate) fn adopt(handles: &'a Handles, domid: u32, id: sys::ioservid_t) -> Self {
+        Self { handles, domid, id, enabled: true }
     }
 }
 
@@ -310,7 +357,7 @@ impl Drop for IoreqServer<'_> {
 /// own. (Reading the parent's mapping in the child was a segfault.)
 /// Do not call `get_ioreq_server_info` for the frame as well: Xen refuses the
 /// resource mapping after that.
-struct MappedPage {
+pub(crate) struct MappedPage {
     fmem: *mut sys::xenforeignmemory_handle,
     res: *mut sys::xenforeignmemory_resource_handle,
     addr: *mut std::os::raw::c_void,
@@ -321,7 +368,7 @@ struct MappedPage {
 const IOREQ_FRAME: std::os::raw::c_ulong = 1;
 
 impl MappedPage {
-    fn map(handles: &Handles, domid: u32, id: sys::ioservid_t) -> Result<Self, String> {
+    pub(crate) fn map(handles: &Handles, domid: u32, id: sys::ioservid_t) -> Result<Self, String> {
         let mut addr = ptr::null_mut();
         // SAFETY: a live handle and a valid out-pointer.
         let res = unsafe {
@@ -347,7 +394,7 @@ impl MappedPage {
     /// for why this is pointer arithmetic and not `[i]` on the bindgen
     /// field. `shared_iopage` has exactly one field (`vcpu_ioreq`) at
     /// offset 0, so the page's base address IS `&vcpu_ioreq[0]`.
-    fn slot(&self, vcpu: u32) -> *mut sys::ioreq {
+    pub(crate) fn slot(&self, vcpu: u32) -> *mut sys::ioreq {
         (self.addr as *mut sys::ioreq).wrapping_add(vcpu as usize)
     }
 }
@@ -545,14 +592,14 @@ enum ForkRole {
 /// spurious notify on a vCPU that was never actually blocked just sets
 /// a pending bit nobody is waiting on.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct ReapOutcome {
+pub(crate) struct ReapOutcome {
     /// vcpus this pass actually completed — were `STATE_IOREQ_READY` or
     /// `STATE_IOREQ_INPROCESS`.
     completed: Vec<u32>,
     /// vcpus to notify: every `completed` one, PLUS any vcpu already at
     /// `STATE_IORESP_READY` (see this struct's own doc for why).
     /// `STATE_IOREQ_NONE` (nothing ever posted) needs neither.
-    to_notify: Vec<u32>,
+    pub(crate) to_notify: Vec<u32>,
 }
 
 /// Walk every slot `0..=max_vcpu_id` via `slot_for` and complete any that
@@ -569,7 +616,7 @@ struct ReapOutcome {
 /// specifically so this can be driven against a heap-allocated or
 /// `mmap`'d fake slot in tests with zero Xen FFI, not just a real mapped
 /// page.
-fn reap_pending_slots(
+pub(crate) fn reap_pending_slots(
     max_vcpu_id: u32,
     slot_for: impl Fn(u32) -> *mut sys::ioreq,
     log: &mut dyn FnMut(&str),
@@ -816,30 +863,10 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         u64::from(bar0_base) + u64::from(pciconfig::BAR0_SIZE) - 1,
     ));
 
-    // Enable BEFORE binding: Xen writes each vp_eport into the page only in
-    // `ioreq_server_enable` (4.20 xen/common/ioreq.c). Binding first read
-    // port 0 and failed with EINVAL (nested Xen, 2026-12-22). Until the fork
-    // below there is no reaper, so attach to a guest that is still paused.
-    server.enable()?;
-    (cfg.log)("ioreq server enabled");
-
-    // Bind one evtchn per vcpu, reading each vp_eport out of the page we
-    // mapped (msg 1165 step 5) — collect (local_port, vcpu) so the
-    // event loop can tell which slot to read when a port fires.
-    let mut bound: Vec<(sys::evtchn_port_t, u32)> = Vec::new();
-    for vcpu in 0..=max_vcpu_id {
-        let raw = read_slot(page.slot(vcpu));
-        let remote_port = raw.vp_eport as sys::evtchn_port_t;
-        let local = unsafe { sys::xenevtchn_bind_interdomain(handles.xce, cfg.domid, remote_port) };
-        if local < 0 {
-            return Err(format!(
-                "xenevtchn_bind_interdomain(vcpu={vcpu}, remote_port={remote_port}): {}",
-                last_os_error()
-            ));
-        }
-        (cfg.log)(&format!("vcpu {vcpu}: remote evtchn {remote_port} -> local port {local}"));
-        bound.push((local as sys::evtchn_port_t, vcpu));
-    }
+    // Until the fork below there is no reaper, so attach to a guest that is
+    // still paused.
+    let bound = server.enable_and_bind(&page, max_vcpu_id)?;
+    (cfg.log)(&format!("ioreq server enabled; {} vcpu event channel(s) bound", bound.len()));
 
     // Fork as soon as the ports are bound. See this file's module doc and
     // `fork_and_reap`'s own doc for the full argument.
@@ -882,14 +909,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     };
     (cfg.log)("worker: watching for conf1 traffic");
 
-    let evtchn_fd = unsafe { sys::xenevtchn_fd(handles.xce) };
-    if evtchn_fd < 0 {
-        (cfg.log)(&format!("worker: xenevtchn_fd: {}", last_os_error()));
-        std::process::exit(1);
-    }
-
     let _ = &own; // keeps the worker's mapping alive
-    event_loop(&handles, &own_page, evtchn_fd, &bound, &mut cfg.log, &mut devices, deadline);
+    event_loop(&handles, &own_page, &bound, &mut cfg.log, &mut devices, deadline);
 
     (cfg.log)("worker: event loop returned — exiting without running local teardown (the reaper owns it)");
     std::process::exit(0);
@@ -1049,13 +1070,11 @@ impl Devices {
 fn event_loop(
     handles: &Handles,
     page: &MappedPage,
-    evtchn_fd: std::os::raw::c_int,
     bound: &[(sys::evtchn_port_t, u32)],
     log: &mut dyn FnMut(&str),
     devices: &mut Devices,
     deadline: std::time::Instant,
 ) {
-    let mut pfd = libc::pollfd { fd: evtchn_fd, events: libc::POLLIN, revents: 0 };
     // CONFIG_ADDRESS's real value, latched byte-lane-by-byte-lane on
     // every write to one of 0xCF8-0xCFB and played back on reads —
     // NOT all-ones (Ra XXXII, msg 1166, confirmed against Linux v6.17
@@ -1076,28 +1095,14 @@ fn event_loop(
             log("--max-seconds deadline reached — tearing itself down rather than outliving the operator's attention");
             return;
         }
-        pfd.revents = 0;
-        let n = unsafe { libc::poll(&mut pfd, 1, 500 /* ms */) };
-        if n < 0 {
-            let e = last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue; // a signal we don't handle (or handled between
-                          // the flag check and poll()) — just recheck.
+        let pending = match handles.next_event(500) {
+            Ok(Some(p)) => p,
+            Ok(None) => continue, // recheck SHUTDOWN
+            Err(e) => {
+                log(&format!("{e} — stopping event loop"));
+                return;
             }
-            log(&format!("poll: {e} — stopping event loop"));
-            return;
-        }
-        if n == 0 || pfd.revents & libc::POLLIN == 0 {
-            continue; // timeout: nothing pending, go recheck SHUTDOWN.
-        }
-
-        let pending = unsafe { sys::xenevtchn_pending(handles.xce) };
-        if pending < 0 {
-            log(&format!("xenevtchn_pending: {} — stopping event loop", last_os_error()));
-            return;
-        }
-        let pending = pending as sys::evtchn_port_t;
-        let _ = unsafe { sys::xenevtchn_unmask(handles.xce, pending) };
+        };
 
         let Some(&(_, vcpu)) = bound.iter().find(|(p, _)| *p == pending) else {
             log(&format!("evtchn port {pending} fired but matches no bound vcpu — ignoring"));
@@ -1153,7 +1158,7 @@ fn dispatch_one_ioreq(
 /// Returns `false` (caller should not notify) if `slot` wasn't actually
 /// in `STATE_IOREQ_READY` — a stray wakeup, or (in tests) simply "no
 /// request was ever posted here."
-fn dispatch_one_ioreq_with<H>(
+pub(crate) fn dispatch_one_ioreq_with<H>(
     slot: *mut sys::ioreq,
     vcpu: u32,
     cf8_latch: &mut u32,

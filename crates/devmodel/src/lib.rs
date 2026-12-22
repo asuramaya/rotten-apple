@@ -42,6 +42,9 @@
 
 pub mod evdev;
 pub mod fixture;
+pub mod gpu;
+pub mod gpuserver;
+pub mod guestmem;
 pub mod inputcfg;
 pub mod inputevent;
 pub mod ioreq;
@@ -49,6 +52,7 @@ pub mod pciconfig;
 pub mod probe;
 pub mod safety;
 pub mod sys;
+pub mod virtqueue;
 
 /// The vhost-user transport — see `t2-harness` in `Cargo.toml` for why
 /// this is behind a feature rather than always compiled.

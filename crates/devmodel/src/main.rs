@@ -44,11 +44,14 @@ const DEFAULT_MAX_SECONDS: u64 = 300;
 struct Args {
     domid: u32,
     max_seconds: u64,
+    /// Serve a virtio-gpu of this size instead, keeping the last frame here.
+    gpu: Option<((u32, u32), std::path::PathBuf)>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut domid: Option<u32> = None;
     let mut max_seconds: u64 = DEFAULT_MAX_SECONDS;
+    let mut gpu = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -62,15 +65,74 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 max_seconds = v.parse().map_err(|_| format!("--max-seconds: not a number: {v:?}"))?;
                 i += 2;
             }
+            "--gpu" => {
+                let size = args.get(i + 1).and_then(|v| v.split_once('x'))
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                let file = args.get(i + 2);
+                let (Some(size), Some(file)) = (size, file) else {
+                    return Err("--gpu needs WxH and a file".into());
+                };
+                gpu = Some((size, file.into()));
+                i += 3;
+            }
             other => {
                 return Err(format!(
-                    "unrecognized argument: {other:?} (usage: --domid N [--max-seconds N])"
+                    "unrecognized argument: {other:?} (usage: --domid N [--max-seconds N] [--gpu WxH FILE])"
                 ));
             }
         }
     }
     let domid = domid.ok_or_else(|| "missing required --domid N".to_string())?;
-    Ok(Args { domid, max_seconds })
+    Ok(Args { domid, max_seconds, gpu })
+}
+
+/// Keeps a copy of the guest's screen in a file: raw XRGB, no header.
+struct FileDisplay {
+    size: (u32, u32),
+    file: std::path::PathBuf,
+    screen: Vec<u8>,
+    shown: u64,
+    changed: bool,
+}
+
+impl rotten_apple_devmodel::gpu::Display for FileDisplay {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn show(&mut self, f: &rotten_apple_devmodel::gpu::Frame, d: rotten_apple_devmodel::gpu::Rect) {
+        self.screen.resize(f.width as usize * f.height as usize * 4, 0);
+        for y in d.y as usize..(d.y + d.h) as usize {
+            let (from, to) = (y * f.stride + d.x as usize * 4, (y * f.width as usize + d.x as usize) * 4);
+            let n = d.w as usize * 4;
+            self.screen[to..to + n].copy_from_slice(&f.pixels[from..from + n]);
+        }
+        self.shown += 1;
+        self.changed = true;
+        if self.shown <= 40 {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            eprintln!("gpu: t={t} frame {} is {}x{}, changed {d:?}, {} non-zero bytes", self.shown, f.width, f.height,
+                f.pixels[..f.stride * f.height as usize].iter().filter(|b| **b != 0).count());
+        }
+    }
+
+    fn cursor(&mut self, argb: Option<&[u8]>, _: (u32, u32)) {
+        eprintln!("gpu: cursor {}", if argb.is_some() { "set" } else { "hidden" });
+    }
+
+    fn tick(&mut self) {
+        if std::mem::take(&mut self.changed) {
+            let _ = std::fs::write(&self.file, &self.screen);
+            eprintln!("gpu: {} frames so far", self.shown);
+        }
+    }
+}
+
+fn serve_gpu(domid: u32, size: (u32, u32), file: std::path::PathBuf, max_seconds: u64) -> Result<(), String> {
+    let attached = rotten_apple_devmodel::gpuserver::attach(domid, &mut |l| eprintln!("{l}"))?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(max_seconds);
+    let display = FileDisplay { size, file, screen: Vec::new(), shown: 0, changed: false };
+    attached.run(display, || std::time::Instant::now() >= end, |l: &str| eprintln!("{l}"))
 }
 
 fn main() -> std::process::ExitCode {
@@ -95,6 +157,16 @@ fn main() -> std::process::ExitCode {
         "rotten-apple-devmodel-probe: domid={}, max_seconds={}, log={LOG_PATH}",
         args.domid, args.max_seconds,
     );
+
+    if let Some((size, file)) = args.gpu {
+        return match serve_gpu(args.domid, size, file, args.max_seconds) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("gpu: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
 
     let log_to_file = move |line: &str| {
         let now = std::time::SystemTime::now()

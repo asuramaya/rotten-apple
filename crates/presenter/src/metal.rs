@@ -163,6 +163,9 @@ pub fn run_backend(
     log: impl Fn(&str),
 ) -> Result<(), XenStoreError> {
     let mut xs = RealXenStore::open()?;
+    if !crate::wait_for_device(&xs, frontend_domid, "vdispl", devid, &should_quit, &log) {
+        return Ok(());
+    }
 
     // Already connected (e.g. a previous presenter drove the handshake then
     // exited, leaving the frontend's rings live)? Skip straight to serving —

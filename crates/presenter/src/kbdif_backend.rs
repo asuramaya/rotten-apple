@@ -721,10 +721,8 @@ pub fn serve_input(
     let mut xs = RealXenStore::open().map_err(|e| e.to_string())?;
     let fe_dir = format!("/local/domain/{domid}/device/vkbd/{devid}");
 
-    if xs.read(&format!("{fe_dir}/state")).is_none() {
-        return Err(format!(
-            "no vkbd device at {fe_dir} — attach one first: \
-             xl vkb-attach {domid} backend-type=linux unique-id=ra-input"));
+    if !crate::wait_for_device(&xs, domid, "vkbd", devid, || quit.load(Ordering::Relaxed), &log) {
+        return Ok(());
     }
     // Take the backend path from the FRONTEND rather than composing it:
     // this Xen names the backend `vinput` while the frontend lives under

@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Desk proof of the desktop start path: boot the INSTALLED dom0 image under
+# nested Xen, let the cockpit autostart a tiny real guest that loads the real
+# xen-kbdfront + drm_xen_front, and check both reach a live backend.
+#
+# Unprivileged: reads the world-readable copies on the ESP, needs only kvm
+# group membership. Never writes outside its workdir.
+#
+# Usage: scripts/sim/desktop-start.sh [--installed] [WORKDIR]
+#   --installed   test the rotten-apple binary already in the image
+#                 (default: overlay target/release/rotten-apple)
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+overlay=1
+if [[ "${1:-}" == --installed ]]; then overlay=0; shift; fi
+W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
+ESP="${RA_SIM_ESP:-/boot/efi/EFI/xen}"
+KVER="${RA_SIM_KVER:-$(file -b "$ESP/vmlinuz" | sed -n 's/.*version \([^ ]*\).*/\1/p')}"
+TIMEOUT="${RA_SIM_TIMEOUT:-180}"
+rm -rf groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
+
+# --- the guest: busybox + the two frontends, reporting on hvc0.
+mkdir -p groot/{bin,proc,sys,dev,mods}
+cp /usr/bin/busybox groot/bin/
+n=0
+for m in xen_kbdfront drm_xen_front; do modprobe -S "$KVER" --show-depends "$m"; done \
+  | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
+    n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
+done
+cat > groot/init <<'G'
+#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc p /proc; $B mount -t sysfs s /sys; $B mount -t devtmpfs d /dev
+up() { $B cut -d' ' -f1 /proc/uptime; }
+echo "SIMGUEST up t=$(up)"
+for m in /mods/*.ko; do $B insmod $m; echo "SIMGUEST insmod $m rc=$? t=$(up)"; done
+i=0
+while [ $i -lt 450 ]; do
+  k=$($B grep -c 'Xen Virtual Keyboard' /proc/bus/input/devices)
+  # Ask for a probe: DRM otherwise refreshes `status` only every 10 s.
+  for st in /sys/class/drm/card*-*/status; do [ -e $st ] && echo detect > $st; done
+  c=$($B cat /sys/class/drm/card*-*/status 2>/dev/null)
+  m=$($B head -n1 /sys/class/drm/card*-*/modes 2>/dev/null)
+  if [ "$k" -ge 1 ] && [ "$c" = connected ]; then
+    echo "SIMGUEST READY keyboard=$k display=$c mode=$m t=$(up)"; break
+  fi
+  i=$((i+1)); $B sleep 0.2
+done
+[ $i -lt 450 ] || echo "SIMGUEST TIMEOUT keyboard=$k display=$c"
+while :; do $B sleep 60; done
+G
+chmod 755 groot/init
+(cd groot && find . -mindepth 1 | cpio --quiet -o -H newc -R 0:0 | gzip -1) > guest-initrd.img
+
+# --- scratch disk: stands in for the host /boot (guest kernel + marker).
+mkdir -p scratch/rotten-apple/log scratch/boot/rotten-apple
+echo marker > scratch/rotten-apple/vmlinuz; echo marker > scratch/boot/rotten-apple/vmlinuz
+cp "$ESP/vmlinuz" scratch/vmlinuz; cp guest-initrd.img scratch/initrd.img
+part() { # IMG MB TYPE
+    truncate -s "$2M" "$1"; echo "2048,,$3" | sfdisk -q "$1" >/dev/null; }
+part scratch.img 256 83
+mke2fs -q -t ext4 -d scratch -E offset=1048576 scratch.img 255M 2>/dev/null
+
+# --- fake ESP carrying the state volume with our manifest.
+mkdir -p state/{log,state,vtpm}; touch state/.rotten-apple-state
+sed -e 's/^delay_after_boot.*/&\npresent_on_panel   = true/' \
+    "$REPO/scripts/sim/sim-guest.toml" > state/sim-guest.toml
+truncate -s 96M state.img; mke2fs -q -t ext4 -d state state.img
+truncate -s 8M guest-esp.img; mkfs.vfat guest-esp.img >/dev/null
+truncate -s 32M outbox.img; mke2fs -q -t ext4 -L ra-outbox outbox.img
+part esp.img 256 c
+truncate -s 255M espfs.img; mkfs.vfat -F32 espfs.img >/dev/null
+mmd -i espfs.img ::EFI ::EFI/xen ::rotten-apple
+echo marker | mcopy -i espfs.img - ::EFI/xen/xen.efi
+mcopy -i espfs.img state.img guest-esp.img outbox.img ::rotten-apple/
+dd if=espfs.img of=esp.img bs=1M seek=1 conv=notrunc status=none
+truncate -s 64M root.img bootp.img
+
+# --- dom0: the installed image, optionally with our binary laid over it.
+gzip -dc "$(find /boot -maxdepth 1 -name 'xen-*.gz' | sort | tail -1)" > xen
+cp "$ESP/vmlinuz" vmlinuz; cp "$ESP/initrd.cpio.gz" dom0.cpio.gz; chmod u+w vmlinuz dom0.cpio.gz
+rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
+[[ $overlay -eq 1 ]] && cp "$REPO/target/release/rotten-apple" ov/usr/local/bin/
+# The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
+# has a panel (fb0) for the presenter to open; then run the image's own /init.
+modprobe -S "$KVER" --show-depends bochs | awk '$1=="insmod"{print $2}' | {
+    n=0; while read -r f; do n=$((n+1))
+        zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
+gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
+printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; done\nexec /init.image\n' > ov/init
+chmod 755 ov/init ov/init.image
+(cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
+args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
+timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 5120 -smp 4 \
+    -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
+    -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 console=com1,vga com1=115200,8n1" \
+    -drive file=scratch.img,format=raw,if=virtio -drive file=esp.img,format=raw,if=virtio \
+    -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
+    -nic user,model=virtio-net-pci -vga std -display none -serial stdio -monitor none -no-reboot \
+    </dev/null > serial.log 2>&1 || true
+
+# --- collect logs from the state volume (journal replayed on our copy).
+mkdir -p logs
+dd if=esp.img of=espfs.img bs=1M skip=1 status=none
+mcopy -o -i espfs.img ::rotten-apple/state.img state-after.img
+e2fsck -fy state-after.img >/dev/null 2>&1 || true
+debugfs -R "rdump /log logs" state-after.img >/dev/null 2>&1 || true
+cat logs/log/console/* > logs/guest.log 2>/dev/null || true
+echo "workdir: $W"
+rc=0
+check() { if grep -aqE "$2" $3 2>/dev/null; then echo "DESKTOP-VERIFY: PASS $1"; else echo "DESKTOP-VERIFY: FAIL $1"; rc=1; fi; }
+check "guest reached userspace"             'SIMGUEST up'              logs/guest.log
+check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
+check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log
+check "display connected in the presenter"  'CONNECTED — 1 connector'  logs/log/presenter.log
+grep -ahE 'SIMGUEST' logs/guest.log | tr -d '\r' || true
+grep -ahE 'desktop: .* attach' logs/log/*.log || true
+exit $rc

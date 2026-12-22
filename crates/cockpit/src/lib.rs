@@ -2206,7 +2206,7 @@ fn panel_connector_mode() -> (u32, u32) {
 
 /// `[D]` — put a guest's desktop on the panel.
 ///
-/// Attaches BOTH devices (display AND input) then starts the presenter.
+/// Starts the presenter, then attaches BOTH devices (input AND display).
 /// If a presenter is already serving THIS domid, SIGUSR1 re-takes the
 /// panel rather than starting a second one — panel possession is a
 /// toggled state, not a process lifetime (ruling 58b0d7e3). If a presenter
@@ -2262,28 +2262,6 @@ fn launch_desktop(domid: u32) -> EventEntry {
             .unwrap_or(false)
     };
 
-    // Display, at a mode the frontend will actually accept.
-    if !has_dev("vdispl") {
-        let (w, h) = panel_connector_mode();
-        let _ = Command::new("xl")
-            .args(["vdispl-attach", &name, &format!("connectors=0:{w}x{h}")])
-            .output();
-    }
-    // Input. Without this the guest gets a screen it cannot be typed into.
-    if !has_dev("vkbd") {
-        let _ = Command::new("xl")
-            .args(["vkb-attach", &name, "backend-type=linux", "unique-id=ra-input"])
-            .output();
-    }
-    if !has_dev("vdispl") {
-        return EventEntry::error(
-            "desktop: vdispl did not attach (no display device)");
-    }
-    if !has_dev("vkbd") {
-        return EventEntry::error(
-            "desktop: vkbd did not attach; refusing (no keyboard, ruling 1b3c4cfa)");
-    }
-
     // Start the presenter detached, logging to the state volume so a
     // failure is forensically readable after a reboot.
     let log = "/var/lib/rotten-apple/log/presenter.log";
@@ -2314,17 +2292,54 @@ fn launch_desktop(domid: u32) -> EventEntry {
     // asks: is a presenter serving THIS domid? Poll briefly, because a
     // fork is not instant and reporting failure for being 5ms early would
     // be its own lie.
+    let mut serving = false;
     for _ in 0..20 {
-        if presenter_serving(presenter_pattern, &name) {
-            return EventEntry::success(&format!(
-                "desktop: presenter running for domid {domid}; \
-                 Super+Shift+Esc returns to the cockpit"));
-        }
+        serving = presenter_serving(presenter_pattern, &name);
+        if serving { break; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    EventEntry::error(&format!(
-        "desktop: presenter did NOT start for domid {domid} within 2s (panel dark; \
-         presenter fault, not guest). See {log}"))
+    if !serving {
+        return EventEntry::error(&format!(
+            "desktop: presenter did NOT start for domid {domid} within 2s (panel dark; \
+             presenter fault, not guest). See {log}"));
+    }
+
+    // Devices AFTER the presenter: `xl vdispl-attach` waits for a backend to
+    // answer, and the presenter is that backend. Attaching first burned the
+    // full 10 s timeout on every desktop start (sim: 10.02 s, now 0.05 s).
+    // Keyboard before screen, so there is never a screen without one.
+    let (w, h) = panel_connector_mode();
+    let connectors = format!("connectors=0:{w}x{h}");
+    for (kind, args) in [
+        ("vkbd", ["vkb-attach", &name, "backend-type=linux", "unique-id=ra-input"].as_slice()),
+        ("vdispl", ["vdispl-attach", &name, &connectors].as_slice()),
+    ] {
+        if has_dev(kind) { continue; }
+        let t0 = Instant::now();
+        let out = Command::new("xl").args(args).output();
+        let why = match &out {
+            Ok(o) if o.status.success() => String::new(),
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        // stderr goes to cockpit-stderr.log on the state volume.
+        eprintln!("desktop: {kind} attach for domid {domid} took {} ms {why}",
+            t0.elapsed().as_millis());
+        if !has_dev(kind) {
+            // No half-attached session: the panel must not be takeable by a
+            // desktop that cannot be typed into (ruling 1b3c4cfa).
+            let _ = Command::new("pkill").args(["-TERM", "-f", presenter_pattern]).status();
+            return EventEntry::error(&format!("desktop: {kind} did not attach; refusing: {why}"));
+        }
+    }
+    // It can also die right after the poll above (no framebuffer, no VT).
+    if !presenter_serving(presenter_pattern, &name) {
+        return EventEntry::error(&format!(
+            "desktop: presenter exited during start for domid {domid}. See {log}"));
+    }
+    EventEntry::success(&format!(
+        "desktop: presenter running for domid {domid}; \
+         Super+Shift+Esc returns to the cockpit"))
 }
 
 /// PIDs of presenter processes, by the pattern used throughout this file.
@@ -2595,6 +2610,15 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                             // show it was read, then zeroes + detaches it.
                             after_create_release_rakey(&p, &h.0,
                                 &|d| spawn_unlock_release(d, msg_tx));
+                            // Still paused: give a guest that belongs on the
+                            // panel its screen and keyboard NOW, so its drivers
+                            // find a live backend at first probe. Best effort:
+                            // a guest without a panel still has a console.
+                            if p.autostart.present_on_panel
+                                && let Some(domid) = handle_to_domid(&h)
+                            {
+                                let _ = msg_tx.send(Msg::Event(launch_desktop(domid)));
+                            }
                             // libxl creates domains PAUSED; a manifest that
                             // said autostart meant "running", not "frozen
                             // until someone finds the Enter key".

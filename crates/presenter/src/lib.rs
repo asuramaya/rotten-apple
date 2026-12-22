@@ -92,6 +92,68 @@ pub enum Step {
     FrontendClosed,
 }
 
+/// Whether the toolstack has created a device for us to serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePresence {
+    /// Not attached yet. Write NOTHING under its backend dir: the toolstack
+    /// creates both halves in one transaction and refuses a device whose
+    /// nodes already exist.
+    Absent,
+    Ready,
+    DomainGone,
+}
+
+/// Look for `kind` (`vdispl`, `vkbd`) on `domid`.
+///
+/// The presenter starts BEFORE its devices are attached, because
+/// `xl vdispl-attach` blocks until a backend answers InitWait and gives up
+/// after 10 s (`LIBXL_INIT_TIMEOUT`; measured in the sim 2026-12-22).
+pub fn device_presence(
+    xs: &impl XenStore, domid: u32, kind: &str, devid: u32,
+) -> DevicePresence {
+    let dom = format!("/local/domain/{domid}");
+    let ready = xs
+        .read(&format!("{dom}/device/{kind}/{devid}/backend"))
+        .is_some_and(|be| xs.read(&format!("{}/state", be.trim())).is_some());
+    if ready {
+        DevicePresence::Ready
+    } else if xs.directory(&dom).is_empty() {
+        DevicePresence::DomainGone
+    } else {
+        DevicePresence::Absent
+    }
+}
+
+/// Block until the device is attached. `false` = quit asked, or no domain.
+pub fn wait_for_device(
+    xs: &impl XenStore, domid: u32, kind: &str, devid: u32,
+    should_quit: impl Fn() -> bool, log: impl Fn(&str),
+) -> bool {
+    let mut waited = false;
+    loop {
+        if should_quit() {
+            return false;
+        }
+        match device_presence(xs, domid, kind, devid) {
+            DevicePresence::Ready => {
+                if waited { log(&format!("{kind}: attached")); }
+                return true;
+            }
+            DevicePresence::DomainGone => {
+                log(&format!("{kind}: domain {domid} does not exist"));
+                return false;
+            }
+            DevicePresence::Absent => {
+                if !waited {
+                    log(&format!("{kind}: not attached yet, waiting for it"));
+                    waited = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// The backend half of the displif XenBus handshake for one device.
 ///
 /// Sequence (backend view), from the displif.h state diagram:
@@ -313,6 +375,30 @@ mod tests {
         xs.set(&format!("{fe}/0/resolution"), "1920x1080");
         xs.set(&format!("{fe}/0/req-ring-ref"), "2832");
         xs.set(&format!("{fe}/0/req-event-channel"), "15");
+    }
+
+    #[test]
+    fn a_device_is_ready_only_once_the_toolstack_made_both_halves() {
+        let mut xs = FakeXenStore::new();
+        assert_eq!(device_presence(&xs, 3, "vkbd", 0), DevicePresence::DomainGone);
+        xs.set("/local/domain/3/name", "user-desktop");
+        assert_eq!(device_presence(&xs, 3, "vkbd", 0), DevicePresence::Absent);
+        // vkbd's backend lives under `vinput`; follow the frontend's pointer.
+        xs.set("/local/domain/3/device/vkbd/0/backend", "/local/domain/0/backend/vinput/3/0");
+        assert_eq!(device_presence(&xs, 3, "vkbd", 0), DevicePresence::Absent);
+        xs.set("/local/domain/0/backend/vinput/3/0/state", "1");
+        assert_eq!(device_presence(&xs, 3, "vkbd", 0), DevicePresence::Ready);
+        assert_eq!(device_presence(&xs, 3, "vdispl", 0), DevicePresence::Absent);
+    }
+
+    #[test]
+    fn waiting_for_a_device_ends_on_quit_or_a_dead_domain() {
+        let mut xs = FakeXenStore::new();
+        assert!(!wait_for_device(&xs, 3, "vdispl", 0, || false, |_| {}));
+        xs.set("/local/domain/3/name", "user-desktop");
+        let polls = std::cell::Cell::new(0);
+        let quit = || { polls.set(polls.get() + 1); polls.get() > 2 };
+        assert!(!wait_for_device(&xs, 3, "vdispl", 0, quit, |_| {}));
     }
 
     #[test]

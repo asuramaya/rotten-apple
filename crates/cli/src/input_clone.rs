@@ -196,10 +196,24 @@ fn keepalive(s: &std::net::TcpStream) {
     }
 }
 
+/// The token dom0 left for this domain. Read per connection: every presenter
+/// start makes a new one. libxenstore reaches xenstored from a guest through
+/// the kernel's /dev/xen/xenbus, so no Xen userspace daemon is needed here.
+fn read_token() -> Result<String, String> {
+    use rotten_apple_presenter::{XenStore as _, evclone::TOKEN_NODE, metal::RealXenStore};
+    RealXenStore::open().map_err(|e| e.to_string())?
+        .read(TOKEN_NODE)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("dom0 left no token at {TOKEN_NODE}"))
+}
+
 /// One connection's lifetime. Returns when the stream ends; dropping the
 /// map destroys every uinput device.
 fn run_connection(mut s: std::net::TcpStream) -> Result<(), String> {
     keepalive(&s);
+    let token = read_token()?;
+    std::io::Write::write_all(&mut s, &rotten_apple_presenter::evclone::encode_auth(&token))
+        .map_err(|e| e.to_string())?;
     let hello = read_frame(&mut s).map_err(|e| e.to_string())?;
     check_hello(&hello).map_err(|e| e.to_string())?;
     let mut devs: std::collections::HashMap<u8, Uinput> = Default::default();

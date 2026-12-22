@@ -42,6 +42,13 @@ unsafe extern "C" {
         data: *const c_void,
         len: c_uint,
     ) -> bool;
+    fn xs_set_permissions(
+        h: *mut XsHandle,
+        t: c_uint,
+        path: *const c_char,
+        perms: *const XsPermissions,
+        num: c_uint,
+    ) -> bool;
     fn xs_directory(
         h: *mut XsHandle,
         t: c_uint,
@@ -55,6 +62,16 @@ unsafe extern "C" {
 }
 
 const XBT_NULL: c_uint = 0;
+
+/// `struct xs_permissions` (xenstore_lib.h). Entry 0 names the owner and the
+/// default for everyone else; later entries grant one domain each.
+#[repr(C)]
+struct XsPermissions {
+    id: c_uint,
+    perms: c_uint,
+}
+const XS_PERM_NONE: c_uint = 0;
+const XS_PERM_READ: c_uint = 1;
 
 /// [`XenStore`] over the live xenstored. Root-only in practice: the
 /// backend writes under `backend/vdispl/...`, which unprivileged handles
@@ -73,6 +90,26 @@ impl RealXenStore {
             ));
         }
         Ok(RealXenStore { h })
+    }
+
+    /// Write a value only dom0 and `reader` can read. The permissions go on
+    /// before the value does, so it is never exposed under inherited ones.
+    pub fn write_private(
+        &mut self, path: &str, value: &str, reader: u32,
+    ) -> Result<(), XenStoreError> {
+        self.write(path, "")?;
+        let cpath = CString::new(path)
+            .map_err(|_| XenStoreError(format!("NUL in path {path:?}")))?;
+        let perms = [
+            XsPermissions { id: 0, perms: XS_PERM_NONE },
+            XsPermissions { id: reader, perms: XS_PERM_READ },
+        ];
+        // Safety: valid handle, NUL-terminated path, array + its length.
+        if !unsafe { xs_set_permissions(self.h, XBT_NULL, cpath.as_ptr(), perms.as_ptr(), 2) } {
+            return Err(XenStoreError(format!(
+                "xs_set_permissions {path} failed: {}", std::io::Error::last_os_error())));
+        }
+        self.write(path, value)
     }
 }
 

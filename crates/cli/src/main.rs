@@ -844,7 +844,7 @@ fn main() -> ExitCode {
                 let (q, w) = (quit.clone(), want.clone());
                 std::thread::spawn(move || {
                     rotten_apple_presenter::evclone::serve(
-                        w, q, |line| println!("    [presenter] {line}"));
+                        domid, w, q, |line| println!("    [presenter] {line}"));
                 });
             }
             if capture.is_none() && !no_input {

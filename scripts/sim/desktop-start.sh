@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Desk proof of the desktop start path: boot the INSTALLED dom0 image under
 # nested Xen, let the cockpit autostart a tiny real guest that loads the real
-# xen-kbdfront + drm_xen_front, and check both reach a live backend.
+# xen-kbdfront + drm_xen_front, and check both reach a live backend. The guest
+# also runs the real input-clone client: a peer without the token must get
+# nothing, and a mouse move in dom0 must arrive in the guest.
 #
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
@@ -27,6 +29,10 @@ for m in xen_kbdfront drm_xen_front; do modprobe -S "$KVER" --show-depends "$m";
   | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
     n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
 done
+GBIN="$REPO/target/release/rotten-apple"
+mkdir -p groot/usr/local/bin; cp "$GBIN" groot/usr/local/bin/rotten-apple
+ldd "$GBIN" | grep -oE '/[^ ]+' | sort -u | while read -r l; do
+    mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
 cat > groot/init <<'G'
 #!/bin/busybox sh
 B=/bin/busybox
@@ -47,6 +53,19 @@ while [ $i -lt 450 ]; do
   i=$((i+1)); $B sleep 0.2
 done
 [ $i -lt 450 ] || echo "SIMGUEST TIMEOUT keyboard=$k display=$c"
+$B ip addr add 10.42.0.50/24 dev eth0; $B ip link set eth0 up
+i=0; until $B ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 1; done
+ls_xen=$($B ls /dev/xen 2>&1 | $B tr '\n' ' '); echo "SIMGUEST dev-xen: $ls_xen"
+n=$( (echo stranger; $B sleep 3) | $B nc -w 5 10.42.0.1 7845 | $B wc -c)
+echo "SIMGUEST stranger got $n bytes"
+/usr/local/bin/rotten-apple input-clone --connect 10.42.0.1:7845 2>&1 | $B sed 's/^/SIMGUEST /' &
+i=0; ev=
+while [ $i -lt 40 ] && [ -z "$ev" ]; do
+  ev=$($B awk '/^N:/{m=/Mouse/} /^H:/&&m{for(i=1;i<=NF;i++) if($i ~ /event[0-9]+$/){sub(/.*=/,"",$i); print $i; exit}}' /proc/bus/input/devices)
+  i=$((i+1)); $B sleep 0.5
+done
+n=$($B timeout 30 $B dd if=/dev/input/$ev bs=24 count=4 2>/dev/null | $B wc -c)
+echo "SIMGUEST MOUSE dev=$ev bytes=$n"
 while :; do $B sleep 60; done
 G
 chmod 755 groot/init
@@ -91,12 +110,16 @@ printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; do
 chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
+# Wiggle dom0's mouse for the whole run.
+rm -f mon.sock
+(while sleep 0.5; do echo "mouse_move 7 5" | socat - UNIX-CONNECT:mon.sock; done >/dev/null 2>&1) & wiggle=$!
+trap 'kill $wiggle 2>/dev/null || true' EXIT
 timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
     -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 console=com1,vga com1=115200,8n1" \
     -drive file=scratch.img,format=raw,if=virtio -drive file=esp.img,format=raw,if=virtio \
     -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
-    -nic user,model=virtio-net-pci -vga std -display none -serial stdio -monitor none -no-reboot \
+    -nic user,model=virtio-net-pci -vga std -display none -serial stdio -monitor unix:mon.sock,server,nowait -no-reboot \
     </dev/null > serial.log 2>&1 || true
 
 # --- collect logs from the state volume (journal replayed on our copy).
@@ -113,6 +136,10 @@ check "guest reached userspace"             'SIMGUEST up'              logs/gues
 check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
 check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log
 check "display connected in the presenter"  'CONNECTED — 1 connector'  logs/log/presenter.log
+check "a peer without the token gets nothing" 'stranger got 0 bytes'    logs/guest.log
+check "the presenter refused that peer"      'evclone: refused 10.42'  logs/log/presenter.log
+check "the guest's own client is accepted"   'evclone: client .* connected' logs/log/presenter.log
+check "a dom0 mouse move reaches the guest"  'SIMGUEST MOUSE dev=event[0-9]+ bytes=96' logs/guest.log
 grep -ahE 'SIMGUEST' logs/guest.log | tr -d '\r' || true
 grep -ahE 'desktop: .* attach' logs/log/*.log || true
 exit $rc

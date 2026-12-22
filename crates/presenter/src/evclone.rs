@@ -13,12 +13,13 @@
 //! which carries the Super+Shift+Esc escape. virtio-input will later
 //! replace the TCP transport; the descriptor and event shapes carry over.
 //!
-//! # Wire format (version 1)
+//! # Wire format (version 2)
 //! A byte stream of frames, all integers little-endian:
 //! ```text
 //! frame   := u32 payload_len | payload          (payload_len <= MAX_FRAME)
 //! payload := u8 kind | body
-//! HELLO   (kind 1) := b"RAEV" | u16 version     -- always the FIRST frame
+//! AUTH    (kind 4) := b"RAEV" | 64 hex bytes    -- client's first and ONLY frame
+//! HELLO   (kind 1) := b"RAEV" | u16 version     -- server's first frame
 //! DEVICE  (kind 2) := u8 dev_id
 //!                     u16 name_len | name (UTF-8, lossy)
 //!                     u16 bustype | u16 vendor | u16 product | u16 version
@@ -32,8 +33,16 @@
 //!                     count x ( u16 type | u16 code | i32 value )
 //! ```
 //! Timestamps are not carried: the guest's kernel stamps events on write.
-//! The server sends HELLO, then one DEVICE per cloned node, then EVENTS
-//! for as long as the panel is possessed. The client sends nothing.
+//! The client sends AUTH; the server answers with HELLO, then one DEVICE per
+//! cloned node, then EVENTS for as long as the panel is possessed.
+//!
+//! # Who may connect
+//! Every guest on the bridge can reach the port, so reaching it proves
+//! nothing. The presenter puts a fresh random token in its own guest's
+//! xenstore area, readable by that domain and dom0 only
+//! ([`TOKEN_NODE`]), and says nothing at all to a peer that cannot
+//! repeat it. This identifies the guest; it does not encrypt the link, so a
+//! guest able to intercept its neighbour's bridge traffic is out of scope.
 //!
 //! # Transport
 //! TCP [`EVCLONE_PORT`] on the bridge address [`EVCLONE_BIND_ADDR`]
@@ -57,7 +66,17 @@ pub const EVCLONE_PORT: u16 = 7845;
 pub const EVCLONE_BIND_ADDR: &str = "10.42.0.1";
 
 /// Wire protocol version, carried in HELLO.
-pub const WIRE_VERSION: u16 = 1;
+pub const WIRE_VERSION: u16 = 2;
+
+/// Token node, relative to the guest's own `/local/domain/<id>`: exactly the
+/// path a guest-side xenstore client resolves by itself.
+pub const TOKEN_NODE: &str = "data/rotten-apple/evclone-token";
+
+/// Hex characters in a token (256 bits).
+pub const TOKEN_LEN: usize = 64;
+
+/// A peer gets this long to authenticate; it blocks the next one meanwhile.
+const AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
 const MAGIC: &[u8; 4] = b"RAEV";
 
@@ -71,6 +90,7 @@ const MAX_BATCH: usize = 1024;
 const KIND_HELLO: u8 = 1;
 const KIND_DEVICE: u8 = 2;
 const KIND_EVENTS: u8 = 3;
+const KIND_AUTH: u8 = 4;
 
 // linux/input-event-codes.h
 pub const EV_SYN: u16 = 0x00;
@@ -231,6 +251,64 @@ pub fn encode_frame(frame: &Frame) -> Vec<u8> {
     out.extend_from_slice(&(p.len() as u32).to_le_bytes());
     out.extend_from_slice(&p);
     out
+}
+
+// ------------------------------------------------------------- auth
+
+/// The client's opening frame, length prefix included.
+pub fn encode_auth(token: &str) -> Vec<u8> {
+    let mut out = ((1 + MAGIC.len() + token.len()) as u32).to_le_bytes().to_vec();
+    out.push(KIND_AUTH);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(token.as_bytes());
+    out
+}
+
+/// Equal without an early exit, so timing does not leak a prefix.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Did the peer open with the right AUTH frame, inside the deadline? The
+/// deadline covers the whole frame: trickled bytes do not extend it.
+fn authenticate(stream: &mut std::net::TcpStream, token: &str) -> Result<(), String> {
+    let want = encode_auth(token);
+    let mut got = vec![0u8; want.len()];
+    let (start, mut n) = (std::time::Instant::now(), 0);
+    while n < got.len() {
+        let left = AUTH_DEADLINE.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err("no token in time".into());
+        }
+        stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+        match stream.read(&mut got[n..]) {
+            Ok(0) => return Err("hung up before sending a token".into()),
+            Ok(k) => n += k,
+            Err(e) if matches!(e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if token.len() == TOKEN_LEN && same_bytes(&got, &want) {
+        Ok(())
+    } else {
+        Err("wrong token".into())
+    }
+}
+
+/// Make a fresh token and publish it to `domid` alone.
+fn publish_token(domid: u32) -> Result<String, String> {
+    let mut raw = [0u8; TOKEN_LEN / 2];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    crate::metal::RealXenStore::open()
+        .and_then(|mut xs| xs.write_private(
+            &format!("/local/domain/{domid}/{TOKEN_NODE}"), &token, domid))
+        .map_err(|e| e.to_string())?;
+    Ok(token)
 }
 
 // ------------------------------------------------------------- decode
@@ -528,7 +606,7 @@ fn serve_client(
     let mut pfds: Vec<libc::pollfd> = devs.iter()
         .map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 })
         .collect();
-    // The client never speaks, so its socket turning readable (or HUP)
+    // The client never speaks after AUTH, so its socket turning readable (or HUP)
     // means it is gone.
     pfds.push(libc::pollfd {
         fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0,
@@ -619,13 +697,23 @@ fn serve_client(
 /// Run the evclone server until `quit`. Meant for its own thread: it never
 /// touches the display, and every failure (no bridge yet, no client, client
 /// gone) is logged and retried rather than propagated.
+///
+/// Serves `domid` only: without a published token it does not listen.
 pub fn serve(
+    domid: u32,
     want: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     log: impl Fn(&str),
 ) {
     use std::sync::atomic::Ordering;
     let addr = format!("{EVCLONE_BIND_ADDR}:{EVCLONE_PORT}");
+    let token = match publish_token(domid) {
+        Ok(t) => t,
+        Err(e) => {
+            log(&format!("evclone: no token for domain {domid}, not serving pointers: {e}"));
+            return;
+        }
+    };
     let listener = loop {
         if quit.load(Ordering::Relaxed) {
             return;
@@ -646,8 +734,12 @@ pub fn serve(
     log(&format!("evclone: listening on {addr}"));
     while !quit.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
+                if let Err(why) = authenticate(&mut stream, &token) {
+                    log(&format!("evclone: refused {peer}: {why}"));
+                    continue;
+                }
                 log(&format!("evclone: client {peer} connected"));
                 match serve_client(stream, &want, &quit, &log) {
                     Ok(()) => log("evclone: client done"),
@@ -729,6 +821,33 @@ mod tests {
         assert!(read_frame(&mut r).is_err(), "EOF after the last frame");
     }
 
+    fn auth_outcome(sent: &[u8], close: bool) -> Result<(), String> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut s, _) = l.accept().unwrap();
+        c.write_all(sent).unwrap();
+        if close { c.shutdown(std::net::Shutdown::Write).unwrap(); }
+        authenticate(&mut s, &"a1".repeat(TOKEN_LEN / 2))
+    }
+
+    #[test]
+    fn only_the_right_token_authenticates() {
+        let good = encode_auth(&"a1".repeat(TOKEN_LEN / 2));
+        assert_eq!(auth_outcome(&good, false), Ok(()));
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(auth_outcome(&bad, false), Err("wrong token".into()));
+        assert!(auth_outcome(&[], true).is_err(), "says nothing, hangs up");
+        assert!(auth_outcome(&good[..good.len() - 1], true).is_err(), "truncated");
+    }
+
+    #[test]
+    fn a_silent_peer_is_dropped_at_the_deadline() {
+        let t = std::time::Instant::now();
+        assert_eq!(auth_outcome(&[1, 2, 3], false), Err("no token in time".into()));
+        assert!(t.elapsed() < AUTH_DEADLINE * 5);
+    }
+
     #[test]
     fn hello_layout_is_documented() {
         assert_eq!(encode_frame(&Frame::Hello { version: 1 }),
@@ -744,7 +863,7 @@ mod tests {
         let mut huge = (MAX_FRAME as u32 + 1).to_le_bytes().to_vec();
         huge.push(0);
         assert!(matches!(read_frame(&mut &huge[..]), Err(WireError::TooLarge(_))));
-        assert!(check_hello(&Frame::Hello { version: 2 }).is_err());
+        assert!(check_hello(&Frame::Hello { version: WIRE_VERSION + 1 }).is_err());
         assert!(check_hello(&Frame::Hello { version: WIRE_VERSION }).is_ok());
     }
 

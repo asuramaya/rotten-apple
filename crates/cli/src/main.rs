@@ -2346,9 +2346,9 @@ fn cmd_image_rm(name: &str) -> ExitCode {
 }
 
 fn cmd_image_list_known() -> ExitCode {
-    println!("known sources (compile-time list — pin sha256s for production):");
+    println!("known sources (checked against the publisher's checksums on pull):");
     for s in rotten_apple_images::known_sources() {
-        let pin = if s.sha256.is_empty() { "unpinned" } else { "pinned" };
+        let pin = if s.sums.signature.is_some() { "signed" } else { "https" };
         println!("  {:<16} {:<8} {:<6} [{pin}]", s.name, s.distro, s.arch);
         println!("    {}", s.url);
     }

@@ -24,6 +24,7 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+pub mod escape;
 pub mod fbview;
 pub mod net_panel;
 pub mod staging_panel;
@@ -388,7 +389,7 @@ fn execute_disable_cockpit_boot_and_reboot() -> io::Result<()> {
 }
 
 /// `[t]` flow: terminal is already torn down. Spawn `xl console <id>`
-/// and wait. After the user detaches (Ctrl-]), re-exec the cockpit so
+/// and wait. After the user leaves (Super+Shift+Esc or Ctrl-]), re-exec the cockpit so
 /// they land back in the TUI without typing a command. On a developer
 /// host without `xl` we surface the missing binary and fall through —
 /// the user gets dumped back to their shell rather than into a broken
@@ -473,7 +474,7 @@ fn execute_attach_console_after_teardown(
     // exit 2, three times, and the operator saw a blank screen each time —
     // then typed their LUKS passphrase into the re-exec'd TUI, blind.
     println!();
-    println!("==> attaching to domid {domid} console. Ctrl-] detaches.");
+    println!("==> attaching to domid {domid} console. Super+Shift+Esc returns to the cockpit.");
     // The console is a live stream with no replay: everything the guest
     // printed before this moment (like a LUKS prompt) already scrolled
     // into xenconsoled's transcript. Show the tail so the person knows
@@ -490,11 +491,14 @@ fn execute_attach_console_after_teardown(
     // banner's first line says it too, but that one has scrolled away by
     // the time anyone goes looking for the exit (metal, 2026-07-16: the
     // operator could not find their way back to the cockpit).
-    println!("    Ctrl-] returns to this cockpit.");
+    println!("    Super+Shift+Esc (or Ctrl-]) returns to this cockpit.");
     println!();
-    let status = std::process::Command::new("xl")
+    let term = escape::TermGuard::save();
+    let ended = std::process::Command::new("xl")
         .args(["console", &domid.to_string()])
-        .status();
+        .spawn()
+        .and_then(|mut child| escape::wait_or_escape(&mut child));
+    drop(term);
     // Reset the VT before saying anything: the guest session may have left
     // a line-drawing charset or non-UTF-8 mode active, which would garble
     // this very message and everything after it (metal 2026-07-19).
@@ -503,12 +507,16 @@ fn execute_attach_console_after_teardown(
         print!("\x1bc");
         let _ = io::stdout().flush();
     }
-    match status {
-        Ok(s) if s.success() => {
+    match ended {
+        Ok(escape::Ended::Escaped) => {
+            println!();
+            println!("==> left domid {domid} console; restoring cockpit.");
+        }
+        Ok(escape::Ended::Exited(s)) if s.success() => {
             println!();
             println!("==> detached from domid {domid} console; restoring cockpit.");
         }
-        Ok(s) => {
+        Ok(escape::Ended::Exited(s)) => {
             println!();
             println!("==> could not attach: xl console exited with {s}.");
             println!("    The guest is still running — this is a dom0-side failure.");
@@ -4614,8 +4622,8 @@ fn guidance(state: &State) -> Guidance {
         PrimaryStatus::Running => Guidance {
             headline: format!("{name} is running."),
             action: None,
-            detail: Some("[Enter]/[t] text console (Ctrl-] returns)   \
-                          [D] desktop on panel (Super+Shift+Esc returns)".into()),
+            detail: Some("[Enter]/[t] text console   [D] desktop on panel   \
+                          (Super+Shift+Esc returns from either)".into()),
             tone: GuidanceTone::Ready,
         },
         PrimaryStatus::Stopped => Guidance {
@@ -5413,8 +5421,7 @@ fn render_first_run_welcome(f: &mut Frame, area: Rect, _state: &State) {
         Line::raw(""),
         Line::from(Span::styled("  Returning to the cockpit",
             Style::default().add_modifier(Modifier::BOLD))),
-        k("[Super+Shift+Esc]", "from a guest desktop (keeps running)"),
-        k("[Ctrl+]]", "from a text console"),
+        k("[Super+Shift+Esc]", "from a guest desktop or text console"),
         Line::raw(""),
         Line::from(Span::styled("  [any key] continue",
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
@@ -5445,7 +5452,7 @@ fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
     let lines = vec![
         head("RETURN TO COCKPIT (handled outside the cockpit)"),
         chord("[Super+Shift+Esc]", "guest desktop on panel -> cockpit; desktop keeps running"),
-        chord("[Ctrl+]]", "guest text console -> cockpit"),
+        chord("", "guest text console -> cockpit (Ctrl+] works there too)"),
         Line::raw(""),
         head("NAVIGATE"),
         key("[↑] [↓] [j] [k]", "select domain"),

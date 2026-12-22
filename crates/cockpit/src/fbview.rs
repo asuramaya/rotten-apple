@@ -18,10 +18,8 @@
 //! * The panel is flipped to VT2 (`VT_ACTIVATE`) so the cockpit's tty1
 //!   fbcon never scribbles over the desktop; Super+Shift+Esc (the same
 //!   break-glass chord the presenter's kbdif_backend/displif_backend use,
-//!   ruling 58b0d7e3) flips back to VT1 and exits. `xl console`'s own
-//!   Ctrl+] detach is unrelated and unchanged — that chord belongs to
-//!   xenconsole's own binary, not to us, until dom0 grows a global
-//!   escape-watcher. If fbview is ever killed uncleanly, `ssh root@dom0
+//!   ruling 58b0d7e3) flips back to VT1 and exits. The text
+//!   console honors the same chord through `escape.rs`. If fbview is ever killed uncleanly, `ssh root@dom0
 //!   chvt 1` recovers the cockpit.
 //! * The keyboard is EVIOCGRAB'd for the duration — the cockpit on tty1
 //!   sees nothing while the desktop has the keys. The grab dies with the
@@ -492,8 +490,8 @@ fn kbd_thread(dev: String, tx: mpsc::Sender<Vec<u8>>) {
         if meta && shift && down && code == KEY_ESC {
             // Super+Shift+Esc — the break-glass chord (ruling 58b0d7e3).
             // Ctrl+] used to be honored here too; retired in favor of this
-            // single escape everywhere WE control. `xl console`'s own
-            // Ctrl+] detach is xenconsole's own binary and untouched.
+            // single escape everywhere WE control. `xl console` honors the
+            // same chord through `escape.rs`; its own Ctrl+] still works.
             QUIT.store(true, Ordering::Relaxed);
             let _ = tx.send(Vec::new()); // wake the writer so it notices
             break;

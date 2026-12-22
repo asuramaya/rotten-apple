@@ -3,12 +3,15 @@
 # nested Xen, let the cockpit autostart a tiny real guest that loads the real
 # xen-kbdfront + drm_xen_front, and check both reach a live backend. The guest
 # also runs the real input-clone client: a peer without the token must get
-# nothing, and a mouse move in dom0 must arrive in the guest.
+# nothing, and a mouse move in dom0 must arrive in the guest. A software TPM
+# holds a throwaway key, enrolled the way `guest-unlock enroll` does it: dom0
+# must unseal it and the guest must read exactly that key off the RAKEY disk.
 #
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
 # Usage: scripts/sim/desktop-start.sh [--installed] [WORKDIR]
+#   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
 set -euo pipefail
@@ -19,17 +22,20 @@ W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
 ESP="${RA_SIM_ESP:-/boot/efi/EFI/xen}"
 KVER="${RA_SIM_KVER:-$(file -b "$ESP/vmlinuz" | sed -n 's/.*version \([^ ]*\).*/\1/p')}"
 TIMEOUT="${RA_SIM_TIMEOUT:-180}"
+GBIN="${RA_SIM_BIN:-$REPO/target/release/rotten-apple}"
+wiggle=
+# Only our own helpers: the mouse loop and a software TPM a failed step left.
+trap 'kill $wiggle $(cat "$W/tpm.pid" 2>/dev/null) 2>/dev/null || true' EXIT
 rm -rf groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
 
 # --- the guest: busybox + the two frontends, reporting on hvc0.
 mkdir -p groot/{bin,proc,sys,dev,mods}
 cp /usr/bin/busybox groot/bin/
 n=0
-for m in xen_kbdfront drm_xen_front; do modprobe -S "$KVER" --show-depends "$m"; done \
+for m in xen_kbdfront drm_xen_front nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
   | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
     n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
 done
-GBIN="$REPO/target/release/rotten-apple"
 mkdir -p groot/usr/local/bin; cp "$GBIN" groot/usr/local/bin/rotten-apple
 ldd "$GBIN" | grep -oE '/[^ ]+' | sort -u | while read -r l; do
     mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
@@ -53,6 +59,12 @@ while [ $i -lt 450 ]; do
   i=$((i+1)); $B sleep 0.2
 done
 [ $i -lt 450 ] || echo "SIMGUEST TIMEOUT keyboard=$k display=$c"
+$B mkdir -p /key
+for d in /dev/xvd*; do
+  $B dd if=$d bs=512 count=1 2>/dev/null | $B grep -q 'RAKEY' || continue
+  $B mount -t vfat -o ro $d /key && echo "SIMGUEST KEY disk=$d sha=$($B sha256sum /key/luks.key | $B cut -c1-64)"
+  $B umount /key; break
+done
 $B ip addr add 10.42.0.50/24 dev eth0; $B ip link set eth0 up
 i=0; until $B ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 1; done
 ls_xen=$($B ls /dev/xen 2>&1 | $B tr '\n' ' '); echo "SIMGUEST dev-xen: $ls_xen"
@@ -83,13 +95,30 @@ mke2fs -q -t ext4 -d scratch -E offset=1048576 scratch.img 255M 2>/dev/null
 # --- fake ESP carrying the state volume with our manifest.
 mkdir -p state/{log,state,vtpm}; touch state/.rotten-apple-state
 sed -e 's/^delay_after_boot.*/&\npresent_on_panel   = true/' \
+    -e 's|^\[boot\]|[[storage.extra_disks]]\nkind = "block"\nsource = "/dev/loop5"\nmode = "ro"\n\n&|' \
     "$REPO/scripts/sim/sim-guest.toml" > state/sim-guest.toml
 truncate -s 96M state.img; mke2fs -q -t ext4 -d state state.img
 truncate -s 8M guest-esp.img; mkfs.vfat guest-esp.img >/dev/null
 truncate -s 32M outbox.img; mke2fs -q -t ext4 -L ra-outbox outbox.img
+# --- software TPM with a throwaway key sealed as an install blob (no PCR
+# policy, like enroll). dom0 must reseal it to PCR7 and hand it to the guest.
+rm -rf tpm blob; mkdir -p tpm blob
+head -c 48 /dev/urandom | base64 -w0 > blob/key
+swtpm socket --tpm2 --tpmstate dir=tpm --server type=unixio,path="$W/tpm-cmd.sock" \
+    --ctrl type=unixio,path="$W/tpm-cmd.sock.ctrl" --flags not-need-init,startup-clear --daemon --pid file=tpm.pid
+export TPM2TOOLS_TCTI="swtpm:path=$W/tpm-cmd.sock"
+tpm2_createprimary -Q -C o -g sha256 -G ecc -c blob/primary.ctx
+tpm2_flushcontext -t
+tpm2_create -Q -C blob/primary.ctx -i - -u blob/install.pub -r blob/install.priv < blob/key
+tpm2_shutdown || true
+unset TPM2TOOLS_TCTI
+kill "$(cat tpm.pid)"; while kill -0 "$(cat tpm.pid 2>/dev/null)" 2>/dev/null; do sleep 0.1; done
+rm -f tpm-cmd.sock.ctrl
+swtpm socket --tpm2 --tpmstate dir=tpm --ctrl type=unixio,path="$W/tpm-cmd.sock.ctrl" --daemon --terminate
 part esp.img 256 c
 truncate -s 255M espfs.img; mkfs.vfat -F32 espfs.img >/dev/null
-mmd -i espfs.img ::EFI ::EFI/xen ::rotten-apple
+mmd -i espfs.img ::EFI ::EFI/xen ::rotten-apple ::rotten-apple/guest-unlock
+mcopy -i espfs.img blob/install.pub blob/install.priv ::rotten-apple/guest-unlock/
 echo marker | mcopy -i espfs.img - ::EFI/xen/xen.efi
 mcopy -i espfs.img state.img guest-esp.img outbox.img ::rotten-apple/
 dd if=espfs.img of=esp.img bs=1M seek=1 conv=notrunc status=none
@@ -99,7 +128,7 @@ truncate -s 64M root.img bootp.img
 gzip -dc "$(find /boot -maxdepth 1 -name 'xen-*.gz' | sort | tail -1)" > xen
 cp "$ESP/vmlinuz" vmlinuz; cp "$ESP/initrd.cpio.gz" dom0.cpio.gz; chmod u+w vmlinuz dom0.cpio.gz
 rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
-[[ $overlay -eq 1 ]] && cp "$REPO/target/release/rotten-apple" ov/usr/local/bin/
+[[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
 modprobe -S "$KVER" --show-depends bochs | awk '$1=="insmod"{print $2}' | {
@@ -113,12 +142,13 @@ args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.
 # Wiggle dom0's mouse for the whole run.
 rm -f mon.sock
 (while sleep 0.5; do echo "mouse_move 7 5" | socat - UNIX-CONNECT:mon.sock; done >/dev/null 2>&1) & wiggle=$!
-trap 'kill $wiggle 2>/dev/null || true' EXIT
 timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
     -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 console=com1,vga com1=115200,8n1" \
     -drive file=scratch.img,format=raw,if=virtio -drive file=esp.img,format=raw,if=virtio \
     -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
+    -chardev socket,id=tpmc,path="$W/tpm-cmd.sock.ctrl" -tpmdev emulator,id=tpm0,chardev=tpmc \
+    -device tpm-crb,tpmdev=tpm0 \
     -nic user,model=virtio-net-pci -vga std -display none -serial stdio -monitor unix:mon.sock,server,nowait -no-reboot \
     </dev/null > serial.log 2>&1 || true
 
@@ -131,7 +161,7 @@ debugfs -R "rdump /log logs" state-after.img >/dev/null 2>&1 || true
 cat logs/log/console/* > logs/guest.log 2>/dev/null || true
 echo "workdir: $W"
 rc=0
-check() { if grep -aqE "$2" $3 2>/dev/null; then echo "DESKTOP-VERIFY: PASS $1"; else echo "DESKTOP-VERIFY: FAIL $1"; rc=1; fi; }
+check() { if grep -aqE "$2" "${@:3}" 2>/dev/null; then echo "DESKTOP-VERIFY: PASS $1"; else echo "DESKTOP-VERIFY: FAIL $1"; rc=1; fi; }
 check "guest reached userspace"             'SIMGUEST up'              logs/guest.log
 check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
 check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log
@@ -140,6 +170,9 @@ check "a peer without the token gets nothing" 'stranger got 0 bytes'    logs/gue
 check "the presenter refused that peer"      'evclone: refused 10.42'  logs/log/presenter.log
 check "the guest's own client is accepted"   'evclone: client .* connected' logs/log/presenter.log
 check "a dom0 mouse move reaches the guest"  'SIMGUEST MOUSE dev=event[0-9]+ bytes=96' logs/guest.log
+check "dom0 unsealed and resealed the key"   'guest-unlock prepare: rc=0 status=ready resealed-from-install$' logs/log/init-*.log
+check "the guest read exactly that key"      "SIMGUEST KEY disk=.* sha=$(sha256sum < blob/key | cut -c1-64)" logs/guest.log
+grep -ahE 'guest-unlock' logs/log/init-*.log || true
 grep -ahE 'SIMGUEST' logs/guest.log | tr -d '\r' || true
 grep -ahE 'desktop: .* attach' logs/log/*.log || true
 exit $rc

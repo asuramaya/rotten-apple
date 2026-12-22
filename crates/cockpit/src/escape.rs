@@ -270,6 +270,11 @@ mod tests {
     fn unplugged_keyboard_is_dropped_and_the_other_still_escapes() {
         let (gone, a) = fake_keyboard();
         drop(gone);
+        // A child another test is spawning holds a copy of `gone` between its
+        // fork and exec, so the hangup can arrive late. Wait for it.
+        let mut hup = libc::pollfd { fd: a.file.as_raw_fd(), events: 0, revents: 0 };
+        // Safety: one valid pollfd that outlives the call.
+        assert_eq!(unsafe { libc::poll(&mut hup, 1, 10_000) }, 1);
         let (mut w, b) = fake_keyboard();
         let mut kbds = vec![a, b];
         for k in [126, 54, 1] { w.write_all(&key(k, 1)).unwrap(); }

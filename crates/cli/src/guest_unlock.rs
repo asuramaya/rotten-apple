@@ -538,6 +538,10 @@ fn write_status(path: &Path, line: &str) {
 }
 
 fn build_rakey_image(out: &Path, key: Option<&[u8]>) -> Result<(), String> {
+    build_rakey_image_with(&[&["mkfs.vfat"], &["mkdosfs"]], out, key)
+}
+
+fn build_rakey_image_with(mkfs: &[&[&str]], out: &Path, key: Option<&[u8]>) -> Result<(), String> {
     if let Some(d) = out.parent() { let _ = fs::create_dir_all(d); }
     let f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
         .open(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -545,8 +549,9 @@ fn build_rakey_image(out: &Path, key: Option<&[u8]>) -> Result<(), String> {
     drop(f);
     let mut last = String::new();
     let mut made = false;
-    for mk in ["mkfs.vfat", "mkdosfs"] {
-        match Command::new(mk).args(["-n", "RAKEY"]).arg(out).output() {
+    for argv in mkfs {
+        let mk = argv.join(" ");
+        match Command::new(argv[0]).args(&argv[1..]).args(["-n", "RAKEY"]).arg(out).output() {
             Ok(o) if o.status.success() => { made = true; break; }
             Ok(o) => last = format!("{mk}: {}", last_line(&o.stderr)),
             Err(e) => last = format!("{mk}: {e}"),
@@ -569,7 +574,7 @@ mod fat {
     struct Geo {
         bps: usize, spc: usize, fat_start: usize, nfats: usize, fat_sz: usize,
         root_off: usize, root_len: usize, data_off: usize, clusters: usize,
-        kind: u8, root_cluster: usize,
+        kind: u8,
     }
     fn u16at(b: &[u8], o: usize) -> usize { u16::from_le_bytes([b[o], b[o + 1]]) as usize }
     fn u32at(b: &[u8], o: usize) -> usize { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize }
@@ -579,12 +584,17 @@ mod fat {
         let (bps, spc) = (u16at(b, 11), b[13] as usize);
         let (res, nfats, rootent) = (u16at(b, 14), b[16] as usize, u16at(b, 17));
         let total = if u16at(b, 19) != 0 { u16at(b, 19) } else { u32at(b, 32) };
-        let fat_sz = if u16at(b, 22) != 0 { u16at(b, 22) } else { u32at(b, 36) };
+        // FAT32 is "no 16-bit FAT length", which is how Linux and blkid decide
+        // it. The cluster count does NOT tell: dom0's busybox mkfs.vfat makes
+        // an 8 MiB FAT32, and reading that as FAT16 found a zero-entry root
+        // directory and shipped the guest an empty key disk (metal 2026-12-05).
+        let fat32 = u16at(b, 22) == 0;
+        let fat_sz = if fat32 { u32at(b, 36) } else { u16at(b, 22) };
         if bps == 0 || spc == 0 { return Err("bad BPB".into()); }
         let root_secs = (rootent * 32).div_ceil(bps);
         let data_secs = total - (res + nfats * fat_sz + root_secs);
         let clusters = data_secs / spc;
-        let kind = if clusters < 4085 { 12 } else if clusters < 65525 { 16 } else { 32 };
+        let kind = if fat32 { 32 } else if clusters < 4085 { 12 } else { 16 };
         let root_sec = res + nfats * fat_sz;
         let data_off = (root_sec + root_secs) * bps;
         let root_cluster = if kind == 32 { u32at(b, 44) } else { 0 };
@@ -592,7 +602,7 @@ mod fat {
             (data_off + (root_cluster - 2) * spc * bps, spc * bps)
         } else { (root_sec * bps, rootent * 32) };
         Ok(Geo { bps, spc, fat_start: res * bps, nfats, fat_sz: fat_sz * bps,
-                 root_off, root_len, data_off, clusters, kind, root_cluster })
+                 root_off, root_len, data_off, clusters, kind })
     }
 
     fn fat_get(b: &[u8], g: &Geo, c: usize) -> usize {
@@ -652,7 +662,16 @@ mod fat {
         e[20..22].copy_from_slice(&((c >> 16) as u16).to_le_bytes());
         e[26..28].copy_from_slice(&(c as u16).to_le_bytes());
         e[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let _ = g.root_cluster;
+        // FAT32 also keeps a free-cluster count, in the FSInfo sector.
+        if g.kind == 32 {
+            let fsinfo = u16at(img, 48) * g.bps;
+            if img.get(fsinfo..fsinfo + 4) == Some(b"RRaA".as_slice()) {
+                let free = u32at(img, fsinfo + 488);
+                if (1..=g.clusters).contains(&free) {
+                    img[fsinfo + 488..fsinfo + 492].copy_from_slice(&(free as u32 - 1).to_le_bytes());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -997,6 +1016,32 @@ mod tests {
         let line = run_prepare(&Tpm::from_env(), esp.path(), &img, &st, None);
         assert_eq!(line, "unavailable: no blobs");
         assert!(img.exists());
+    }
+
+    /// dom0 formats with busybox, not dosfstools. Its small FAT32 is what
+    /// left the guest without a key on metal, 2026-12-05.
+    #[test]
+    fn rakey_image_built_by_dom0s_busybox_holds_the_key() {
+        need!(have("busybox"));
+        let w = TmpDir::new().unwrap();
+        let img = w.path().join("rakey.img");
+        build_rakey_image_with(&[&["busybox", "mkdosfs"]], &img, Some(KEY)).unwrap();
+        let b = fs::read(&img).unwrap();
+        assert_eq!(&b[82..87], b"FAT32", "busybox changed format; this test no longer covers it");
+        assert_eq!(fat::read_root_file(&b, "luks.key").unwrap(), KEY);
+        // Readers that share no code with the writer.
+        if have("mtype") {
+            let o = Command::new("mtype").arg("-i").arg(&img).arg("::luks.key").output().unwrap();
+            assert_eq!(o.stdout, KEY, "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        if have("fsck.vfat") {
+            let o = Command::new("fsck.vfat").arg("-n").arg(&img).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
+        if have("blkid") {
+            let o = Command::new("blkid").args(["-p", "-o", "value", "-s", "LABEL"]).arg(&img).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "RAKEY");
+        }
     }
 
     #[test]

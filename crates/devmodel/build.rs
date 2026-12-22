@@ -60,6 +60,7 @@ fn main() {
         .allowlist_type("xen_pfn_t")
         .allowlist_var("HVM_IOREQSRV_.*")
         .allowlist_var("XEN_DMOP_IO_RANGE_.*")
+        .allowlist_var("XENMEM_resource_ioreq_server")
         .allowlist_var("STATE_IOREQ.*")
         .allowlist_var("STATE_IORESP.*")
         .allowlist_var("IOREQ_TYPE_.*")

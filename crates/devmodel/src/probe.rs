@@ -22,10 +22,11 @@
 //! a segfault), NO in-process code runs at all, and R1's `catch_unwind`
 //! plus `UncompletedIoreq`'s `Drop` guard — both real, both correct —
 //! are defeated by construction, because Drop only runs on a normal
-//! unwind within the SAME process. `run()` forks after setup (server
-//! created+registered, page mapped, evtchns bound) but BEFORE `enable()`
-//! — the reaper (parent) must exist before real traffic can start. The
-//! worker (child) gets `PR_SET_PDEATHSIG(SIGTERM)`, enables the server,
+//! unwind within the SAME process. `run()` forks once setup is complete.
+//! The server has to be enabled before that, because Xen only publishes
+//! the event channel ports then, so start this against a guest that is
+//! still paused: until the fork there is no reaper. The
+//! worker (child) gets `PR_SET_PDEATHSIG(SIGTERM)`, maps its own page,
 //! and services requests exactly as this file always has; the reaper
 //! does nothing but `waitpid()`, and on ANY worker exit — clean or not —
 //! walks every per-vcpu slot, completes anything still outstanding
@@ -182,27 +183,6 @@ impl<'a> IoreqServer<'a> {
         Ok(Self { handles, domid, id, enabled: false })
     }
 
-    fn info(&self) -> Result<(sys::xen_pfn_t, sys::evtchn_port_t), String> {
-        let mut ioreq_gfn: sys::xen_pfn_t = 0;
-        // bufioreq_gfn/port: NULL — we requested BUFIOREQ_OFF at create()
-        // time, so there is nothing meaningful to read here (header docs:
-        // "May be NULL if not required").
-        let rc = unsafe {
-            sys::xendevicemodel_get_ioreq_server_info(
-                self.handles.dmod,
-                self.domid as sys::domid_t,
-                self.id,
-                &mut ioreq_gfn,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!("xendevicemodel_get_ioreq_server_info: {}", last_os_error()));
-        }
-        Ok((ioreq_gfn, 0))
-    }
-
     fn map_port_range(&self, start: u16, end: u16) -> Result<(), String> {
         let rc = unsafe {
             sys::xendevicemodel_map_io_range_to_ioreq_server(
@@ -322,29 +302,45 @@ impl Drop for IoreqServer<'_> {
 /// fixed-size-1 array type for `vcpu > 0` would be Rust-UB (out-of-bounds
 /// on a `[T; 1]`), so this type exposes ONLY raw-pointer slot access —
 /// nothing here ever indexes the bindgen array field directly.
+///
+/// Mapped as a Xen *resource*, not by guest frame number. The page is then
+/// never part of the guest's own memory, and it can still be mapped once the
+/// server is enabled, which the worker needs: Linux marks these mappings
+/// `VM_DONTCOPY`, so a forked child does not inherit them and must map its
+/// own. (Reading the parent's mapping in the child was a segfault.)
+/// Do not call `get_ioreq_server_info` for the frame as well: Xen refuses the
+/// resource mapping after that.
 struct MappedPage {
     fmem: *mut sys::xenforeignmemory_handle,
+    res: *mut sys::xenforeignmemory_resource_handle,
     addr: *mut std::os::raw::c_void,
 }
 
+/// `XENMEM_resource_ioreq_server_frame_ioreq(0)`: a function-like macro, which
+/// bindgen cannot translate. Frame 0 is the buffered page, which we turn off.
+const IOREQ_FRAME: std::os::raw::c_ulong = 1;
+
 impl MappedPage {
-    fn map(handles: &Handles, domid: u32, gfn: sys::xen_pfn_t) -> Result<Self, String> {
-        let gfns = [gfn];
-        let mut err = [0i32; 1];
-        let addr = unsafe {
-            sys::xenforeignmemory_map(
+    fn map(handles: &Handles, domid: u32, id: sys::ioservid_t) -> Result<Self, String> {
+        let mut addr = ptr::null_mut();
+        // SAFETY: a live handle and a valid out-pointer.
+        let res = unsafe {
+            sys::xenforeignmemory_map_resource(
                 handles.fmem,
-                domid,
-                libc::PROT_READ | libc::PROT_WRITE,
+                domid as sys::domid_t,
+                sys::XENMEM_resource_ioreq_server,
+                u32::from(id),
+                IOREQ_FRAME,
                 1,
-                gfns.as_ptr(),
-                err.as_mut_ptr(),
+                &mut addr,
+                libc::PROT_READ | libc::PROT_WRITE,
+                0,
             )
         };
-        if addr.is_null() {
-            return Err(format!("xenforeignmemory_map(gfn=0x{gfn:x}): {}", last_os_error()));
+        if res.is_null() {
+            return Err(format!("map the ioreq page of server {id}: {}", last_os_error()));
         }
-        Ok(Self { fmem: handles.fmem, addr })
+        Ok(Self { fmem: handles.fmem, res, addr })
     }
 
     /// Raw pointer to vcpu `i`'s `struct ioreq` slot — see the type doc
@@ -358,10 +354,10 @@ impl MappedPage {
 
 impl Drop for MappedPage {
     fn drop(&mut self) {
-        // SAFETY: self.addr came from a successful xenforeignmemory_map
-        // of exactly 1 page against self.fmem, which outlives this call.
+        // SAFETY: self.res came from a successful map_resource against
+        // self.fmem, which outlives this call.
         unsafe {
-            sys::xenforeignmemory_unmap(self.fmem, self.addr, 1);
+            sys::xenforeignmemory_unmap_resource(self.fmem, self.res);
         }
     }
 }
@@ -528,8 +524,8 @@ enum ForkRole {
     /// (see `fork_and_reap`'s doc for why the worker must never do this
     /// too).
     Reaper { child_exit: ChildExit, completed_vcpus: Vec<u32> },
-    /// This process is the worker (the child). Proceed to `enable()` and
-    /// the event loop.
+    /// This process is the worker (the child). Proceed to the
+    /// event loop.
     Worker,
 }
 
@@ -631,10 +627,7 @@ fn reap_pending_slots(
 ///
 /// # Safety of forking here specifically
 /// This runs after all setup (handles opened, server created, page
-/// mapped, evtchns bound) and before `enable()` — the reaper must exist
-/// before real guest traffic can start being routed to us at all, which
-/// is the entire point (Ra XXXIV: "fork AFTER setup... BEFORE
-/// servicing"). `fork()`'s own hazards (only the calling thread survives
+/// mapped, server enabled, evtchns bound) and before anything is serviced. `fork()`'s own hazards (only the calling thread survives
 /// in the child; a lock another thread held at fork time can deadlock
 /// the child on its first use) do not apply to production use here: this
 /// binary is single-threaded start to finish, `install_signal_handlers`
@@ -763,29 +756,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     let mut server = IoreqServer::create(&handles, cfg.domid)?;
     (cfg.log)(&format!("created ioreq server id={}", server.id));
 
-    let (ioreq_gfn, _) = server.info()?;
-    (cfg.log)(&format!("ioreq_gfn=0x{ioreq_gfn:x}"));
-
-    let page = MappedPage::map(&handles, cfg.domid, ioreq_gfn)?;
+    let page = MappedPage::map(&handles, cfg.domid, server.id)?;
     (cfg.log)("mapped ioreq page");
-
-    // Bind one evtchn per vcpu, reading each vp_eport out of the page we
-    // just mapped (msg 1165 step 5) — collect (local_port, vcpu) so the
-    // event loop can tell which slot to read when a port fires.
-    let mut bound: Vec<(sys::evtchn_port_t, u32)> = Vec::new();
-    for vcpu in 0..=max_vcpu_id {
-        let raw = read_slot(page.slot(vcpu));
-        let remote_port = raw.vp_eport as sys::evtchn_port_t;
-        let local = unsafe { sys::xenevtchn_bind_interdomain(handles.xce, cfg.domid, remote_port) };
-        if local < 0 {
-            return Err(format!(
-                "xenevtchn_bind_interdomain(vcpu={vcpu}, remote_port={remote_port}): {}",
-                last_os_error()
-            ));
-        }
-        (cfg.log)(&format!("vcpu {vcpu}: remote evtchn {remote_port} -> local port {local}"));
-        bound.push((local as sys::evtchn_port_t, vcpu));
-    }
 
     // The FULL 0xCF8..=0xCFF span, on purpose — this looks redundant with
     // (eventual) SBDF device registration and is NOT (Ra XXXII corrected
@@ -844,11 +816,35 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         u64::from(bar0_base) + u64::from(pciconfig::BAR0_SIZE) - 1,
     ));
 
-    // Setup is complete and the server is NOT yet enabled — fork here,
-    // before any real traffic can be routed to us. See this file's
-    // module doc and `fork_and_reap`'s own doc for the full argument.
+    // Enable BEFORE binding: Xen writes each vp_eport into the page only in
+    // `ioreq_server_enable` (4.20 xen/common/ioreq.c). Binding first read
+    // port 0 and failed with EINVAL (nested Xen, 2026-12-22). Until the fork
+    // below there is no reaper, so attach to a guest that is still paused.
+    server.enable()?;
+    (cfg.log)("ioreq server enabled");
+
+    // Bind one evtchn per vcpu, reading each vp_eport out of the page we
+    // mapped (msg 1165 step 5) — collect (local_port, vcpu) so the
+    // event loop can tell which slot to read when a port fires.
+    let mut bound: Vec<(sys::evtchn_port_t, u32)> = Vec::new();
+    for vcpu in 0..=max_vcpu_id {
+        let raw = read_slot(page.slot(vcpu));
+        let remote_port = raw.vp_eport as sys::evtchn_port_t;
+        let local = unsafe { sys::xenevtchn_bind_interdomain(handles.xce, cfg.domid, remote_port) };
+        if local < 0 {
+            return Err(format!(
+                "xenevtchn_bind_interdomain(vcpu={vcpu}, remote_port={remote_port}): {}",
+                last_os_error()
+            ));
+        }
+        (cfg.log)(&format!("vcpu {vcpu}: remote evtchn {remote_port} -> local port {local}"));
+        bound.push((local as sys::evtchn_port_t, vcpu));
+    }
+
+    // Fork as soon as the ports are bound. See this file's module doc and
+    // `fork_and_reap`'s own doc for the full argument.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(cfg.max_seconds);
-    (cfg.log)("setup complete — forking a reaper before enabling the server (Ra XXXIV, thread dbac6d21)");
+    (cfg.log)("setup complete — forking the reaper (thread dbac6d21)");
     match fork_and_reap(&handles, &page, &bound, max_vcpu_id, &mut cfg.log)? {
         ForkRole::Reaper { child_exit, completed_vcpus } => {
             (cfg.log)(&format!(
@@ -869,11 +865,22 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
     // process's own copy of `server`/`page`/`handles`'s Drop — see
     // `fork_and_reap`'s doc for why that responsibility belongs to the
     // reaper alone, on every exit path, not just the crash ones.
-    if let Err(e) = server.enable() {
-        (cfg.log)(&format!("worker: {e}"));
-        std::process::exit(1);
-    }
-    (cfg.log)("worker: ioreq server enabled — watching for conf1 traffic");
+    //
+    // The event channels came through the fork (they belong to the inherited
+    // file), but the mapped page and the libraries' hypercall buffers did
+    // not, so the worker opens its own.
+    let own = Handles::open().and_then(|h| {
+        let page = MappedPage::map(&h, cfg.domid, server.id)?;
+        Ok((h, page))
+    });
+    let (own, own_page) = match own {
+        Ok(v) => v,
+        Err(e) => {
+            (cfg.log)(&format!("worker: {e}"));
+            std::process::exit(1);
+        }
+    };
+    (cfg.log)("worker: watching for conf1 traffic");
 
     let evtchn_fd = unsafe { sys::xenevtchn_fd(handles.xce) };
     if evtchn_fd < 0 {
@@ -881,7 +888,8 @@ pub fn run(mut cfg: RunConfig) -> Result<(), String> {
         std::process::exit(1);
     }
 
-    event_loop(&handles, &page, evtchn_fd, &bound, &mut cfg.log, &mut devices, deadline);
+    let _ = &own; // keeps the worker's mapping alive
+    event_loop(&handles, &own_page, evtchn_fd, &bound, &mut cfg.log, &mut devices, deadline);
 
     (cfg.log)("worker: event loop returned — exiting without running local teardown (the reaper owns it)");
     std::process::exit(0);

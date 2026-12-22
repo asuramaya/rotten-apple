@@ -107,6 +107,7 @@ const DRM_IOCTL_PRIME_FD_TO_HANDLE: c_ulong = drm_iowr(0x2E, 12);
 const DRM_IOCTL_MODE_GETRESOURCES: c_ulong = drm_iowr(0xA0, 64);
 const DRM_IOCTL_MODE_GETCRTC: c_ulong = drm_iowr(0xA1, 104);
 const DRM_IOCTL_MODE_SETCRTC: c_ulong = drm_iowr(0xA2, 104);
+const DRM_IOCTL_MODE_CURSOR: c_ulong = drm_iowr(0xA3, 28);
 const DRM_IOCTL_MODE_GETENCODER: c_ulong = drm_iowr(0xA6, 20);
 const DRM_IOCTL_MODE_GETCONNECTOR: c_ulong = drm_iowr(0xA7, 80);
 const DRM_IOCTL_MODE_GETPROPERTY: c_ulong = drm_iowr(0xAA, 64);
@@ -126,6 +127,8 @@ const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 const DRM_MODE_FB_MODIFIERS: u32 = 2;
 const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x400;
+const DRM_MODE_CURSOR_BO: u32 = 1;
+const DRM_MODE_CURSOR_MOVE: u32 = 2;
 const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
 const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
@@ -192,6 +195,9 @@ struct PrimeHandle { handle: u32, flags: u32, fd: i32 }
 struct CreateDumb { height: u32, width: u32, bpp: u32, flags: u32, handle: u32, pitch: u32, size: u64 }
 #[repr(C)] #[derive(Default)]
 struct MapDumb { handle: u32, pad: u32, offset: u64 }
+/// `struct drm_mode_cursor`.
+#[repr(C)] #[derive(Default)]
+struct CursorCmd { flags: u32, crtc_id: u32, x: i32, y: i32, width: u32, height: u32, handle: u32 }
 #[repr(C)] #[derive(Default)]
 struct DestroyDumb { handle: u32 }
 #[repr(C)]
@@ -309,11 +315,107 @@ pub trait KmsOps {
     fn dumb_map(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32>;
     /// RMFB (if `fb != 0`) then DESTROY_DUMB. Best effort.
     fn dumb_free(&mut self, fb: u32, handle: u32);
+    /// Point the hardware cursor at a [`CURSOR_SIZE`]-square ARGB dumb
+    /// buffer, or hide it (`None`).
+    fn cursor_image(&mut self, handle: Option<u32>) -> Result<(), i32>;
+    fn cursor_move(&mut self, x: i32, y: i32) -> Result<(), i32>;
+}
+
+/// The virtio-gpu cursor is always this size, and every display engine we
+/// drive supports it.
+pub const CURSOR_SIZE: u32 = 64;
+
+/// A rectangle inside the guest's frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Region { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+
+impl Region {
+    fn union(self, o: Region) -> Region {
+        if self.w == 0 || self.h == 0 { return o; }
+        if o.w == 0 || o.h == 0 { return self; }
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        let r = (self.x + self.w).max(o.x + o.w);
+        let b = (self.y + self.h).max(o.y + o.h);
+        Region { x, y, w: r - x, h: b - y }
+    }
+}
+
+/// The part of a cursor at (x, y) that is inside a w x h frame, as
+/// (cursor x, cursor y, frame region). Empty when it is off the edge.
+fn cursor_overlap(x: i32, y: i32, w: u32, h: u32) -> (usize, usize, Region) {
+    let size = i64::from(CURSOR_SIZE);
+    let span = |p: i32, max: u32| {
+        let (from, to) = (i64::from(p).max(0), (i64::from(p) + size).min(i64::from(max)));
+        ((from - i64::from(p)) as usize, from as u32, (to - from).max(0) as u32)
+    };
+    let ((cx, fx, fw), (cy, fy, fh)) = (span(x, w), span(y, h));
+    if fw == 0 || fh == 0 { return (0, 0, Region::default()); }
+    (cx, cy, Region { x: fx, y: fy, w: fw, h: fh })
+}
+
+/// `src` (premultiplied ARGB) over `dst`, one pixel.
+fn blend(dst: &mut [u8], src: &[u8]) {
+    let keep = 255 - u32::from(src[3]);
+    for i in 0..3 {
+        dst[i] = (u32::from(src[i]) + (u32::from(dst[i]) * keep + 127) / 255).min(255) as u8;
+    }
 }
 
 struct Entry { fb: u32, handle: u32, w: u32, h: u32 }
 
-struct DumbBuf { info: DumbInfo, fb: u32, mem: Box<dyn DumbMem> }
+struct DumbBuf {
+    info: DumbInfo,
+    fb: u32,
+    mem: Box<dyn DumbMem>,
+    /// What changed in the guest's frame since this buffer was last written.
+    stale: Region,
+    /// Pixels a drawn cursor covers in this buffer, to put back.
+    under: Option<(Region, Vec<u8>)>,
+}
+
+impl DumbBuf {
+    fn at(&self, x: u32, y: u32) -> usize { y as usize * self.info.pitch as usize + x as usize * 4 }
+
+    fn erase_cursor(&mut self) {
+        let Some((r, saved)) = self.under.take() else { return };
+        for (i, row) in saved.chunks_exact(r.w as usize * 4).enumerate() {
+            let at = self.at(r.x, r.y + i as u32);
+            self.mem.bytes()[at..at + row.len()].copy_from_slice(row);
+        }
+    }
+
+    /// Call only with no cursor in the buffer.
+    fn draw_cursor(&mut self, c: &Cursor, w: u32, h: u32) {
+        let (cx, cy, r) = cursor_overlap(c.x, c.y, w, h);
+        if r.w == 0 { return; }
+        let n = r.w as usize * 4;
+        let mut saved = Vec::with_capacity(n * r.h as usize);
+        for i in 0..r.h {
+            let at = self.at(r.x, r.y + i);
+            let row = &mut self.mem.bytes()[at..at + n];
+            saved.extend_from_slice(row);
+            let from = ((cy + i as usize) * CURSOR_SIZE as usize + cx) * 4;
+            for (d, s) in row.chunks_exact_mut(4).zip(c.argb[from..from + n].chunks_exact(4)) {
+                blend(d, s);
+            }
+        }
+        self.under = Some((r, saved));
+    }
+}
+
+/// The guest's pointer, for guests that hand it over separately from the
+/// frame. The display engine moves it when it can, which costs nothing;
+/// otherwise it is drawn into the buffers.
+#[derive(Default)]
+struct Cursor {
+    argb: Vec<u8>,
+    visible: bool,
+    x: i32,
+    y: i32,
+    hw: Option<(DumbInfo, Box<dyn DumbMem>)>,
+    /// The hardware refused: draw it from now on.
+    drawn: bool,
+}
 
 /// The KMS-copy tier's state: two dumb buffers at the guest's size/format.
 struct CopyState {
@@ -363,6 +465,7 @@ pub struct ZeroCopy<O: KmsOps> {
     /// The export flag that worked; later buffers start here.
     winner: Option<u32>,
     copy: Option<CopyState>,
+    cursor: Cursor,
     tier: Tier,
     log: Box<dyn Fn(&str)>,
 }
@@ -375,7 +478,7 @@ impl<O: KmsOps> ZeroCopy<O> {
     pub fn new(ops: O, log: Box<dyn Fn(&str)>) -> Self {
         ZeroCopy {
             ops, cache: HashMap::new(), failed: false, copy_failed: false, held: false,
-            last: None, winner: None, copy: None, tier: Tier::ZeroCopy(None), log,
+            last: None, winner: None, copy: None, cursor: Cursor::default(), tier: Tier::ZeroCopy(None), log,
         }
     }
     pub fn failed(&self) -> bool { self.failed }
@@ -396,9 +499,15 @@ impl<O: KmsOps> ZeroCopy<O> {
     /// /sys/hypervisor/guest_type).
     pub fn rule_out_zero_copy_if_pv(&mut self, guest_type: &str) {
         if guest_type.trim() == "PV" {
+            self.rule_out_zero_copy("a PV dom0 cannot export guest pages as dma-buf");
+        }
+    }
+
+    pub fn rule_out_zero_copy(&mut self, why: &str) {
+        if !self.failed {
             self.failed = true;
             self.tier = Tier::KmsCopy;
-            (self.log)("zero-copy ruled out: a PV dom0 cannot export guest pages as dma-buf");
+            (self.log)(&format!("zero-copy ruled out: {why}"));
         }
     }
 
@@ -561,7 +670,7 @@ impl<O: KmsOps> ZeroCopy<O> {
                 }
             };
             match self.ops.add_fb(info.handle, w, h, fourcc, info.pitch, 0) {
-                Ok(fb) => st.bufs.push(DumbBuf { info, fb, mem }),
+                Ok(fb) => st.bufs.push(DumbBuf { info, fb, mem, stale: Region { x: 0, y: 0, w, h }, under: None }),
                 Err(e) => {
                     drop(mem);
                     self.ops.dumb_free(0, info.handle);
@@ -575,6 +684,7 @@ impl<O: KmsOps> ZeroCopy<O> {
     }
 
     fn commit_copy(&mut self, i: usize) -> Result<(), (&'static str, i32)> {
+        let newly_held = !self.held;
         self.ensure_held()?;
         let (fb, w, h) = {
             let c = self.copy.as_ref().ok_or(("atomic-commit", libc::ENOENT))?;
@@ -583,6 +693,7 @@ impl<O: KmsOps> ZeroCopy<O> {
         let (mw, mh) = self.ops.mode_size();
         self.ops.show(fb, w, h, dst_rect(w, h, mw, mh)).map_err(|e| ("atomic-commit", e))?;
         if let Some(c) = &mut self.copy { c.shown = Some(i); }
+        if newly_held { self.show_hw_cursor(); }
         Ok(())
     }
 
@@ -591,9 +702,18 @@ impl<O: KmsOps> ZeroCopy<O> {
     /// hardware scaling as zero-copy. True = on the plane; false = use the CPU
     /// path (always false once this tier has failed).
     pub fn present_copy(&mut self, src: &[u8], src_stride: usize, w: u32, h: u32, fourcc: u32) -> bool {
+        self.present_region(src, src_stride, w, h, fourcc, Region { x: 0, y: 0, w, h }, true)
+    }
+
+    /// As [`Self::present_copy`], for a guest that says what it changed:
+    /// `src` is the whole frame, `dirty` the part that differs from the last
+    /// call. With `on_panel` false nothing is shown, but the change is kept,
+    /// because the guest will not send it again.
+    #[allow(clippy::too_many_arguments)] // a frame and what to do with it
+    pub fn present_region(&mut self, src: &[u8], src_stride: usize, w: u32, h: u32, fourcc: u32,
+                          dirty: Region, on_panel: bool) -> bool {
         if self.copy_failed { return false; }
         let Some(fmt) = drm_format_for(fourcc) else { return self.fail_copy("fourcc", libc::EINVAL) };
-        if let Err((s, e)) = self.ensure_held() { return self.fail_copy(s, e); }
         if self.copy.as_ref().is_some_and(|c| (c.w, c.h, c.fourcc) != (w, h, fmt)) {
             self.free_copy(); // guest changed mode: reallocate at the new size
         }
@@ -602,16 +722,116 @@ impl<O: KmsOps> ZeroCopy<O> {
             (self.log)(&format!("kms-copy: two {w}x{h} dumb buffers"));
         }
         let c = self.copy.as_mut().unwrap();
+        for b in &mut c.bufs { b.stale = b.stale.union(dirty); }
         let back = match c.shown { Some(i) => 1 - i, None => 0 };
         let b = &mut c.bufs[back];
-        let pitch = b.info.pitch as usize;
-        if copy_rows(b.mem.bytes(), pitch, src, src_stride, w as usize * 4, h as usize).is_err() {
+        b.erase_cursor();
+        let r = std::mem::take(&mut b.stale);
+        let (from, to, pitch) = (r.y as usize * src_stride + r.x as usize * 4, b.at(r.x, r.y), b.info.pitch as usize);
+        let copied = match (src.get(from..), b.mem.bytes().get_mut(to..)) {
+            (Some(src), Some(dst)) => copy_rows(dst, pitch, src, src_stride, r.w as usize * 4, r.h as usize),
+            _ => Err(()),
+        };
+        if copied.is_err() {
             return self.fail_copy("copy-rows", libc::EINVAL);
+        }
+        if self.cursor.drawn && self.cursor.visible { b.draw_cursor(&self.cursor, w, h); }
+        if !on_panel {
+            c.shown = Some(back);
+            return true;
         }
         match self.commit_copy(back) {
             Ok(()) => true,
             Err((s, e)) => self.fail_copy(s, e),
         }
+    }
+
+    /// The guest turned its screen off: show black until it draws again.
+    pub fn blank(&mut self) {
+        let Some(c) = &mut self.copy else { return };
+        for b in &mut c.bufs {
+            b.mem.bytes().fill(0);
+            b.under = None;
+            b.stale = Region { x: 0, y: 0, w: c.w, h: c.h };
+        }
+        if let (true, Some(i)) = (self.held, c.shown)
+            && let Err((s, e)) = self.commit_copy(i)
+        {
+            self.fail_copy(s, e);
+        }
+    }
+
+    // ------------------------------------------------------------- pointer
+
+    /// New pointer image: [`CURSOR_SIZE`] squared, premultiplied ARGB; or none.
+    pub fn set_cursor(&mut self, argb: Option<&[u8]>) {
+        let row = CURSOR_SIZE as usize * 4;
+        self.cursor.visible = argb.is_some_and(|a| a.len() == row * CURSOR_SIZE as usize);
+        if let (true, Some(a)) = (self.cursor.visible, argb) {
+            self.cursor.argb.clear();
+            self.cursor.argb.extend_from_slice(a);
+            if !self.cursor.drawn && self.cursor.hw.is_none() {
+                let made = self.ops.dumb_create(CURSOR_SIZE, CURSOR_SIZE)
+                    .and_then(|i| self.ops.dumb_map(&i).map(|m| (i, m)).inspect_err(|_| self.ops.dumb_free(0, i.handle)));
+                match made {
+                    Ok(hw) => self.cursor.hw = Some(hw),
+                    Err(e) => self.draw_cursor_from_now_on(e),
+                }
+            }
+            if let Some((info, mem)) = &mut self.cursor.hw {
+                let _ = copy_rows(mem.bytes(), info.pitch as usize, a, row, row, CURSOR_SIZE as usize);
+            }
+        }
+        if self.cursor.drawn { self.redraw_cursor() } else { self.show_hw_cursor() }
+    }
+
+    /// Top-left corner of the pointer image, in the guest's pixels.
+    pub fn move_cursor(&mut self, x: i32, y: i32) {
+        if (self.cursor.x, self.cursor.y) == (x, y) { return; }
+        (self.cursor.x, self.cursor.y) = (x, y);
+        if !self.cursor.visible { return; }
+        if self.cursor.drawn { return self.redraw_cursor(); }
+        if self.held && let Err(e) = self.place_hw_cursor() { self.draw_cursor_from_now_on(e); }
+    }
+
+    fn place_hw_cursor(&mut self) -> Result<(), i32> {
+        let Some((w, h)) = self.copy.as_ref().map(|c| (c.w, c.h)) else { return Ok(()) };
+        let (mw, mh) = self.ops.mode_size();
+        let (dx, dy, dw, _) = dst_rect(w, h, mw, mh);
+        let scale = (dw / w.max(1)).max(1) as i32;
+        self.ops.cursor_move(dx + self.cursor.x * scale, dy + self.cursor.y * scale)
+    }
+
+    /// Give the display engine the current image and position, if we hold it.
+    fn show_hw_cursor(&mut self) {
+        let Some(handle) = self.cursor.hw.as_ref().map(|h| h.0.handle) else { return };
+        if !self.held || self.cursor.drawn { return; }
+        let shown = self.place_hw_cursor()
+            .and_then(|()| self.ops.cursor_image(self.cursor.visible.then_some(handle)));
+        if let Err(e) = shown { self.draw_cursor_from_now_on(e); }
+    }
+
+    fn draw_cursor_from_now_on(&mut self, e: i32) {
+        (self.log)(&format!("no hardware cursor ({}); drawing it", strerr(e)));
+        self.cursor.drawn = true;
+        self.free_hw_cursor();
+        self.redraw_cursor();
+    }
+
+    fn free_hw_cursor(&mut self) {
+        if let Some((info, mem)) = self.cursor.hw.take() {
+            drop(mem);
+            self.ops.dumb_free(0, info.handle);
+        }
+    }
+
+    /// Repaint a drawn pointer in the buffer that is on the panel.
+    fn redraw_cursor(&mut self) {
+        let Some(c) = &mut self.copy else { return };
+        let Some(i) = c.shown else { return };
+        c.bufs[i].erase_cursor();
+        if self.cursor.visible { c.bufs[i].draw_cursor(&self.cursor, c.w, c.h); }
+        if self.held && let Err((s, e)) = self.commit_copy(i) { self.fail_copy(s, e); }
     }
 
     /// Drop the cached fb for a destroyed/detached dbuf.
@@ -622,7 +842,12 @@ impl<O: KmsOps> ZeroCopy<O> {
 
     /// Give the CRTC back (restore + drop master). Idempotent.
     pub fn release(&mut self) {
-        if self.held { self.ops.release(); self.held = false; }
+        if self.held {
+            // Or it would float over the console.
+            if self.cursor.hw.is_some() { let _ = self.ops.cursor_image(None); }
+            self.ops.release();
+            self.held = false;
+        }
     }
 }
 
@@ -632,10 +857,11 @@ impl<O: KmsOps> Drop for ZeroCopy<O> {
         let ents: Vec<Entry> = self.cache.drain().map(|(_, e)| e).collect();
         for e in ents { self.ops.remove_fb(e.fb, e.handle); }
         self.free_copy();
+        self.free_hw_cursor();
     }
 }
 
-/// The real thing: `ZeroCopy` over a probed i915 card.
+/// The real thing: `ZeroCopy` over a probed card.
 pub type KmsSink = ZeroCopy<DrmDevice>;
 
 impl KmsSink {
@@ -656,6 +882,30 @@ impl KmsSink {
         z.announce_tier();
         Ok(z)
     }
+}
+
+/// The connected panel's preferred size and EDID, from sysfs; the built-in
+/// one if there are several.
+pub fn panel_identity() -> Option<((u32, u32), Option<Vec<u8>>)> {
+    panel_identity_in(std::path::Path::new("/sys/class/drm"))
+}
+
+fn panel_identity_in(drm: &std::path::Path) -> Option<((u32, u32), Option<Vec<u8>>)> {
+    let mut found: Vec<_> = std::fs::read_dir(drm).ok()?
+        .filter_map(|e| {
+            let dir = e.ok()?.path();
+            if std::fs::read_to_string(dir.join("status")).ok()?.trim() != "connected" { return None; }
+            let modes = std::fs::read_to_string(dir.join("modes")).ok()?;
+            let (w, h) = modes.lines().next()?.split_once('x')?;
+            let h: String = h.chars().take_while(char::is_ascii_digit).collect(); // "1080i"
+            let size = (w.parse().ok()?, h.parse().ok()?);
+            let name = dir.file_name()?.to_string_lossy().into_owned();
+            let edid = std::fs::read(dir.join("edid")).ok().filter(|b| b.len() >= 128);
+            Some((!name.contains("eDP"), name, size, edid))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next().map(|(_, _, size, edid)| (size, edid))
 }
 
 // ------------------------------------------------------------------ real DRM
@@ -729,17 +979,17 @@ impl DrmDevice {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .filter(|n| n.strip_prefix("card").is_some_and(|d| d.parse::<u32>().is_ok()))
             .collect();
-        cards.sort();
-        let mut why = String::from("no /dev/dri/card*");
-        for c in cards {
+        // Intel first: on a machine with two GPUs dom0 shows on the
+        // integrated one. Any other driver with atomic modesetting will do.
+        cards.sort_by_cached_key(|c| {
             let drv = std::fs::read_link(format!("/sys/class/drm/{c}/device/driver"))
                 .ok()
                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_default();
-            if drv != "i915" && drv != "xe" {
-                why = format!("{c}: driver '{drv}' is not i915");
-                continue;
-            }
+            (drv != "i915" && drv != "xe", c.clone())
+        });
+        let mut why = String::from("no /dev/dri/card*");
+        for c in cards {
             match Self::probe_card(&c) {
                 Ok(d) => return Ok(d),
                 Err(e) => why = format!("{c}: {e}"),
@@ -930,7 +1180,11 @@ impl KmsOps for DrmDevice {
             flags: DRM_MODE_FB_MODIFIERS, ..Default::default() };
         f.handles[0] = handle; f.pitches[0] = stride; f.offsets[0] = offset;
         f.modifier[0] = DRM_FORMAT_MOD_LINEAR;
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f)?;
+        if dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f).is_err() {
+            // Simpler drivers take no modifiers; linear is all they have.
+            f.flags = 0;
+            dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f)?;
+        }
         Ok(f.fb_id)
     }
 
@@ -948,6 +1202,17 @@ impl KmsOps for DrmDevice {
         if fb != 0 { let mut id = fb; let _ = dioctl(raw, DRM_IOCTL_MODE_RMFB, &mut id); }
         let mut d = DestroyDumb { handle };
         let _ = dioctl(raw, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+    }
+
+    fn cursor_image(&mut self, handle: Option<u32>) -> Result<(), i32> {
+        let mut c = CursorCmd { flags: DRM_MODE_CURSOR_BO, crtc_id: self.crtc_id, ..Default::default() };
+        if let Some(h) = handle { (c.handle, c.width, c.height) = (h, CURSOR_SIZE, CURSOR_SIZE); }
+        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
+    }
+
+    fn cursor_move(&mut self, x: i32, y: i32) -> Result<(), i32> {
+        let mut c = CursorCmd { flags: DRM_MODE_CURSOR_MOVE, crtc_id: self.crtc_id, x, y, ..Default::default() };
+        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
     }
 
     fn show(&mut self, fb: u32, src_w: u32, src_h: u32, dst: (i32, i32, u32, u32)) -> Result<(), i32> {
@@ -1088,6 +1353,8 @@ mod tests {
         assert_eq!(size_of::<CreateDumb>(), 32);
         assert_eq!(size_of::<MapDumb>(), 16);
         assert_eq!(size_of::<DestroyDumb>(), 4);
+        assert_eq!(size_of::<CursorCmd>(), 28);
+        assert_eq!(DRM_IOCTL_MODE_CURSOR as u64, 0xc01c64a3);
         assert_eq!(DRM_IOCTL_MODE_ADDFB2 as u64, 0xc06864b8);
         assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES as u64, 0xc02064b9);
         assert_eq!(DRM_IOCTL_MODE_ATOMIC as u64, 0xc03864bc);
@@ -1181,6 +1448,14 @@ mod tests {
         }
         fn dumb_free(&mut self, fb: u32, handle: u32) {
             self.calls.borrow_mut().v.push(format!("dumbfree fb{fb} h{handle}"));
+        }
+        fn cursor_image(&mut self, handle: Option<u32>) -> Result<(), i32> {
+            self.calls.borrow_mut().v.push(format!("cursor{handle:?}"));
+            self.step("cursor")
+        }
+        fn cursor_move(&mut self, x: i32, y: i32) -> Result<(), i32> {
+            self.calls.borrow_mut().v.push(format!("at{x},{y}"));
+            Ok(())
         }
     }
 
@@ -1516,5 +1791,128 @@ mod tests {
         assert_eq!(r.logs.borrow().as_slice(), ["display tier: zero-copy (flags=untested)"]);
         assert_eq!(Tier::CpuScale.describe(), "display tier: cpu-scale");
         assert_eq!(Tier::KmsCopy.describe(), "display tier: kms-copy");
+    }
+
+    /// An 80x70 frame whose every pixel is `v`.
+    fn flat(v: u8) -> Vec<u8> { vec![v; 80 * 70 * 4] }
+    fn px(r: &Rig, buf: usize, x: usize, y: usize) -> u8 {
+        // Safety: nothing else touches the memory during the read.
+        unsafe { (&*r.mems.borrow()[buf].get())[(y * 80 + x) * 4] }
+    }
+    fn region(x: u32, y: u32, w: u32, h: u32) -> Region { Region { x, y, w, h } }
+
+    #[test]
+    fn a_region_reaches_both_buffers_and_nothing_else_is_copied() {
+        let mut r = copy_rig(None);
+        let show = |r: &mut Rig, v, d| assert!(r.z.present_region(&flat(v), 320, 80, 70, XR24, d, true));
+        show(&mut r, 1, region(0, 0, 80, 70)); // buffer 0: all of it
+        show(&mut r, 2, region(4, 4, 2, 2)); // buffer 1: never written, so all of it
+        assert_eq!((px(&r, 1, 0, 0), px(&r, 1, 4, 4)), (2, 2));
+        show(&mut r, 3, region(10, 10, 1, 1)); // buffer 0: this one and the last
+        assert_eq!((px(&r, 0, 10, 10), px(&r, 0, 4, 4)), (3, 3));
+        assert_eq!((px(&r, 0, 0, 0), px(&r, 0, 79, 69)), (1, 1));
+        show(&mut r, 4, region(0, 0, 1, 1)); // buffer 1: 10,10 from last time
+        assert_eq!((px(&r, 1, 0, 0), px(&r, 1, 10, 10), px(&r, 1, 40, 40)), (4, 4, 2));
+    }
+
+    #[test]
+    fn changes_made_while_the_panel_is_released_are_kept() {
+        let mut r = copy_rig(None);
+        assert!(r.z.present_region(&flat(1), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        r.z.release();
+        let shows = r.calls.borrow().v.iter().filter(|c| c.starts_with("show")).count();
+        assert!(r.z.present_region(&flat(9), 320, 80, 70, XR24, region(7, 7, 1, 1), false));
+        assert!(!r.z.holding());
+        assert_eq!(r.calls.borrow().v.iter().filter(|c| c.starts_with("show")).count(), shows);
+        assert!(r.z.has_last() && r.z.reshow());
+        assert_eq!(px(&r, 1, 7, 7), 9);
+        assert_eq!(r.calls.borrow().v.last().unwrap(), "atomic-commit");
+        assert_eq!(n(&r.calls, "show42"), 1, "the newer buffer is the one re-shown");
+    }
+
+    #[test]
+    fn a_region_outside_the_frame_fails_instead_of_panicking() {
+        let mut r = copy_rig(None);
+        assert!(r.z.present_region(&flat(1), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        assert!(!r.z.present_region(&flat(1), 320, 80, 70, XR24, region(0, 69, 80, 2), true));
+        assert!(r.z.copy_failed());
+    }
+
+    #[test]
+    fn the_hardware_cursor_moves_without_a_frame() {
+        let mut r = copy_rig(None);
+        r.z.set_cursor(Some(&[255; 64 * 64 * 4])); // before there is a panel
+        r.z.move_cursor(3, 4);
+        assert!(r.z.present_region(&flat(1), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        // 80x70 in 3840x2400 is scaled 34 times and centred.
+        assert_eq!(n(&r.calls, &format!("at{},{}", 560 + 3 * 34, 10 + 4 * 34)), 1);
+        assert_eq!(n(&r.calls, "cursorSome(100)"), 1);
+        let frames = n(&r.calls, "atomic-commit");
+        r.z.move_cursor(-5, 0);
+        assert_eq!(r.calls.borrow().v.last().unwrap(), &format!("at{},10", 560 - 5 * 34));
+        assert_eq!(n(&r.calls, "atomic-commit"), frames);
+        assert_eq!(px(&r, 1, 3, 4), 1, "nothing drawn into the frame");
+        r.z.release();
+        assert_eq!(n(&r.calls, "cursorNone"), 1, "it must not float over the console");
+    }
+
+    #[test]
+    fn without_hardware_the_cursor_is_drawn_and_leaves_no_trail() {
+        let mut r = copy_rig(Some("cursor"));
+        assert!(r.z.present_region(&flat(10), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        r.z.set_cursor(Some(&[255; 64 * 64 * 4]));
+        assert_eq!(count_logs(&r.logs, "no hardware cursor"), 1);
+        // The image buffer came second and is freed, so the frames are 0 and 2.
+        assert!(r.z.present_region(&flat(20), 320, 80, 70, XR24, region(70, 0, 1, 1), true));
+        let second = r.mems.borrow().len() - 2;
+        assert_eq!((px(&r, second, 0, 0), px(&r, second, 63, 63), px(&r, second, 64, 0)), (255, 255, 20));
+        r.z.move_cursor(-60, 66); // four pixels wide, four high
+        assert_eq!((px(&r, second, 0, 0), px(&r, second, 3, 66), px(&r, second, 4, 66)), (20, 255, 20));
+        assert!(r.z.present_region(&flat(30), 320, 80, 70, XR24, region(0, 0, 1, 1), true));
+        assert_eq!((px(&r, 0, 0, 0), px(&r, 0, 30, 30), px(&r, 0, 0, 69)), (30, 10, 255));
+        r.z.set_cursor(None);
+        assert_eq!(px(&r, 0, 0, 69), 10);
+        r.z.move_cursor(5000, -5000);
+    }
+
+    #[test]
+    fn the_built_in_panel_is_the_one_described() {
+        let d = std::env::temp_dir().join(format!("ra-panel-{}", std::process::id()));
+        for (c, status, modes, edid) in [
+            ("card0-DP-1", "connected", "1920x1080i\n", vec![]),
+            ("card1-eDP-1", "connected", "3840x2400\n1920x1200\n", vec![7u8; 256]),
+            ("card1-HDMI-A-1", "disconnected", "", vec![]),
+        ] {
+            let c = d.join(c);
+            std::fs::create_dir_all(&c).unwrap();
+            for (f, v) in [("status", status.as_bytes()), ("modes", modes.as_bytes()), ("edid", &edid)] {
+                std::fs::write(c.join(f), v).unwrap();
+            }
+        }
+        std::fs::create_dir_all(d.join("card0")).unwrap();
+        assert_eq!(panel_identity_in(&d), Some(((3840, 2400), Some(vec![7; 256]))));
+        std::fs::remove_dir_all(d.join("card1-eDP-1")).unwrap();
+        assert_eq!(panel_identity_in(&d), Some(((1920, 1080), None)));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(panel_identity_in(&d), None);
+    }
+
+    #[test]
+    fn half_transparent_pixels_are_mixed() {
+        let mut d = [100, 0, 255, 7];
+        blend(&mut d, &[64, 64, 64, 128]); // premultiplied
+        assert_eq!(d, [64 + 50, 64, 64 + 127, 7]);
+        blend(&mut d, &[0, 0, 0, 0]);
+        assert_eq!(d[0], 114);
+    }
+
+    #[test]
+    fn blank_clears_and_the_next_frame_is_whole() {
+        let mut r = copy_rig(None);
+        assert!(r.z.present_region(&flat(5), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        r.z.blank();
+        assert_eq!((px(&r, 0, 9, 9), px(&r, 1, 9, 9)), (0, 0));
+        assert!(r.z.present_region(&flat(6), 320, 80, 70, XR24, region(0, 0, 1, 1), true));
+        assert_eq!(px(&r, 1, 79, 69), 6);
     }
 }

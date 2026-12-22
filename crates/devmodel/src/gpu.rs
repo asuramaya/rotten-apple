@@ -46,7 +46,6 @@ const MAX_DIM: u32 = 16384;
 pub const CURSOR_SIZE: u32 = 64;
 
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
-pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -95,18 +94,23 @@ pub struct Frame<'a> {
     pub fourcc: u32,
 }
 
-pub trait Display: Send {
-    /// The mode to offer the guest.
-    fn size(&self) -> (u32, u32);
-    fn edid(&self) -> Option<Vec<u8>> {
-        None
-    }
+/// The monitor the guest is told it has.
+#[derive(Debug, Clone, Default)]
+pub struct Screen {
+    pub size: (u32, u32),
+    /// Its own description, from which the guest takes modes and pixel density.
+    pub edid: Option<Vec<u8>>,
+}
+
+/// Lives on the device thread; it does not have to be `Send`.
+pub trait Display {
     /// `dirty` changed since the last call. Returning paces the guest: it
     /// draws its next frame only after this does.
     fn show(&mut self, frame: &Frame, dirty: Rect);
     fn blank(&mut self) {}
     /// 64x64 premultiplied ARGB, or none to hide it.
-    fn cursor(&mut self, _argb: Option<&[u8]>, _hot: (u32, u32)) {}
+    fn cursor(&mut self, _argb: Option<&[u8]>) {}
+    /// Where its top-left corner is. (Linux sends that, not the hotspot.)
     fn move_cursor(&mut self, _x: i32, _y: i32) {}
     /// Called a few times a second whether or not the guest draws.
     fn tick(&mut self) {}
@@ -121,11 +125,25 @@ struct Resource {
 
 pub struct Gpu<D> {
     pub display: D,
+    screen: Screen,
     resources: HashMap<u32, Resource>,
     backed_pages: usize,
     scanout: Option<(u32, Rect)>,
     pub flushes: u64,
     pub pixels_copied: u64,
+}
+
+/// `struct virtio_gpu_config`: one screen, no 3D capabilities.
+pub fn config() -> [u8; CONFIG_LEN] {
+    let mut c = [0u8; CONFIG_LEN];
+    c[8] = 1;
+    c
+}
+
+impl Screen {
+    pub fn features(&self) -> u64 {
+        if self.edid.is_some() { VIRTIO_GPU_F_EDID } else { 0 }
+    }
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
@@ -138,26 +156,14 @@ fn le64(b: &[u8], at: usize) -> u64 {
 
 fn fourcc(virtio_format: u32) -> Option<u32> {
     match virtio_format {
-        1 | 2 => Some(DRM_FORMAT_XRGB8888),    // B8G8R8A8, B8G8R8X8
-        67 | 134 => Some(DRM_FORMAT_XBGR8888), // R8G8B8A8, R8G8B8X8
+        1 | 2 => Some(DRM_FORMAT_XRGB8888), // B8G8R8A8, B8G8R8X8: all Linux uses
         _ => None,
     }
 }
 
 impl<D: Display> Gpu<D> {
-    pub fn new(display: D) -> Self {
-        Gpu { display, resources: HashMap::new(), backed_pages: 0, scanout: None, flushes: 0, pixels_copied: 0 }
-    }
-
-    pub fn features(&self) -> u64 {
-        if self.display.edid().is_some() { VIRTIO_GPU_F_EDID } else { 0 }
-    }
-
-    /// `struct virtio_gpu_config`: one screen, no 3D capabilities.
-    pub fn config() -> [u8; CONFIG_LEN] {
-        let mut c = [0u8; CONFIG_LEN];
-        c[8] = 1;
-        c
+    pub fn new(screen: Screen, display: D) -> Self {
+        Gpu { display, screen, resources: HashMap::new(), backed_pages: 0, scanout: None, flushes: 0, pixels_copied: 0 }
     }
 
     /// The driver reset the device: forget everything it told us.
@@ -167,7 +173,7 @@ impl<D: Display> Gpu<D> {
         if self.scanout.take().is_some() {
             self.display.blank();
         }
-        self.display.cursor(None, (0, 0));
+        self.display.cursor(None);
     }
 
     /// Answer one control request.
@@ -187,7 +193,7 @@ impl<D: Display> Gpu<D> {
         let need = |n: usize| if b.len() < n { Err(ERR_INVALID_PARAMETER) } else { Ok(()) };
         match cmd {
             GET_DISPLAY_INFO => {
-                let (w, h) = self.display.size();
+                let (w, h) = self.screen.size;
                 out.resize(MAX_SCANOUTS * 24, 0);
                 out[8..12].copy_from_slice(&w.to_le_bytes());
                 out[12..16].copy_from_slice(&h.to_le_bytes());
@@ -199,7 +205,7 @@ impl<D: Display> Gpu<D> {
                 if le32(b, 0) != 0 {
                     return Err(ERR_INVALID_SCANOUT);
                 }
-                let mut edid = self.display.edid().ok_or(ERR_UNSPEC)?;
+                let mut edid = self.screen.edid.clone().ok_or(ERR_UNSPEC)?;
                 edid.truncate(1024);
                 out.extend((edid.len() as u32).to_le_bytes());
                 out.extend([0; 4]);
@@ -342,13 +348,12 @@ impl<D: Display> Gpu<D> {
         match le32(req, 0) {
             UPDATE_CURSOR => {
                 let id = le32(b, 16);
-                let hot = (le32(b, 20), le32(b, 24));
                 let len = (CURSOR_SIZE * CURSOR_SIZE * 4) as usize;
                 let image = self.resources.get(&id)
                     .filter(|r| (r.w, r.h) == (CURSOR_SIZE, CURSOR_SIZE))
                     .and_then(|r| r.backing.as_ref())
                     .filter(|p| p.len() >= len);
-                self.display.cursor(image.map(|p| &p.pixels()[..len]), hot);
+                self.display.cursor(image.map(|p| &p.pixels()[..len]));
             }
             MOVE_CURSOR => {}
             _ => return,
@@ -380,18 +385,15 @@ mod tests {
         blanks: u32,
         cursor: Option<Option<u8>>,
         at: (i32, i32),
-        edid: Option<Vec<u8>>,
     }
 
     impl Display for Spy {
-        fn size(&self) -> (u32, u32) { (3840, 2400) }
-        fn edid(&self) -> Option<Vec<u8>> { self.edid.clone() }
         fn show(&mut self, f: &Frame, d: Rect) {
             let at = d.y as usize * f.stride + d.x as usize * 4;
             self.shown.push((d, f.width, f.height, f.pixels[at]));
         }
         fn blank(&mut self) { self.blanks += 1; }
-        fn cursor(&mut self, i: Option<&[u8]>, _: (u32, u32)) { self.cursor = Some(i.map(|p| p[0])); }
+        fn cursor(&mut self, i: Option<&[u8]>) { self.cursor = Some(i.map(|p| p[0])); }
         fn move_cursor(&mut self, x: i32, y: i32) { self.at = (x, y); }
     }
 
@@ -400,6 +402,10 @@ mod tests {
         v[..4].copy_from_slice(&ty.to_le_bytes());
         for w in words { v.extend(w.to_le_bytes()); }
         v
+    }
+
+    fn gpu() -> Gpu<Spy> {
+        Gpu::new(Screen { size: (3840, 2400), edid: None }, Spy::default())
     }
 
     fn code(r: Vec<u8>) -> u32 { le32(&r, 0) }
@@ -414,7 +420,7 @@ mod tests {
     /// A 64x32 picture (8 KiB) at guest page 4, on screen.
     fn on_screen() -> (std::rc::Rc<FakeMem>, Gpu<Spy>) {
         let m = FakeMem::new(64);
-        let mut g = Gpu::new(Spy::default());
+        let mut g = gpu();
         assert_eq!(code(g.control(&*m, &cmd(RESOURCE_CREATE_2D, &[7, 2, 64, 32]))), OK_NODATA);
         assert_eq!(code(g.control(&*m, &attach(7, &[(0x4000, 4096), (0x5000, 4096)]))), OK_NODATA);
         assert_eq!(code(g.control(&*m, &cmd(SET_SCANOUT, &[0, 0, 64, 32, 0, 7]))), OK_NODATA);
@@ -443,7 +449,7 @@ mod tests {
     #[test]
     fn a_fence_comes_back_and_display_info_names_the_panel() {
         let m = FakeMem::new(4);
-        let mut g = Gpu::new(Spy::default());
+        let mut g = gpu();
         let mut c = cmd(GET_DISPLAY_INFO, &[]);
         c[4] = 1;
         c[8] = 42;
@@ -451,11 +457,11 @@ mod tests {
         assert_eq!((r.len(), le32(&r, 0), r[4], r[8]), (24 + 384, OK_DISPLAY_INFO, 1, 42));
         assert_eq!((le32(&r, 32), le32(&r, 36), le32(&r, 40)), (3840, 2400, 1));
         assert_eq!(code(g.control(&*m, &cmd(GET_EDID, &[0, 0]))), ERR_UNSPEC);
-        assert_eq!(g.features(), 0);
-        g.display.edid = Some(vec![9; 128]);
+        assert_eq!(g.screen.features(), 0);
+        g.screen.edid = Some(vec![9; 128]);
         let r = g.control(&*m, &cmd(GET_EDID, &[0, 0]));
         assert_eq!((r.len(), le32(&r, 24), r[32], r[32 + 128]), (24 + 8 + 1024, 128, 9, 0));
-        assert_eq!(g.features(), VIRTIO_GPU_F_EDID);
+        assert_eq!(g.screen.features(), VIRTIO_GPU_F_EDID);
     }
 
     #[test]
@@ -495,7 +501,7 @@ mod tests {
     #[test]
     fn a_short_backing_is_never_read_past() {
         let m = FakeMem::new(64);
-        let mut g = Gpu::new(Spy::default());
+        let mut g = gpu();
         g.control(&*m, &cmd(RESOURCE_CREATE_2D, &[7, 2, 64, 32]));
         g.control(&*m, &attach(7, &[(0x4000, 4096)]));
         g.control(&*m, &cmd(SET_SCANOUT, &[0, 0, 64, 32, 0, 7]));

@@ -898,6 +898,7 @@ dependencies = [
  "rotten-apple-bootstrapper",
  "rotten-apple-cockpit",
  "rotten-apple-detect",
+ "rotten-apple-devmodel",
  "rotten-apple-dom0-memd",
  "rotten-apple-fabric",
  "rotten-apple-images",

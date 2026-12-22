@@ -1027,6 +1027,34 @@ impl PanelSink {
         self.kms_live() || self.kms_copy_live()
     }
 
+    /// For a guest that says what it changed (virtio-gpu): `src` is its whole
+    /// frame, `dirty` the part to update.
+    pub fn present_region(&mut self, src: &[u8], stride: usize, w: u32, h: u32, fourcc: u32, dirty: crate::kms::Region) {
+        // Zero-copy needs grant references, which this guest has none of.
+        if let Some(k) = &mut self.kms { k.rule_out_zero_copy("this guest's frames come from its own memory"); }
+        if self.kms_copy_live() {
+            let on_panel = self.kms_gate();
+            if self.kms.as_mut().is_some_and(|k| k.present_region(src, stride, w, h, fourcc, dirty, on_panel)) {
+                return;
+            }
+        }
+        // As in `present`: the last tier takes whole frames.
+        if let Some(k) = &mut self.kms { k.release(); }
+        self.fbdev.present(src, stride, w, h);
+    }
+
+    pub fn blank(&mut self) {
+        if let Some(k) = &mut self.kms { k.blank(); }
+    }
+
+    pub fn set_cursor(&mut self, argb: Option<&[u8]>) {
+        if let Some(k) = &mut self.kms { k.set_cursor(argb); }
+    }
+
+    pub fn move_cursor(&mut self, x: i32, y: i32) {
+        if let Some(k) = &mut self.kms { k.move_cursor(x, y); }
+    }
+
     fn wanted(&self) -> bool {
         self.fbdev.want.load(std::sync::atomic::Ordering::Relaxed)
     }

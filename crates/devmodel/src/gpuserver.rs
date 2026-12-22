@@ -13,7 +13,7 @@
 //!   the worker as in [`crate::probe`], so that the pid our supervisor started
 //!   is the one doing the work and receiving its signals.
 
-use crate::gpu::{Display, Gpu};
+use crate::gpu::{self, Display, Gpu, Screen};
 use crate::guestmem::{GuestMem, Region, PAGE};
 use crate::ioreq::{self, DecodedIoreq, IoreqType};
 use crate::pciconfig::{self, MsixOutcome, PciFunction};
@@ -24,7 +24,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONTROL_QUEUE: usize = 0;
 const CURSOR_QUEUE: usize = 1;
@@ -386,15 +386,16 @@ pub fn attach(domid: u32, log: &mut dyn FnMut(&str)) -> Result<Attached, String>
 }
 
 impl Attached {
-    /// Serve until `quit`. The guest's vCPUs depend on this running.
-    pub fn run<D: Display + 'static>(
+    /// Serve until `quit` or the guest is gone. Its vCPUs depend on this
+    /// running. `display` is made on the thread that will use it.
+    pub fn run<D: Display>(
         self,
-        display: D,
+        screen: Screen,
+        display: impl FnOnce() -> Result<D, String> + Send + 'static,
         quit: impl Fn() -> bool,
         log: impl Fn(&str) + Clone + Send + 'static,
     ) -> Result<(), String> {
-        let gpu = Gpu::new(display);
-        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, gpu.features(), &Gpu::<D>::config())));
+        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, screen.features(), &gpu::config())));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut regs = Registers {
             bridge: pciconfig::host_bridge_function(),
@@ -406,17 +407,27 @@ impl Attached {
         let (mem, injector) = (ForeignMem::open(self.domid)?, Injector::open(self.domid)?);
         let device = {
             let log = log.clone();
-            std::thread::spawn(move || device_thread(gpu, mem, injector, function, rx, log))
+            std::thread::spawn(move || {
+                let display = display()?;
+                device_thread(Gpu::new(screen, display), mem, injector, function, rx, log);
+                Ok::<(), String>(())
+            })
         };
         let mut latch = 0u32;
         // Every access is offered to the log; only trouble is worth keeping.
         let mut trouble = |l: &str| if l.starts_with("ANOMALY") || l.starts_with("PANIC") { log(l) };
+        let mut checked = Instant::now();
         let result = loop {
-            if quit() {
+            if quit() || device.is_finished() {
                 break Ok(());
             }
-            if device.is_finished() {
-                break Err("the gpu device thread died".into());
+            // Holding a dead guest's memory would keep it from going away.
+            if checked.elapsed() > Duration::from_millis(500) {
+                checked = Instant::now();
+                if !self.handles.is_alive(self.domid) {
+                    log("gpu: the guest is gone");
+                    break Ok(());
+                }
             }
             let port = match self.handles.next_event(500) {
                 Ok(Some(p)) => p,
@@ -432,7 +443,9 @@ impl Attached {
             }
         };
         drop(regs); // ends the device thread, which gives the panel back
-        let _ = device.join();
-        result
+        match device.join() {
+            Ok(r) => result.and(r),
+            Err(_) => Err("the gpu device thread panicked".into()),
+        }
     }
 }

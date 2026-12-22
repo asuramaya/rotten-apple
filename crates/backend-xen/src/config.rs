@@ -268,7 +268,7 @@ impl DomainConfigPlan {
                 BackendError::insufficient_resources(
                     "[boot] mode = \"direct\" requires `kernel = \"<dom0 path>\"`"))?;
             (None, Some(k.to_string()),
-             profile.boot.initrd.clone(), profile.boot.cmdline.clone())
+             profile.boot.initrd.clone(), guest_cmdline(profile))
         } else {
             let bl = match mode {
                 XenDomainMode::Hvm => None,
@@ -635,6 +635,17 @@ fn default_bridge_name_from(sys_class_net: &std::path::Path) -> String {
     names.into_iter().next().unwrap_or_else(|| "xenbr0".into())
 }
 
+/// A PVH guest has no ACPI host bridge, and with ACPI routing on Linux then
+/// never scans its PCI bus. `pci=noacpi` makes it look for itself, which is
+/// how it finds our virtio-gpu (nested Xen 4.20, 2026-12-22).
+fn guest_cmdline(profile: &Profile) -> Option<String> {
+    let given = profile.boot.cmdline.clone();
+    if profile.gpu.mode != "virtio" {
+        return given;
+    }
+    Some(format!("{} pci=noacpi", given.unwrap_or_default()).trim_start().to_string())
+}
+
 fn pick_display_plan(profile: &Profile, mode: XenDomainMode) -> DisplayPlan {
     match profile.gpu.mode.as_str() {
         // A visible, non-passthrough debug surface. ThinDom0 recovery uses a
@@ -652,6 +663,7 @@ fn pick_display_plan(profile: &Profile, mode: XenDomainMode) -> DisplayPlan {
             XenDomainMode::Pv | XenDomainMode::Pvh => DisplayPlan::PvDisplif,
             XenDomainMode::Hvm => DisplayPlan::None,
         },
+        // "virtio" too: the presenter attaches that one, not libxl.
         _ => DisplayPlan::None,
     }
 }
@@ -1264,6 +1276,17 @@ mod tests {
             [tpm]
             mode = "none"
         "#)
+    }
+
+    #[test]
+    fn a_virtio_gpu_guest_is_told_to_scan_its_pci_bus() {
+        let mut p = direct_boot_profile();
+        let plain = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap().cmdline.unwrap();
+        assert!(!plain.contains("pci="));
+        p.gpu.mode = "virtio".into();
+        let plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert_eq!(plan.cmdline.unwrap(), format!("{plain} pci=noacpi"));
+        assert!(matches!(plan.display, DisplayPlan::None), "libxl must not add a display of its own");
     }
 
     #[test]

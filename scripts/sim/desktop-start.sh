@@ -10,14 +10,21 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
+#   --virtio      give the guest our virtio-gpu instead of vdispl, compare a
+#                 screenshot of dom0's panel with what the guest drew, then
+#                 kill the presenter: the guest must keep running
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1
-if [[ "${1:-}" == --installed ]]; then overlay=0; shift; fi
+overlay=1 virtio=0
+while :; do case "${1:-}" in
+    --installed) overlay=0; shift ;;
+    --virtio) virtio=1; shift ;;
+    *) break ;;
+esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
 ESP="${RA_SIM_ESP:-/boot/efi/EFI/xen}"
 KVER="${RA_SIM_KVER:-$(file -b "$ESP/vmlinuz" | sed -n 's/.*version \([^ ]*\).*/\1/p')}"
@@ -26,19 +33,24 @@ GBIN="${RA_SIM_BIN:-$REPO/target/release/rotten-apple}"
 wiggle=
 # Only our own helpers: the mouse loop and a software TPM a failed step left.
 trap 'kill $wiggle $(cat "$W/tpm.pid" 2>/dev/null) 2>/dev/null || true' EXIT
-rm -rf groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
+rm -rf shot-*.ppm groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
 
 # --- the guest: busybox + the two frontends, reporting on hvc0.
 mkdir -p groot/{bin,proc,sys,dev,mods}
 cp /usr/bin/busybox groot/bin/
 n=0
-for m in xen_kbdfront drm_xen_front nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
+gpu=drm_xen_front; [[ $virtio -eq 1 ]] && gpu=virtio_gpu
+for m in xen_kbdfront $gpu nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
   | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
     n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
 done
 mkdir -p groot/usr/local/bin; cp "$GBIN" groot/usr/local/bin/rotten-apple
 ldd "$GBIN" | grep -oE '/[^ ]+' | sort -u | while read -r l; do
     mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
+if [[ $virtio -eq 1 ]]; then
+    head -c 40M /dev/urandom > groot/picture
+    cc -static -O1 -o groot/bin/cursor "$REPO/scripts/sim/cursor.c"
+fi
 cat > groot/init <<'G'
 #!/bin/busybox sh
 B=/bin/busybox
@@ -77,7 +89,25 @@ while [ $i -lt 40 ] && [ -z "$ev" ]; do
   i=$((i+1)); $B sleep 0.5
 done
 n=$($B timeout 30 $B dd if=/dev/input/$ev bs=24 count=4 2>/dev/null | $B wc -c)
+if [ -e /picture ]; then
+  $B dmesg | $B grep -E '\[drm\] features|virtio_gpu' | $B sed 's/^/SIMGUEST DMESG /'
+  echo 0 > /sys/class/graphics/fbcon/cursor_blink; echo hello > /dev/tty1; $B sleep 1
+  read stride < /sys/class/graphics/fb0/stride; IFS=, read w h < /sys/class/graphics/fb0/virtual_size
+  $B dd if=/picture of=/dev/fb0 bs=$stride count=$h 2>/dev/null
+  # A raw write is flushed only with the console's next output.
+  echo again > /dev/tty1; $B sleep 3
+  echo "SIMGUEST PICTURE ${w}x$h stride=$stride"
+  /bin/cursor 2>&1
+fi
 echo "SIMGUEST MOUSE dev=$ev bytes=$n"
+if [ -e /picture ]; then
+  # dom0 now kills the presenter. Reads of a device nobody serves give ff;
+  # if they were left unanswered, this CPU would never get past one.
+  gpu=/sys/bus/pci/devices/0000:00:01.0/config; i=0
+  until [ "$($B dd if=$gpu bs=2 count=1 2>/dev/null | $B od -An -tx1 | $B tr -d ' ')" = ffff ] || [ $i -ge 60 ]; do
+    i=$((i+1)); $B sleep 0.5; done
+  [ $i -lt 60 ] && echo "SIMGUEST outlived its screen"
+fi
 while :; do $B sleep 60; done
 G
 chmod 755 groot/init
@@ -121,6 +151,7 @@ mmd -i espfs.img ::EFI ::EFI/xen ::rotten-apple ::rotten-apple/guest-unlock
 mcopy -i espfs.img blob/install.pub blob/install.priv ::rotten-apple/guest-unlock/
 echo marker | mcopy -i espfs.img - ::EFI/xen/xen.efi
 mcopy -i espfs.img state.img guest-esp.img outbox.img ::rotten-apple/
+[[ $virtio -eq 1 ]] && echo on | mcopy -i espfs.img - ::rotten-apple/virtio-gpu
 dd if=espfs.img of=esp.img bs=1M seek=1 conv=notrunc status=none
 truncate -s 64M root.img bootp.img
 
@@ -136,12 +167,30 @@ modprobe -S "$KVER" --show-depends bochs | awk '$1=="insmod"{print $2}' | {
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
 printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; done\nexec /init.image\n' > ov/init
+if [[ $virtio -eq 1 ]]; then
+    cat > ov/init.kill <<'K'
+#!/bin/busybox sh
+L=/var/lib/rotten-apple/log B=/bin/busybox PATH=/usr/bin:/bin
+until $B grep -q 'SIMGUEST MOUSE' $L/console/* 2>/dev/null; do $B sleep 1; done
+$B sleep 4
+p=$(pgrep -o -f 'rotten-apple presenter')
+echo "sim: killing presenter $p of: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
+$B kill -9 $p; $B sleep 5
+echo "sim: left: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
+while :; do $B sync; $B sleep 3; done
+K
+    chmod 755 ov/init.kill
+    sed -i 's|^exec |/init.kill </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
+fi
 chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
 # Wiggle dom0's mouse for the whole run.
 rm -f mon.sock
-(while sleep 0.5; do echo "mouse_move 7 5" | socat - UNIX-CONNECT:mon.sock; done >/dev/null 2>&1) & wiggle=$!
+(i=0; while sleep 0.5; do
+    i=$((i+1))
+    { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; } | socat - UNIX-CONNECT:mon.sock || true
+done >/dev/null 2>&1) & wiggle=$!
 timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
     -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 console=com1,vga com1=115200,8n1" \
@@ -165,7 +214,17 @@ check() { if grep -aqE "$2" "${@:3}" 2>/dev/null; then echo "DESKTOP-VERIFY: PAS
 check "guest reached userspace"             'SIMGUEST up'              logs/guest.log
 check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
 check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log
-check "display connected in the presenter"  'CONNECTED — 1 connector'  logs/log/presenter.log
+if [[ $virtio -eq 0 ]]; then
+    check "display connected in the presenter"  'CONNECTED — 1 connector'  logs/log/presenter.log
+else
+    check "the guest found our virtio-gpu"      'SIMGUEST DMESG .*features:' logs/guest.log
+    python3 "$REPO/scripts/sim/compare-shot.py" groot/picture $(ls -t shot-*.ppm) > logs/shot.log 2>&1 || true
+    check "dom0's panel shows the guest's picture" '^MATCH' logs/shot.log; cat logs/shot.log
+    check "and its pointer, with no trail"      '^POINTER'                logs/shot.log; rm -f shot-*.ppm
+    check "the guest outlives a killed presenter" 'SIMGUEST outlived its screen' logs/guest.log
+    check "a presenter was there to kill"       'sim: killing presenter [0-9]+' logs/log/sim-kill.log
+    check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log
+fi
 check "a peer without the token gets nothing" 'stranger got 0 bytes'    logs/guest.log
 check "the presenter refused that peer"      'evclone: refused 10.42'  logs/log/presenter.log
 check "the guest's own client is accepted"   'evclone: client .* connected' logs/log/presenter.log

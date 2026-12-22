@@ -17,6 +17,7 @@ mod input_clone;
 mod key_bridge;
 mod submit;
 mod usbip_yubikey;
+mod virtio_screen;
 
 use rotten_apple_backend::HypervisorBackend;
 use rotten_apple_backend_xen::XenBackend;
@@ -85,6 +86,10 @@ enum Commands {
         /// letting the presenter own the screen.
         #[arg(long)]
         capture: Option<PathBuf>,
+        /// Give the guest a virtio-gpu instead of serving vdispl. Only for a
+        /// guest that is still paused: it looks for PCI devices once, at boot.
+        #[arg(long, conflicts_with = "capture")]
+        virtio_gpu: bool,
     },
 
     /// TPM-sealed key delivery so a guest's LUKS disk unlocks without a
@@ -763,7 +768,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Presenter { domid, devid, vt, capture, no_input } => {
+        Commands::Presenter { domid, devid, vt, capture, no_input, virtio_gpu } => {
             match &capture {
                 Some(d) => println!(
                     "==> presenter backend for domid {domid} devid {devid} \
@@ -807,6 +812,15 @@ fn main() -> ExitCode {
                 libc::signal(libc::SIGTERM, h);
                 libc::signal(libc::SIGUSR1, retake as *const () as usize);
             }
+            // Before the first thread, because it forks. It takes nothing:
+            // the panel is only opened once the hatch below is armed.
+            let virtio = match virtio_gpu.then(|| virtio_screen::prepare(domid)).transpose() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("presenter: virtio-gpu: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             // ARM THE ESCAPE HATCH FIRST — unconditionally, before anything
             // can take the panel (ruling 1b3c4cfa). Trap incident #2 cost a
             // power cycle because the watcher was spawned ONLY when input
@@ -870,6 +884,15 @@ fn main() -> ExitCode {
             }
             // (No else-branch: the watcher is armed unconditionally above.
             // That coupling is exactly what trapped the operator.)
+            if let Some(v) = virtio {
+                return match virtio_screen::serve(v, vt, escape_armed, want, quit) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("presenter: virtio-gpu: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             let quit_check = quit.clone();
             let log = |line: &str| println!("    [presenter] {line}");
             let outcome = match capture {

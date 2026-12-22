@@ -1899,7 +1899,7 @@ fn dispatch_daemon(
 ) {
     let entry = match &cmd {
         Cmd::Refresh | Cmd::Shutdown => return,
-        Cmd::LaunchDesktop { domid } => launch_desktop(*domid),
+        Cmd::LaunchDesktop { domid } => launch_desktop(*domid, false),
         Cmd::PromoteXenDefault => promote_xen_default(),
         // CreateInstance is two operations: (1) write the overlay +
         // manifest locally via the instances crate, (2) tell the daemon
@@ -2224,7 +2224,10 @@ fn panel_connector_mode() -> (u32, u32) {
 /// `[D]` matched "a presenter" on process name alone and just re-took the
 /// panel — the same stale process, forever waiting on domid 1's frontend
 /// ring. Matching on domid (via `/proc/<pid>/cmdline`) is what catches that.
-fn launch_desktop(domid: u32) -> EventEntry {
+///
+/// `virtio` gives the guest a virtio-gpu instead of a vdispl. Only a guest
+/// that has not started can be given one; if that fails, it gets a vdispl.
+fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
     use std::process::Command;
 
     let name = format!("{domid}");
@@ -2268,7 +2271,8 @@ fn launch_desktop(domid: u32) -> EventEntry {
     let spawned = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "setsid /usr/local/bin/rotten-apple presenter {domid} >> {log} 2>&1 < /dev/null &"
+            "setsid /usr/local/bin/rotten-apple presenter {domid}{} >> {log} 2>&1 < /dev/null &",
+            if virtio { " --virtio-gpu" } else { "" }
         ))
         .status();
     if let Err(e) = spawned {
@@ -2304,6 +2308,14 @@ fn launch_desktop(domid: u32) -> EventEntry {
              presenter fault, not guest). See {log}"));
     }
 
+    if virtio && !wait_for_virtio_gpu(domid, || presenter_serving(presenter_pattern, &name)) {
+        eprintln!("desktop: no virtio-gpu for domid {domid}, using vdispl. See {log}");
+        // The restart below replaces whatever is left of that presenter.
+        let _ = Command::new("pkill").args(["-TERM", "-f", presenter_pattern]).status();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        return launch_desktop(domid, false);
+    }
+
     // Devices AFTER the presenter: `xl vdispl-attach` waits for a backend to
     // answer, and the presenter is that backend. Attaching first burned the
     // full 10 s timeout on every desktop start (sim: 10.02 s, now 0.05 s).
@@ -2314,7 +2326,7 @@ fn launch_desktop(domid: u32) -> EventEntry {
         ("vkbd", ["vkb-attach", &name, "backend-type=linux", "unique-id=ra-input"].as_slice()),
         ("vdispl", ["vdispl-attach", &name, &connectors].as_slice()),
     ] {
-        if has_dev(kind) { continue; }
+        if has_dev(kind) || (virtio && kind == "vdispl") { continue; }
         let t0 = Instant::now();
         let out = Command::new("xl").args(args).output();
         let why = match &out {
@@ -2340,6 +2352,34 @@ fn launch_desktop(domid: u32) -> EventEntry {
     EventEntry::success(&format!(
         "desktop: presenter running for domid {domid}; \
          Super+Shift+Esc returns to the cockpit"))
+}
+
+/// Written by the presenter, under the guest's xenstore directory, once the
+/// device is registered and the guest may start.
+pub const VIRTIO_GPU_READY_NODE: &str = "data/rotten-apple/virtio-gpu";
+
+/// Creating this file on the boot partition turns virtio-gpu on for the guest
+/// on the panel. A file, because a lift rewrites the guest's manifest.
+const VIRTIO_GPU_SWITCH: &str = "/esp/rotten-apple/virtio-gpu";
+
+fn wait_for_virtio_gpu(domid: u32, alive: impl Fn() -> bool) -> bool {
+    let node = format!("/local/domain/{domid}/{VIRTIO_GPU_READY_NODE}");
+    for _ in 0..50 {
+        let out = std::process::Command::new("xenstore-read").arg(&node).output();
+        if out.is_ok_and(|o| o.status.success()) { return true; }
+        if !alive() { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Apply the switch. A guest with a GPU of its own keeps it.
+fn choose_gpu(profile: &mut Profile, switched_on: bool) {
+    if switched_on && profile.autostart.present_on_panel && profile.boot.mode == "direct"
+        && profile.gpu.mode == "none"
+    {
+        profile.gpu.mode = "virtio".into();
+    }
 }
 
 /// PIDs of presenter processes, by the pattern used throughout this file.
@@ -2595,7 +2635,8 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
             match Profile::load(&path) {
                 Err(e) => EventEntry::error(
                     &format!("load {}: {e}", path.display())),
-                Ok(p) => {
+                Ok(mut p) => {
+                    choose_gpu(&mut p, std::path::Path::new(VIRTIO_GPU_SWITCH).exists());
                     // Breadcrumbs to stderr (→ cockpit-stderr.log), not the
                     // TUI event log: a create that OOMs dom0 mid-flight
                     // takes the TUI with it, and the last breadcrumb on the
@@ -2617,7 +2658,8 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                             if p.autostart.present_on_panel
                                 && let Some(domid) = handle_to_domid(&h)
                             {
-                                let _ = msg_tx.send(Msg::Event(launch_desktop(domid)));
+                                let _ = msg_tx.send(Msg::Event(launch_desktop(
+                                    domid, p.gpu.mode == "virtio")));
                             }
                             // libxl creates domains PAUSED; a manifest that
                             // said autostart meant "running", not "frozen
@@ -2636,7 +2678,7 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                 }
             }
         }
-        Cmd::LaunchDesktop { domid } => launch_desktop(domid),
+        Cmd::LaunchDesktop { domid } => launch_desktop(domid, false),
         Cmd::PromoteXenDefault => promote_xen_default(),
         // The engine lives in orchestratord; in direct/libxl mode there
         // is no engine to talk to. Surface a clear toast instead of
@@ -6908,6 +6950,23 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
             mode = "none"
             [autostart]
         "#)).expect("profile")
+    }
+
+    #[test]
+    fn the_switch_gives_virtio_gpu_only_to_the_guest_on_the_panel() {
+        let chosen = |on: bool, panel: bool, boot: &str, gpu: &str| {
+            let mut p = profile_with_extra("");
+            p.autostart.present_on_panel = panel;
+            p.boot.mode = boot.into();
+            p.gpu.mode = gpu.into();
+            choose_gpu(&mut p, on);
+            p.gpu.mode
+        };
+        assert_eq!(chosen(true, true, "direct", "none"), "virtio");
+        assert_eq!(chosen(false, true, "direct", "none"), "none");
+        assert_eq!(chosen(true, false, "direct", "none"), "none");
+        assert_eq!(chosen(true, true, "bootloader", "none"), "none");
+        assert_eq!(chosen(true, true, "direct", "passthrough"), "passthrough");
     }
 
     #[test]

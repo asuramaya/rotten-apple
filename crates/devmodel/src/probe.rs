@@ -132,6 +132,16 @@ impl Handles {
         Ok(info.max_vcpu_id)
     }
 
+    /// Does the domain exist, and is it not being destroyed?
+    pub(crate) fn is_alive(&self, domid: u32) -> bool {
+        const DYING: u32 = 1; // XEN_DOMINF_dying
+        // SAFETY: a live handle and a valid out-pointer.
+        unsafe {
+            let mut info: sys::xc_domaininfo_t = std::mem::zeroed();
+            sys::xc_domain_getinfo_single(self.xch, domid, &mut info) == 0 && info.flags & DYING == 0
+        }
+    }
+
     /// Wait up to `timeout_ms` for an event channel; returns its port, already
     /// unmasked. None on a timeout or a signal.
     pub(crate) fn next_event(&self, timeout_ms: i32) -> Result<Option<sys::evtchn_port_t>, String> {

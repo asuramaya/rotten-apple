@@ -88,7 +88,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 
 /// Keeps a copy of the guest's screen in a file: raw XRGB, no header.
 struct FileDisplay {
-    size: (u32, u32),
     file: std::path::PathBuf,
     screen: Vec<u8>,
     shown: u64,
@@ -96,10 +95,6 @@ struct FileDisplay {
 }
 
 impl rotten_apple_devmodel::gpu::Display for FileDisplay {
-    fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
     fn show(&mut self, f: &rotten_apple_devmodel::gpu::Frame, d: rotten_apple_devmodel::gpu::Rect) {
         self.screen.resize(f.width as usize * f.height as usize * 4, 0);
         for y in d.y as usize..(d.y + d.h) as usize {
@@ -116,7 +111,7 @@ impl rotten_apple_devmodel::gpu::Display for FileDisplay {
         }
     }
 
-    fn cursor(&mut self, argb: Option<&[u8]>, _: (u32, u32)) {
+    fn cursor(&mut self, argb: Option<&[u8]>) {
         eprintln!("gpu: cursor {}", if argb.is_some() { "set" } else { "hidden" });
     }
 
@@ -131,8 +126,9 @@ impl rotten_apple_devmodel::gpu::Display for FileDisplay {
 fn serve_gpu(domid: u32, size: (u32, u32), file: std::path::PathBuf, max_seconds: u64) -> Result<(), String> {
     let attached = rotten_apple_devmodel::gpuserver::attach(domid, &mut |l| eprintln!("{l}"))?;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(max_seconds);
-    let display = FileDisplay { size, file, screen: Vec::new(), shown: 0, changed: false };
-    attached.run(display, || std::time::Instant::now() >= end, |l: &str| eprintln!("{l}"))
+    let screen = rotten_apple_devmodel::gpu::Screen { size, edid: None };
+    let display = move || Ok(FileDisplay { file, screen: Vec::new(), shown: 0, changed: false });
+    attached.run(screen, display, || std::time::Instant::now() >= end, |l: &str| eprintln!("{l}"))
 }
 
 fn main() -> std::process::ExitCode {

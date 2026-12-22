@@ -392,6 +392,16 @@ impl<O: KmsOps> ZeroCopy<O> {
     pub fn cached(&self, cookie: u64) -> Option<u32> { self.cache.get(&cookie).map(|e| e.fb) }
     pub fn cache_len(&self) -> usize { self.cache.len() }
 
+    /// Start at the kms-copy tier when this dom0 is PV (contents of
+    /// /sys/hypervisor/guest_type).
+    pub fn rule_out_zero_copy_if_pv(&mut self, guest_type: &str) {
+        if guest_type.trim() == "PV" {
+            self.failed = true;
+            self.tier = Tier::KmsCopy;
+            (self.log)("zero-copy ruled out: a PV dom0 cannot export guest pages as dma-buf");
+        }
+    }
+
     /// Log the starting tier (called once by `open`).
     pub fn announce_tier(&self) { (self.log)(&self.tier.describe()); }
 
@@ -637,7 +647,12 @@ impl KmsSink {
             "zero-copy KMS: {}, crtc {}, plane {}, mode {}x{}",
             dev.card, dev.crtc_id, dev.plane_id, dev.mode.hdisplay, dev.mode.vdisplay
         ));
-        let z = ZeroCopy::new(dev, log);
+        let mut z = ZeroCopy::new(dev, log);
+        // gntdev refuses dma-buf export in a PV domain outright
+        // (gntdev_ioctl_dmabuf_exp_from_refs: xen_pv_domain() -> -EINVAL;
+        // measured on metal 2026-12-05). Don't climb a ladder that cannot hold.
+        let guest_type = std::fs::read_to_string("/sys/hypervisor/guest_type").unwrap_or_default();
+        z.rule_out_zero_copy_if_pv(&guest_type);
         z.announce_tier();
         Ok(z)
     }
@@ -1482,6 +1497,16 @@ mod tests {
         assert!(!r.z.present_copy(&[0u8; 10], 24, 4, 2, XR24));
         assert_eq!(n(&r.calls, "show41"), 0);
         assert!(r.z.copy_failed());
+    }
+
+    #[test]
+    fn a_pv_dom0_starts_at_kms_copy_and_never_tries_export() {
+        let mut r = rig(None, None, 0);
+        r.z.rule_out_zero_copy_if_pv("PVH\n");
+        assert!(!r.z.failed());
+        r.z.rule_out_zero_copy_if_pv("PV\n");
+        assert!(r.z.failed() && r.z.copy_live());
+        assert_eq!(r.z.tier(), Tier::KmsCopy);
     }
 
     #[test]

@@ -28,7 +28,8 @@
 use std::os::raw::{c_int, c_uint, c_void};
 
 use crate::metal::RealXenStore;
-use crate::XenStore;
+use crate::protocol::XenbusState;
+use crate::{XenStore, XenStoreError};
 
 // ------------------------------------------------------------- kbdif wire
 
@@ -310,13 +311,399 @@ pub fn parse_input_devices(text: &str, log: impl Fn(&str)) -> Vec<InputDev> {
     out
 }
 
+// ------------------------------------------------------------- handshake
+
+/// One poll tick of the handshake (the serve loop sleeps this long between
+/// `advance` calls). All the bounds below are counted in ticks so the state
+/// machine stays pure — no clocks, unit-testable with the fake store.
+pub const TICK_MS: u64 = 200;
+/// How long we wait for the frontend to reach Closed after we write Closing
+/// before we write Closed anyway. An orphaned frontend never answers.
+const FORCE_CLOSE_TICKS: u32 = 10;
+/// A live frontend answers our InitWait by going Connected at once. One that
+/// sits at Initialised or Closed this long has no driver behind it.
+const STUCK_TICKS: u32 = 15;
+/// The frontend state node must be absent this many ticks in a row before we
+/// call the domain gone for good.
+const GONE_TICKS: u32 = 50;
+/// Backoff after a map/bind failure: BASE << (failures-1), capped.
+const BACKOFF_BASE_TICKS: u32 = 5;
+const BACKOFF_MAX_TICKS: u32 = 50;
+
+/// What `KbdHandshake::advance` asks the caller to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbdStep {
+    /// Nothing for the caller to do; poll again after a tick.
+    Waiting,
+    /// We wrote a backend state this tick (informational).
+    Progressed(XenbusState),
+    /// Fresh, trusted ring refs: try to map + bind, then call
+    /// [`KbdHandshake::connected`] or [`KbdHandshake::connect_failed`].
+    Connect { gref: u32, port: u32 },
+    /// The frontend left the connection (Closing/Closed/reinit): release
+    /// everything held. The backend states have already been mirrored.
+    Teardown,
+    /// The frontend dir is gone for good (domain destroyed).
+    FrontendGone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Force {
+    /// We wrote Closing and are waiting (n ticks so far) for frontend Closed.
+    Closing(u32),
+    /// We wrote Closed; the next tick publishes InitWait (one tick of dwell so
+    /// the frontend's watch actually observes Closed).
+    ClosedHold,
+}
+
+/// The backend half of the kbdif XenBus handshake, as a pure state machine
+/// over [`XenStore`]. It MIRRORS the frontend's reset (Closing→Closing,
+/// Closed→Closed, Initialising→InitWait) and believes ring refs only once
+/// the frontend has ANSWERED our InitWait by going Connected, which only a
+/// live driver does (xen-kbdfront, `xenkbd_backend_changed`).
+///
+/// Why (metal 2026-12-05): Linux `xenbus_dev_changed` reads the frontend's
+/// state, then compares it with `dev->state`. If the probing driver switches
+/// to Initialised in between, the kernel logs "state reset occurred,
+/// reconnecting" and unregisters the device it just probed. The node stays
+/// at Initialised, so `xenbus_probe_node` ignores it, and its gref/evtchn
+/// (1415/106) are freed and reused by vdispl. Nothing in the guest will ever
+/// recover it. The cure is what a toolstack does for a new device: put the
+/// frontend's state node back to Initialising, and the guest probes afresh.
+pub struct KbdHandshake {
+    fe_dir: String,
+    be_dir: String,
+    /// Last backend state we wrote (None until the first write).
+    be: Option<XenbusState>,
+    /// Last frontend state we acted on (edge detection).
+    last_fe: Option<XenbusState>,
+    /// The frontend was seen short of Connected with our InitWait up (or we
+    /// reset it), so a later Connected is an answer to us, not a leftover.
+    fresh: bool,
+    force: Option<Force>,
+    connected: bool,
+    gone_ticks: u32,
+    stuck_ticks: u32,
+    failures: u32,
+    cooldown: u32,
+}
+
+impl KbdHandshake {
+    pub fn new(fe_dir: &str, be_dir: &str) -> Self {
+        KbdHandshake {
+            fe_dir: fe_dir.to_string(),
+            be_dir: be_dir.to_string(),
+            be: None,
+            last_fe: None,
+            fresh: false,
+            force: None,
+            connected: false,
+            gone_ticks: 0,
+            stuck_ticks: 0,
+            failures: 0,
+            cooldown: 0,
+        }
+    }
+
+    fn frontend_state(&self, xs: &impl XenStore) -> Option<XenbusState> {
+        xs.read(&format!("{}/state", self.fe_dir))
+            .map(|s| XenbusState::from_wire(&s).unwrap_or(XenbusState::Unknown))
+    }
+
+    fn read_refs(&self, xs: &impl XenStore) -> Option<(u32, u32)> {
+        let rd = |k: &str| xs.read(&format!("{}/{k}", self.fe_dir)).and_then(|s| s.trim().parse::<u32>().ok());
+        let g = rd("page-gref").or_else(|| rd("page-ref"))?;
+        let p = rd("event-channel")?;
+        Some((g, p))
+    }
+
+    fn set_be(
+        &mut self,
+        xs: &mut impl XenStore,
+        st: XenbusState,
+        fe: Option<XenbusState>,
+        log: &impl Fn(&str),
+    ) -> Result<(), XenStoreError> {
+        if self.be == Some(st) {
+            return Ok(());
+        }
+        xs.write(&format!("{}/state", self.be_dir), st.as_wire())?;
+        self.be = Some(st);
+        log(&format!(
+            "vkbd: frontend {:?} -> backend {:?}",
+            fe.unwrap_or(XenbusState::Unknown), st
+        ));
+        Ok(())
+    }
+
+    /// Begin the forced reconnect cycle: Closing now, Closed when the
+    /// frontend gets there (bounded), then InitWait plus a frontend reset.
+    fn begin_force(
+        &mut self,
+        xs: &mut impl XenStore,
+        fe: Option<XenbusState>,
+        log: &impl Fn(&str),
+    ) -> Result<(), XenStoreError> {
+        self.fresh = false;
+        self.stuck_ticks = 0;
+        self.force = Some(Force::Closing(0));
+        // Make the Closing write unconditional even if we were already there.
+        if self.be == Some(XenbusState::Closing) {
+            self.be = None;
+        }
+        self.set_be(xs, XenbusState::Closing, fe, log)
+    }
+
+    /// The caller mapped the page and bound the event channel.
+    pub fn connected(
+        &mut self,
+        xs: &mut impl XenStore,
+        gref: u32,
+        port: u32,
+        log: &impl Fn(&str),
+    ) -> Result<(), XenStoreError> {
+        let fe = self.last_fe;
+        self.set_be(xs, XenbusState::Connected, fe, log)?;
+        self.connected = true;
+        self.failures = 0;
+        log(&format!("vkbd: connected gref={gref} evtchn={port}"));
+        Ok(())
+    }
+
+    /// Mapping or binding failed: not fatal. Force the reconnect cycle and
+    /// back off before believing refs again.
+    pub fn connect_failed(
+        &mut self,
+        xs: &mut impl XenStore,
+        log: &impl Fn(&str),
+    ) -> Result<(), XenStoreError> {
+        self.failures += 1;
+        let shift = (self.failures - 1).min(8);
+        self.cooldown = (BACKOFF_BASE_TICKS << shift).min(BACKOFF_MAX_TICKS);
+        self.connected = false;
+        let fe = self.last_fe;
+        self.begin_force(xs, fe, log)
+    }
+
+    /// One poll step. Cheap; call every [`TICK_MS`].
+    pub fn advance(
+        &mut self,
+        xs: &mut impl XenStore,
+        log: &impl Fn(&str),
+    ) -> Result<KbdStep, XenStoreError> {
+        use XenbusState as S;
+        self.cooldown = self.cooldown.saturating_sub(1);
+        let fe_raw = self.frontend_state(xs);
+        match fe_raw {
+            None => {
+                self.gone_ticks += 1;
+                if self.gone_ticks >= GONE_TICKS {
+                    return Ok(KbdStep::FrontendGone);
+                }
+            }
+            Some(_) => self.gone_ticks = 0,
+        }
+        let fe = fe_raw.unwrap_or(S::Unknown);
+        let edge = self.last_fe != Some(fe);
+        let first = self.last_fe.is_none();
+        self.last_fe = Some(fe);
+
+        // ---- Connected: only a frontend leaving the connection matters.
+        if self.connected {
+            match fe {
+                S::Closing | S::Closed | S::Initialising => {
+                    self.connected = false;
+                    self.fresh = false;
+                    self.stuck_ticks = 0;
+                    self.force = None;
+                    self.mirror(xs, fe, log)?;
+                    return Ok(KbdStep::Teardown);
+                }
+                _ => return Ok(KbdStep::Waiting),
+            }
+        }
+
+        // ---- Forced reconnect in progress.
+        if let Some(f) = self.force {
+            match f {
+                Force::Closing(n) => {
+                    if fe == S::Closed || n + 1 >= FORCE_CLOSE_TICKS {
+                        self.set_be(xs, S::Closed, Some(fe), log)?;
+                        self.force = Some(Force::ClosedHold);
+                        return Ok(KbdStep::Progressed(S::Closed));
+                    }
+                    self.force = Some(Force::Closing(n + 1));
+                }
+                Force::ClosedHold => {
+                    self.force = None;
+                    // InitWait FIRST: a re-probed driver that still saw our
+                    // Closed would close itself again.
+                    self.set_be(xs, S::InitWait, Some(fe), log)?;
+                    // Never recreate the node of a domain that is gone.
+                    if fe_raw.is_some() && fe != S::Initialising {
+                        xs.write(&format!("{}/state", self.fe_dir), S::Initialising.as_wire())?;
+                        log("vkbd: frontend reset to Initialising — the guest re-probes it");
+                    }
+                    self.last_fe = Some(S::Initialising);
+                    self.fresh = true;
+                    return Ok(KbdStep::Progressed(S::InitWait));
+                }
+            }
+            return Ok(KbdStep::Waiting);
+        }
+
+        // ---- First look: Connected already means connected to an earlier
+        // backend. (Initialised is fine: a live driver may be waiting for us.)
+        if first && fe == S::Connected {
+            log("vkbd: frontend still Connected to an earlier backend — forcing reconnect");
+            self.begin_force(xs, Some(fe), log)?;
+            return Ok(KbdStep::Progressed(S::Closing));
+        }
+
+        // ---- Mirror frontend edges.
+        if edge || first {
+            if let Some(st) = self.mirror(xs, fe, log)? {
+                return Ok(KbdStep::Progressed(st));
+            }
+        }
+
+        if fe == S::Connected && self.fresh {
+            self.stuck_ticks = 0;
+            if self.cooldown == 0
+                && let Some((gref, port)) = self.read_refs(xs)
+            {
+                return Ok(KbdStep::Connect { gref, port });
+            }
+        } else if matches!(fe, S::Initialised | S::Connected | S::Closed) {
+            // ---- Nobody is answering: an orphan, or a driver parked at
+            // Closed (kbdfront never leaves Closed by itself).
+            self.stuck_ticks += 1;
+            if self.stuck_ticks >= STUCK_TICKS {
+                log(&format!("vkbd: frontend stuck at {fe:?} with no driver answering — forcing reconnect"));
+                self.begin_force(xs, Some(fe), log)?;
+                return Ok(KbdStep::Progressed(S::Closing));
+            }
+        } else {
+            self.stuck_ticks = 0;
+        }
+        Ok(KbdStep::Waiting)
+    }
+
+    /// Mirror one frontend state onto the backend. Returns the state we
+    /// wrote, if any.
+    fn mirror(
+        &mut self,
+        xs: &mut impl XenStore,
+        fe: XenbusState,
+        log: &impl Fn(&str),
+    ) -> Result<Option<XenbusState>, XenStoreError> {
+        use XenbusState as S;
+        let before = self.be;
+        let target = match fe {
+            S::Closing => Some(S::Closing),
+            S::Closed => Some(S::Closed),
+            S::Initialising | S::Initialised => {
+                self.fresh = true;
+                Some(S::InitWait)
+            }
+            S::Unknown => {
+                // Absent/zero: after a close we go back to waiting; at the
+                // very start we publish InitWait too.
+                if matches!(self.be, None | Some(S::Closing) | Some(S::Closed)) {
+                    Some(S::InitWait)
+                } else {
+                    None
+                }
+            }
+            // 2/4/7/8: the frontend is ahead of us; make sure we have
+            // published InitWait at least once this session.
+            _ => {
+                if self.be.is_none() { Some(S::InitWait) } else { None }
+            }
+        };
+        if let Some(t) = target {
+            self.set_be(xs, t, Some(fe), log)?;
+        }
+        Ok(if self.be != before { self.be } else { None })
+    }
+}
+
 // ------------------------------------------------------------- serve
 
-const XBS_INITWAIT: &str = "2";
-const XBS_CONNECTED: &str = "4";
+#[link(name = "xengnttab")]
+unsafe extern "C" {
+    fn xengnttab_close(h: *mut GnttabHandle) -> c_int;
+}
+
+#[link(name = "xenevtchn")]
+unsafe extern "C" {
+    fn xenevtchn_unbind(h: *mut EvtchnHandle, port: c_uint) -> c_int;
+    fn xenevtchn_close(h: *mut EvtchnHandle) -> c_int;
+}
+
+/// One live connection's grant-map + event-channel handles. Dropping it
+/// releases every one of them, on every path (reset, quit, error).
+struct Session {
+    gt: *mut GnttabHandle,
+    ev: *mut EvtchnHandle,
+    page: *mut c_void,
+    local_port: c_int,
+}
+
+impl Session {
+    /// Map the shared page and bind the event channel. Failure is reported
+    /// (not fatal) and leaves nothing open.
+    fn open(domid: u32, gref: u32, port: u32) -> Result<Session, String> {
+        // Safety: plain libxen* open/map/bind; every failure path closes
+        // what was opened before it.
+        unsafe {
+            let gt = xengnttab_open(std::ptr::null_mut(), 0);
+            let ev = xenevtchn_open(std::ptr::null_mut(), 0);
+            if gt.is_null() || ev.is_null() {
+                if !gt.is_null() { xengnttab_close(gt); }
+                if !ev.is_null() { xenevtchn_close(ev); }
+                return Err("xengnttab_open/xenevtchn_open failed".into());
+            }
+            let page = xengnttab_map_grant_ref(gt, domid, gref, PROT_READ | PROT_WRITE);
+            if page.is_null() {
+                xengnttab_close(gt);
+                xenevtchn_close(ev);
+                return Err(format!("cannot map grant {gref}"));
+            }
+            let local_port = xenevtchn_bind_interdomain(ev, domid, port);
+            if local_port < 0 {
+                xengnttab_unmap(gt, page, 1);
+                xengnttab_close(gt);
+                xenevtchn_close(ev);
+                return Err(format!("cannot bind event channel {port}"));
+            }
+            Ok(Session { gt, ev, page, local_port })
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Safety: handles/page were obtained in `open` and are released once.
+        unsafe {
+            xenevtchn_unbind(self.ev, self.local_port as c_uint);
+            xengnttab_unmap(self.gt, self.page, 1);
+            xenevtchn_close(self.ev);
+            xengnttab_close(self.gt);
+        }
+    }
+}
+
+/// Why `forward_session` returned.
+enum SessionEnd {
+    Quit,
+    /// The frontend left the connection; handshake already mirrored it.
+    Reset,
+    Gone,
+}
 
 /// Drive the vkbd XenBus handshake, then forward dom0's input into the
-/// guest until `quit`.
+/// guest until `quit`, across any number of frontend reconnects.
 ///
 /// `want` is panel possession (ruling 58b0d7e3): input goes exactly where
 /// the pixels go. While set, the devices are EVIOCGRAB'd and forwarded;
@@ -349,54 +736,95 @@ pub fn serve_input(
         .trim()
         .to_string();
 
-    // Advertise what we can drive, then wait for the frontend to publish
-    // its ring. Absolute pointer stays OFF: dom0 forwards a relative mouse,
-    // and claiming abs without sending POS events would strand the cursor.
+    // Advertise what we can drive. Absolute pointer stays OFF: dom0
+    // forwards a relative mouse, and claiming abs without sending POS
+    // events would strand the cursor.
     let _ = xs.write(&format!("{be_dir}/feature-abs-pointer"), "0");
     let _ = xs.write(&format!("{be_dir}/feature-multi-touch"), "1");
-    xs.write(&format!("{be_dir}/state"), XBS_INITWAIT).map_err(|e| e.to_string())?;
 
-    let (gref, port) = {
-        let mut waited = 0;
-        loop {
-            if quit.load(Ordering::Relaxed) {
+    let mut hs = KbdHandshake::new(&fe_dir, &be_dir);
+    let tick = std::time::Duration::from_millis(TICK_MS);
+    let mut warned_err = false;
+    let mut waited = 0u32;
+    loop {
+        if quit.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let step = match hs.advance(&mut xs, &log) {
+            Ok(s) => s,
+            Err(e) => {
+                // A xenstore write failing mid-reset is not fatal.
+                if !warned_err {
+                    log(&format!("vkbd: {e} — retrying"));
+                    warned_err = true;
+                }
+                std::thread::sleep(tick);
+                continue;
+            }
+        };
+        warned_err = false;
+        match step {
+            KbdStep::FrontendGone => {
+                log("vkbd: frontend dir is gone — input service ends");
                 return Ok(());
             }
-            let g = xs.read(&format!("{fe_dir}/page-gref"))
-                .or_else(|| xs.read(&format!("{fe_dir}/page-ref")))
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            let p = xs.read(&format!("{fe_dir}/event-channel"))
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            if let (Some(g), Some(p)) = (g, p) {
-                break (g, p);
+            KbdStep::Connect { gref, port } => {
+                let sess = match Session::open(domid, gref, port) {
+                    Ok(s) => s,
+                    Err(why) => {
+                        log(&format!("vkbd: {why} (gref={gref} evtchn={port}) — reconnecting"));
+                        if let Err(e) = hs.connect_failed(&mut xs, &log) {
+                            log(&format!("vkbd: {e}"));
+                        }
+                        continue;
+                    }
+                };
+                if let Err(e) = hs.connected(&mut xs, gref, port, &log) {
+                    // Cannot publish Connected: drop the session and retry.
+                    log(&format!("vkbd: {e} — reconnecting"));
+                    let _ = hs.connect_failed(&mut xs, &log);
+                    continue;
+                }
+                waited = 0;
+                let end = forward_session(&sess, &mut hs, &mut xs, &want, &quit, &log);
+                drop(sess);
+                log("vkbd: input forwarding stopped");
+                match end {
+                    SessionEnd::Quit => return Ok(()),
+                    SessionEnd::Gone => {
+                        log("vkbd: frontend dir is gone — input service ends");
+                        return Ok(());
+                    }
+                    SessionEnd::Reset => log("vkbd: frontend reset — waiting for a fresh connection"),
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            waited += 1;
-            if waited == 25 {
-                log("vkbd: frontend has not published its ring yet — still waiting");
+            KbdStep::Waiting | KbdStep::Progressed(_) | KbdStep::Teardown => {
+                std::thread::sleep(tick);
+                waited += 1;
+                if waited == 25 {
+                    log("vkbd: frontend has not published its ring yet — still waiting");
+                }
             }
         }
-    };
-    log(&format!("vkbd: frontend ring gref={gref} evtchn={port}"));
+    }
+}
 
-    // Safety: open grant/event devices and map the single shared page.
-    let (gt, ev) = unsafe {
-        (xengnttab_open(std::ptr::null_mut(), 0), xenevtchn_open(std::ptr::null_mut(), 0))
-    };
-    if gt.is_null() || ev.is_null() {
-        return Err("vkbd: xengnttab_open/xenevtchn_open failed".into());
-    }
-    let page = unsafe { xengnttab_map_grant_ref(gt, domid, gref, PROT_READ | PROT_WRITE) };
-    if page.is_null() {
-        return Err("vkbd: failed to map the shared page".into());
-    }
-    let local_port = unsafe { xenevtchn_bind_interdomain(ev, domid, port) };
-    if local_port < 0 {
-        return Err("vkbd: failed to bind the event channel".into());
-    }
-    xs.write(&format!("{be_dir}/state"), XBS_CONNECTED).map_err(|e| e.to_string())?;
-
-    let mut ring = InRing::new(page as *mut u8);
+/// The connected half: forward devices into the ring until quit, a frontend
+/// reset, or the domain vanishing. Releases nothing itself — `Session`'s
+/// Drop does, and the device fds (hence their EVIOCGRABs) close on return.
+fn forward_session(
+    sess: &Session,
+    hs: &mut KbdHandshake,
+    xs: &mut RealXenStore,
+    want: &std::sync::atomic::AtomicBool,
+    quit: &std::sync::atomic::AtomicBool,
+    log: &impl Fn(&str),
+) -> SessionEnd {
+    use std::sync::atomic::Ordering;
+    let (ev, local_port) = (sess.ev, sess.local_port);
+    let mut ring = InRing::new(sess.page as *mut u8);
+    let mut last_watch = std::time::Instant::now();
+    let watch_every = std::time::Duration::from_millis(TICK_MS);
 
     // Open every forwardable device dom0 has.
     let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
@@ -471,6 +899,14 @@ pub fn serve_input(
     let mut sent: u64 = 0;
 
     while !quit.load(Ordering::Relaxed) {
+        if last_watch.elapsed() >= watch_every {
+            last_watch = std::time::Instant::now();
+            match hs.advance(xs, log) {
+                Ok(KbdStep::Teardown) => return SessionEnd::Reset,
+                Ok(KbdStep::FrontendGone) => return SessionEnd::Gone,
+                _ => {}
+            }
+        }
         // Possession transition: grab exactly while the panel is wanted.
         let want_now = want.load(Ordering::Relaxed);
         if want_now != grabbed {
@@ -648,11 +1084,7 @@ pub fn serve_input(
             }
         }
     }
-
-    // Grabs die with the fds; unmap the page explicitly.
-    unsafe { xengnttab_unmap(gt, page, 1) };
-    log("vkbd: input forwarding stopped");
-    Ok(())
+    SessionEnd::Quit
 }
 
 use std::os::raw::c_long;
@@ -660,6 +1092,175 @@ use std::os::raw::c_long;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FE: &str = "/local/domain/1/device/vkbd/0";
+    const BE: &str = "/local/domain/0/backend/vinput/1/0";
+
+    /// What the guest kernel does between our ticks.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Guest {
+        /// A live xen-kbdfront; a reset re-probes it with new refs.
+        Live(u32),
+        /// Device unregistered by the xenbus race; only a reset to
+        /// Initialising brings it back.
+        Orphan,
+        /// No kernel at all.
+        Dead,
+    }
+
+    struct Rig {
+        xs: crate::FakeXenStore,
+        hs: KbdHandshake,
+        guest: Guest,
+        /// The driver's own idea of its state.
+        dev: &'static str,
+        next_gref: u32,
+        log: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Rig {
+        fn new(guest: Guest, fe: &'static str, be: &str, refs: Option<u32>) -> Self {
+            let mut xs = crate::FakeXenStore::default();
+            xs.write(&format!("{FE}/state"), fe).unwrap();
+            xs.write(&format!("{BE}/state"), be).unwrap();
+            if let Some(g) = refs {
+                xs.write(&format!("{FE}/page-gref"), &g.to_string()).unwrap();
+                xs.write(&format!("{FE}/event-channel"), "106").unwrap();
+            }
+            Rig { xs, hs: KbdHandshake::new(FE, BE), guest, dev: fe, next_gref: 2000,
+                  log: Default::default() }
+        }
+        fn fe(&self) -> String { self.xs.read(&format!("{FE}/state")).unwrap() }
+        fn be(&self) -> String { self.xs.read(&format!("{BE}/state")).unwrap() }
+        fn set_fe(&mut self, st: &'static str) {
+            self.dev = st;
+            self.xs.write(&format!("{FE}/state"), st).unwrap();
+        }
+        fn probe(&mut self) {
+            self.next_gref += 1;
+            let g = self.next_gref;
+            self.guest = Guest::Live(g);
+            self.xs.write(&format!("{FE}/page-gref"), &g.to_string()).unwrap();
+            self.xs.write(&format!("{FE}/event-channel"), "107").unwrap();
+            self.set_fe("3");
+        }
+        /// v7.0 xenbus_dev_changed + xenkbd_backend_changed.
+        fn guest_runs(&mut self) {
+            if self.guest == Guest::Dead { return; }
+            if self.fe() == "1" { self.probe(); }
+            if let Guest::Live(_) = self.guest {
+                match self.be().as_str() {
+                    "2" | "4" if self.dev != "4" => self.set_fe("4"),
+                    "5" | "6" if self.dev != "6" => self.set_fe("6"),
+                    _ => {}
+                }
+            }
+        }
+        fn step(&mut self) -> KbdStep {
+            let log = &self.log;
+            let s = self.hs.advance(&mut self.xs, &|l: &str| log.borrow_mut().push(l.into())).unwrap();
+            self.guest_runs();
+            s
+        }
+        /// Ticks until the machine offers refs.
+        fn connect(&mut self, max: u32) -> Option<u32> {
+            for _ in 0..max {
+                if let KbdStep::Connect { gref, .. } = self.step() { return Some(gref); }
+            }
+            None
+        }
+        fn accept(&mut self, gref: u32) {
+            self.hs.connected(&mut self.xs, gref, 107, &|_: &str| {}).unwrap();
+        }
+    }
+
+    #[test]
+    fn fresh_boot_connects() {
+        let mut r = Rig::new(Guest::Live(0), "1", "1", None);
+        assert_eq!(r.connect(10), Some(2001));
+        r.accept(2001);
+        assert_eq!(r.be(), "4");
+        assert_eq!(r.step(), KbdStep::Waiting);
+    }
+
+    #[test]
+    fn a_live_frontend_already_waiting_keeps_its_refs() {
+        // The guest booted first and is parked at Initialised: no reset needed.
+        let mut r = Rig::new(Guest::Live(1500), "3", "1", Some(1500));
+        assert_eq!(r.connect(5), Some(1500));
+        assert!(!r.log.borrow().iter().any(|l| l.contains("forcing")));
+    }
+
+    #[test]
+    fn orphaned_frontend_is_reset_and_its_stale_refs_never_offered() {
+        // Metal 2026-12-05: state 3, gref 1415 (by then vdispl's), backend 2.
+        let mut r = Rig::new(Guest::Orphan, "3", "2", Some(1415));
+        assert_eq!(r.connect(60), Some(2001));
+        assert!(r.log.borrow().iter().any(|l| l.contains("stuck at Initialised")));
+    }
+
+    #[test]
+    fn presenter_restart_reconnects_a_connected_frontend() {
+        let mut r = Rig::new(Guest::Live(1300), "4", "4", Some(1300));
+        assert_eq!(r.connect(60), Some(2001));
+    }
+
+    #[test]
+    fn frontend_parked_at_closed_is_recovered() {
+        let mut r = Rig::new(Guest::Live(1300), "6", "6", Some(1300));
+        assert_eq!(r.connect(60), Some(2001));
+    }
+
+    #[test]
+    fn frontend_initiated_reset_is_mirrored_step_by_step() {
+        // xenbus_reset_frontend: 5 (wait 5), 6 (wait 6), 1 (wait 2).
+        let mut r = Rig::new(Guest::Dead, "5", "4", None);
+        r.step();
+        assert_eq!(r.be(), "5");
+        r.set_fe("6");
+        r.step();
+        assert_eq!(r.be(), "6");
+        r.set_fe("1");
+        r.step();
+        assert_eq!(r.be(), "2");
+        r.guest = Guest::Live(0);
+        assert_eq!(r.connect(10), Some(2001));
+    }
+
+    #[test]
+    fn map_failure_reconnects_with_new_refs() {
+        let mut r = Rig::new(Guest::Live(0), "1", "1", None);
+        assert_eq!(r.connect(10), Some(2001));
+        r.hs.connect_failed(&mut r.xs, &|_: &str| {}).unwrap();
+        assert_eq!(r.connect(60), Some(2002));
+    }
+
+    #[test]
+    fn connected_then_closing_tears_down_and_reconnects() {
+        let mut r = Rig::new(Guest::Live(0), "1", "1", None);
+        let g = r.connect(10).unwrap();
+        r.accept(g);
+        r.step();
+        r.set_fe("5");
+        assert_eq!(r.step(), KbdStep::Teardown);
+        assert_eq!(r.connect(60), Some(2002));
+    }
+
+    #[test]
+    fn a_destroyed_domain_ends_service_and_is_not_recreated() {
+        let mut r = Rig::new(Guest::Dead, "3", "2", Some(1415));
+        r.step();
+        r.xs.nodes.remove(&format!("{FE}/state"));
+        let gone = (0..200).any(|_| r.step_raw() == KbdStep::FrontendGone);
+        assert!(gone);
+        assert!(r.xs.read(&format!("{FE}/state")).is_none());
+    }
+
+    impl Rig {
+        fn step_raw(&mut self) -> KbdStep {
+            self.hs.advance(&mut self.xs, &|_: &str| {}).unwrap()
+        }
+    }
 
     #[test]
     fn events_are_wire_exact() {

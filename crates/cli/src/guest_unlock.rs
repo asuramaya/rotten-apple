@@ -236,10 +236,12 @@ impl Drop for TmpDir {
 }
 
 /// Last non-empty line of a tool's stderr: tpm2-tools prints a stack of
-/// esys noise and the actionable line is the final one.
+/// esys noise and the actionable line is the final one, but for the "Unable
+/// to run" they end with, which names no cause.
 fn last_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().rev()
-        .find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+    let text = String::from_utf8_lossy(b);
+    let lines = || text.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    lines().find(|l| !l.contains("Unable to run tpm2_")).or(lines().next()).unwrap_or("").to_string()
 }
 
 // --------------------------------------------------------------- tpm runner
@@ -291,8 +293,18 @@ fn p(path: &Path) -> &str { path.to_str().unwrap_or("") }
 /// hierarchy seed + template = same key). Handles are never persisted.
 fn primary(tpm: &Tpm, tmp: &Path) -> Result<PathBuf, String> {
     let ctx = tmp.join("primary.ctx");
-    tpm.run("tpm2_createprimary", &["-C", "o", "-g", "sha256", "-G", "ecc", "-c", p(&ctx)], None)?;
-    Ok(ctx)
+    let create = || tpm.run("tpm2_createprimary", &["-C", "o", "-g", "sha256", "-G", "ecc", "-c", p(&ctx)], None);
+    let mut done = create();
+    // A TPM can be busy, or too slow for the kernel. Asking again costs
+    // nothing: no password is involved, so none can be wrong too often.
+    for _ in 0..3 {
+        let Err(e) = &done else { break };
+        if !Path::new("/sys/class/tpm/tpm0").exists() { break; }
+        eprintln!("guest-unlock: the TPM did not answer, trying again: {e}");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        done = create();
+    }
+    done.map(|_| ctx)
 }
 
 /// Seal `key` and write `<dest>/<kind>.pub|.priv`.
@@ -876,6 +888,14 @@ mod tests {
     macro_rules! need { ($($c:expr),*) => { if !($($c)&&*) { eprintln!("SKIP: tool missing"); return; } } }
 
     const KEY: &[u8] = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdEfGhIjKlMnOpQrStUvWx==";
+
+    #[test]
+    fn the_cause_of_a_tpm_error_is_kept() {
+        assert_eq!(last_line(b"WARNING:esys: noise\nERROR: Esys_CreatePrimary(0x922) - retry\nERROR: Unable to run tpm2_createprimary\n"),
+                   "ERROR: Esys_CreatePrimary(0x922) - retry");
+        assert_eq!(last_line(b"ERROR: Unable to run tpm2_load\n"), "ERROR: Unable to run tpm2_load");
+        assert_eq!(last_line(b""), "");
+    }
 
     #[test]
     fn base64_and_key_shape() {

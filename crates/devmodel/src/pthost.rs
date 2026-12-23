@@ -3,6 +3,7 @@
 
 use crate::ioreq::{self, DecodedIoreq, IoreqType};
 use crate::passthrough::{message_flags, msix_layout, place, Action, Bar, Function, CONFIG_LEN};
+use crate::pciback::Pciback;
 use crate::pciconfig;
 use crate::server::Server;
 use crate::sys;
@@ -125,12 +126,27 @@ impl Drop for Window {
     }
 }
 
+/// Its configuration space. Reads go through sysfs; the kernel allows those
+/// even when it is locked down (Secure Boot), but not writes.
+struct Config { file: std::fs::File, writes: Pciback }
+
+impl Config {
+    fn change16(&self, at: u16, set: u16, clear: u16) -> Result<(), String> {
+        let mut b = [0u8; 2];
+        self.file.read_exact_at(&mut b, at.into()).map_err(|e| e.to_string())?;
+        let old = u16::from_le_bytes(b);
+        let new = old & !clear | set;
+        if new == old { return Ok(()); }
+        self.writes.config_write(at, 2, new.into())
+    }
+}
+
 /// A real function attached to a guest that has not started yet.
 pub struct Passed {
     server: Server,
     bdf: Bdf,
     function: Function,
-    config: std::fs::File,
+    config: Config,
     msi_cap: Option<usize>,
     msix_cap: Option<usize>,
     /// Physical address of the BAR that holds the MSI-X table.
@@ -150,10 +166,13 @@ pub fn attach(domid: u32, bdf: Bdf, slot: u8, log: &mut dyn FnMut(&str)) -> Resu
     let dir = PathBuf::from(format!("{SYSFS}/devices/{bdf}"));
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{bdf} {f}: {e}"));
 
-    let config = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("config"))
-        .map_err(|e| format!("{bdf} config: {e}"))?;
+    write(format!("{SYSFS}/drivers/pciback/allow_interrupt_control"), &bdf.to_string())?;
+    let config = Config {
+        file: std::fs::File::open(dir.join("config")).map_err(|e| format!("{bdf} config: {e}"))?,
+        writes: Pciback::connect(bdf, slot)?,
+    };
     let mut real = [0u8; CONFIG_LEN];
-    config.read_exact_at(&mut real, 0).map_err(|e| format!("{bdf} config: {e}"))?;
+    config.file.read_exact_at(&mut real, 0).map_err(|e| format!("{bdf} config: {e}"))?;
     for (at, f) in [(0, "vendor"), (2, "device"), (0x2c, "subsystem_vendor"), (0x2e, "subsystem_device")] {
         let v = u16::from_str_radix(read(f)?.trim().trim_start_matches("0x"), 16).map_err(|e| format!("{bdf} {f}: {e}"))?;
         real[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -193,8 +212,8 @@ pub fn attach(domid: u32, bdf: Bdf, slot: u8, log: &mut dyn FnMut(&str)) -> Resu
         msi_cap, msix_cap, function, server,
     };
     // Its registers must answer before the guest looks; a virtual function's
-    // always do. This is also the first write that lockdown would refuse.
-    p.change16(4, 1 << 1, 0).map_err(|e| format!("{bdf}: dom0 may not write its configuration: {e}"))?;
+    // always do.
+    p.config.change16(4, 1 << 1, 0).map_err(|e| format!("{bdf}: {e}"))?;
     log(&format!("passthrough: {bdf} attached to domain {domid} at PCI 00:{slot:02x}.0"));
     Ok(p)
 }
@@ -226,16 +245,6 @@ impl Passed {
         device.act(Action::BusMaster(false));
         result
     }
-
-    fn change16(&self, at: u64, set: u16, clear: u16) -> std::io::Result<()> {
-        change16(&self.config, at, set, clear)
-    }
-}
-
-fn change16(config: &std::fs::File, at: u64, set: u16, clear: u16) -> std::io::Result<()> {
-    let mut b = [0u8; 2];
-    config.read_exact_at(&mut b, at)?;
-    config.write_all_at(&(u16::from_le_bytes(b) & !clear | set).to_le_bytes(), at)
 }
 
 #[allow(clippy::too_many_arguments)] // one access and everything it can touch
@@ -275,7 +284,7 @@ struct Device<'a> {
     xch: *mut sys::xc_interface,
     domid: u32,
     bdf: Bdf,
-    config: &'a std::fs::File,
+    config: &'a Config,
     msi_cap: Option<usize>,
     msix_cap: Option<usize>,
     table_base: u64,
@@ -288,7 +297,7 @@ impl Device<'_> {
         let r = match a {
             Action::BusMaster(on) => {
                 let bit = 1 << 2;
-                change16(self.config, 4, if on { bit } else { 0 }, if on { 0 } else { bit }).map_err(|e| e.to_string())
+                self.config.change16(4, if on { bit } else { 0 }, if on { 0 } else { bit })
             }
             Action::Bind { msix, vector, address, data } => self.bind(msix, vector, address, data),
             Action::UnbindAll => self.unbind_all(),
@@ -323,12 +332,12 @@ impl Device<'_> {
         }
         self.irqs.insert(vector, (irq, Some((gvec, flags))));
         let (cap, set, clear) = if is_msix { (self.msix_cap, MSIX_ENABLE, MSIX_MASK_ALL) } else { (self.msi_cap, MSI_ENABLE, 0) };
-        change16(self.config, cap.unwrap_or(0) as u64 + 2, set, clear).map_err(|e| format!("turn it on: {e}"))
+        self.config.change16(cap.unwrap_or(0) as u16 + 2, set, clear).map_err(|e| format!("turn it on: {e}"))
     }
 
     fn unbind_all(&mut self) -> Result<(), String> {
         for (cap, bit) in [(self.msix_cap, MSIX_ENABLE), (self.msi_cap, MSI_ENABLE)] {
-            if let Some(c) = cap { let _ = change16(self.config, c as u64 + 2, 0, bit); }
+            if let Some(c) = cap { let _ = self.config.change16(c as u16 + 2, 0, bit); }
         }
         for (_, (irq, bound)) in std::mem::take(self.irqs) {
             // SAFETY: a live handle and plain numbers. These fail once the

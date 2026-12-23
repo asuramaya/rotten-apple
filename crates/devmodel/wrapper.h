@@ -20,3 +20,8 @@
 #include <xen/hvm/ioreq.h>
 #include <xen/hvm/e820.h>
 #include <xen/memory.h>
+
+/* The link to xen-pciback (src/pciback.rs). */
+#include <xenstore.h>
+#include <xengnttab.h>
+#include <xen/io/pciif.h>

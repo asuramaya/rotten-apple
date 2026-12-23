@@ -34,6 +34,8 @@ fn main() {
     println!("cargo:rustc-link-lib=xenforeignmemory");
     println!("cargo:rustc-link-lib=xenevtchn");
     println!("cargo:rustc-link-lib=xenctrl");
+    println!("cargo:rustc-link-lib=xenstore");
+    println!("cargo:rustc-link-lib=xengnttab");
 
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
@@ -49,6 +51,10 @@ fn main() {
         .allowlist_function("xc_domain_(iomem_permission|memory_mapping)")
         .allowlist_function("xc_physdev_(map_pirq_msi|unmap_pirq)")
         .allowlist_function("xc_domain_(update|unbind)_msi_irq")
+        // The link to xen-pciback (pciback.rs).
+        .allowlist_function("xs_(open|close|read|write|rm)")
+        .allowlist_function("xengntshr_(open|close|share_pages|unshare)")
+        .allowlist_type("xen_pci_sharedinfo")
         .allowlist_type("xendevicemodel_.*")
         .allowlist_type("xenforeignmemory_.*")
         .allowlist_type("xenevtchn_.*")

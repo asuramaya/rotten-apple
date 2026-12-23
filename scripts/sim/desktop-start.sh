@@ -235,7 +235,9 @@ sed -i 's|^exec |/init.done </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
-[[ $gputest -eq 1 ]] && args+=" rotten_apple.gpu_test=0000:01:00.0 lockdown=integrity"
+[[ $gputest -eq 1 ]] && args+=" rotten_apple.gpu_test=0000:01:00.0"
+# Both must work with Secure Boot, under which dom0's kernel is locked down.
+[[ $gputest -eq 1 || $pass -eq 1 ]] && args+=" lockdown=integrity"
 # Wiggle dom0's mouse for the whole run.
 rm -f mon.sock
 (i=0; while sleep 0.5; do

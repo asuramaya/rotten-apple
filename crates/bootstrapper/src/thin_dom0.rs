@@ -1977,7 +1977,7 @@ fn host_wifi_module_holders(driver: &str) -> Vec<String> {
 /// and wpa blamed the password). The host runs this exact workload on
 /// this exact kernel: what is loaded THERE is the ground truth of what
 /// dom0 can ever need. Cost: a few MB of .ko in the cpio.
-fn host_loaded_modules() -> Vec<String> {
+pub fn host_loaded_modules() -> Vec<String> {
     std::fs::read_to_string("/proc/modules")
         .map(|s| {
             s.lines()

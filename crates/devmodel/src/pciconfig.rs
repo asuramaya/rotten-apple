@@ -1135,16 +1135,22 @@ pub fn host_bridge_function() -> PciFunction {
 /// (see `probe.rs`'s registration site for why).
 pub fn virtio_input_function(bar0_base: u32) -> PciFunction {
     // base=0x09 (input device), subclass=0x80 (other), prog_if=0x00
-    virtio_function(18, 0x09_80_00, bar0_base, DEVICE_FEATURES, Vec::new())
+    virtio_function(18, 0x09_80_00, bar0_base, NUM_QUEUES, DEVICE_FEATURES, Vec::new())
 }
 
 /// The virtio-gpu function: class 0x0380, "display, other".
 pub fn virtio_gpu_function(bar0_base: u32, features: u64, config: &[u8]) -> PciFunction {
-    virtio_function(crate::gpu::VIRTIO_ID_GPU, 0x03_80_00, bar0_base, DEVICE_FEATURES | features, config.to_vec())
+    virtio_function(crate::gpu::VIRTIO_ID_GPU, 0x03_80_00, bar0_base, NUM_QUEUES, DEVICE_FEATURES | features, config.to_vec())
 }
 
-/// Every device we present has two queues and three vectors.
-fn virtio_function(virtio_id: u16, class_code: u32, bar0_base: u32, features: u64, device_cfg: Vec<u8>) -> PciFunction {
+/// The virtio-snd function: class 0x0401, "multimedia, audio".
+pub fn virtio_sound_function(bar0_base: u32, config: &[u8]) -> PciFunction {
+    virtio_function(crate::sound::VIRTIO_ID_SOUND, 0x04_01_00, bar0_base, crate::sound::QUEUES, DEVICE_FEATURES, config.to_vec())
+}
+
+/// Every device we present has three vectors. A driver that would like one
+/// per queue and cannot have that uses one for all queues.
+fn virtio_function(virtio_id: u16, class_code: u32, bar0_base: u32, queues: u16, features: u64, device_cfg: Vec<u8>) -> PciFunction {
     let identity = FunctionIdentity {
         vendor_id: 0x1AF4,
         device_id: 0x1040 + virtio_id,
@@ -1165,7 +1171,7 @@ fn virtio_function(virtio_id: u16, class_code: u32, bar0_base: u32, features: u6
     PciFunction {
         config,
         msix: MsixState::new(MSIX_VECTOR_COUNT),
-        common_cfg: CommonCfg::with_features(NUM_QUEUES, features),
+        common_cfg: CommonCfg::with_features(queues, features),
         device_cfg,
     }
 }

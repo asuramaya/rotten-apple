@@ -1011,6 +1011,15 @@ for _m in i8042 atkbd serio_raw psmouse \
     try "input modprobe $_m" timeout 10 modprobe -q "$_m"
 done
 
+# Sound. By name, as nothing here finds the codecs behind the controller by
+# itself. In the background: nobody waits for sound, and it takes seconds.
+if [ -f /etc/rotten-apple/sound-modules ]; then
+    (
+        while read -r _m; do timeout 20 modprobe -q "$_m"; done < /etc/rotten-apple/sound-modules
+        stage "sound cards: $(grep -c ']:' /proc/asound/cards 2>/dev/null)"
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 # Parse /proc/cmdline for rotten_apple.* hints. Defaults to empty.
 USER_ROOT_UUID=""
 DOM0_PINNED_CPU=""
@@ -2936,6 +2945,9 @@ fn wifi_runtime_modules(holders: &[String], has_wifi: bool) -> Vec<String> {
 fn module_dep_files(module: &str, kver: &str) -> Vec<PathBuf> {
     use std::process::Command;
     let out = Command::new("modprobe")
+        // Without the host's configuration: an "install" line there (Ubuntu
+        // has them for snd and snd-pcm) is printed in place of the file.
+        .args(["-C", "/dev/null"])
         .arg("--show-depends")
         .arg("--set-version").arg(kver)
         .arg(module)
@@ -3268,6 +3280,8 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // ucode), same doctrine as 2.6 but derived from the wireless NIC
     // instead of the framebuffer GPU. A no-op on a wired-only host.
     bundle_wifi_firmware(spec)?;
+    crate::sound::bundle(&spec.workdir, &spec.host_loaded_modules)
+        .map_err(|e| RootfsError::Step { step: "bundle sound", detail: e.to_string() })?;
 
     // 3. Bake in rotten-apple binary at /usr/local/bin/rotten-apple.
     let dst_bin = spec.workdir.join("usr/local/bin/rotten-apple");

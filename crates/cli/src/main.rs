@@ -15,7 +15,9 @@ mod enroll;
 mod guest_unlock;
 mod input_clone;
 mod key_bridge;
+mod alsa;
 mod passthrough;
+mod sound;
 mod submit;
 mod usbip_yubikey;
 mod virtio_screen;
@@ -55,6 +57,16 @@ enum Commands {
         /// The PCI slot the guest finds it in, 2 to 6.
         #[arg(long, default_value_t = 2)]
         slot: u8,
+    },
+
+    /// Be a guest's sound card, playing on dom0's. The cockpit starts this.
+    #[command(hide = true)]
+    Sound {
+        #[arg(required_unless_present = "list")]
+        domid: Option<u32>,
+        /// Only say what there is to play on.
+        #[arg(long)]
+        list: bool,
     },
 
     /// Interim guest-desktop presenter (dom0): minimal VNC client that
@@ -265,6 +277,10 @@ enum Commands {
         emit_guest_early: Option<PathBuf>,
         #[arg(long, value_name = "VERSION")]
         kver: Option<String>,
+        /// Put what dom0 needs for sound on this host under DIR and exit.
+        /// For the simulator, like --emit-init.
+        #[arg(long, value_name = "DIR")]
+        emit_sound: Option<PathBuf>,
     },
 
     /// Enroll a signing identity into the release/stage trust root
@@ -733,7 +749,14 @@ fn main() -> ExitCode {
         Commands::Preflight { esp, backup_to, no_backup } =>
             cmd_preflight(esp, backup_to, no_backup),
         Commands::PlanLift => cmd_plan_lift(),
-        Commands::Lift { execute, grub_only, emit_init, emit_guest_early, kver } => match (emit_init, emit_guest_early) {
+        Commands::Lift { emit_sound: Some(dir), .. } => {
+            let loaded = rotten_apple_bootstrapper::thin_dom0::host_loaded_modules();
+            match rotten_apple_bootstrapper::sound::bundle(&dir, &loaded) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => { eprintln!("{}: {e}", dir.display()); ExitCode::FAILURE }
+            }
+        }
+        Commands::Lift { execute, grub_only, emit_init, emit_guest_early, kver, emit_sound: None } => match (emit_init, emit_guest_early) {
             (Some(path), _) => cmd_emit_init(&path),
             (None, Some(path)) => {
                 let (archive, missing) = rotten_apple_bootstrapper::thin_dom0_rootfs::guest_early_archive(&kver.unwrap_or_default());
@@ -795,6 +818,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Sound { domid, .. } => match domid.map_or_else(sound::list, sound::run) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("sound: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Passthrough { domid, bdf, slot } => match passthrough::run(domid, &bdf, slot) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

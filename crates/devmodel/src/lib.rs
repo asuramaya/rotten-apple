@@ -55,7 +55,10 @@ pub mod pthost;
 pub mod probe;
 pub mod safety;
 mod server;
+pub mod sound;
+pub mod soundserver;
 pub mod sys;
+mod virtiopci;
 pub mod virtqueue;
 
 /// The vhost-user transport — see `t2-harness` in `Cargo.toml` for why

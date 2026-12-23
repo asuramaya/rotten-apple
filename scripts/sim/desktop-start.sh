@@ -10,7 +10,7 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [--prompt] [--two-screens] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [--prompt] [--two-screens] [--sound] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
@@ -30,9 +30,11 @@
 #   --two-screens dom0's card has a second monitor; the guest must get both
 #                 and show something else on each, also after the second was
 #                 pulled out and plugged in again. Implies --virtio
+#   --sound       dom0 has a sound card that records; what the guest plays
+#                 must be in the recording. Implies --virtio
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0
+overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0 sound=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
@@ -41,6 +43,7 @@ while :; do case "${1:-}" in
     # Only the virtual screen shows text consoles; drm_xen_front cannot.
     --prompt) prompt=1 virtio=1; shift ;;
     --two-screens) two=1 virtio=1; shift ;;
+    --sound) sound=1 virtio=1; shift ;;
     *) break ;;
 esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
@@ -59,13 +62,19 @@ cp /usr/bin/busybox groot/bin/
 n=0
 gpu=drm_xen_front; [[ $virtio -eq 1 ]] && gpu=virtio_gpu
 slice=; [[ $pass -eq 1 ]] && slice=igbvf
-for m in xen_kbdfront $gpu $slice nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
+[[ $sound -eq 1 ]] && slice+=" virtio_snd"
+for m in xen_kbdfront $gpu $slice nls_iso8859-1; do modprobe -C /dev/null -S "$KVER" --show-depends "$m"; done \
   | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
     n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
 done
 mkdir -p groot/usr/local/bin; cp "$GBIN" groot/usr/local/bin/rotten-apple
 ldd "$GBIN" | grep -oE '/[^ ]+' | sort -u | while read -r l; do
     mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
+if [[ $sound -eq 1 ]]; then
+    "$REPO/scripts/sim/tone.py" make groot/tone.wav
+    cp "$(command -v aplay)" groot/bin/; mkdir -p groot/usr/share; cp -r /usr/share/alsa groot/usr/share/; rm -rf groot/usr/share/alsa/ucm2
+    ldd groot/bin/aplay | grep -oE '/[^ ]+' | sort -u | while read -r l; do mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
+fi
 if [[ $virtio -eq 1 ]]; then
     head -c 40M /dev/urandom > groot/picture
     cc -static -O1 -o groot/bin/cursor "$REPO/scripts/sim/cursor.c"
@@ -101,6 +110,10 @@ for v in /sys/bus/pci/drivers/igbvf/0000:*; do
   n=$($B ls $v/net); $B ip link set $n up; $B ip addr add 10.0.2.77/24 dev $n; $B sleep 4
   $B ping -c3 -W2 -I $n 10.0.2.2 >/dev/null 2>&1; echo "SIMGUEST SLICE $n ping=$? rx=$($B cat $v/net/$n/statistics/rx_bytes) $($B grep $n /proc/interrupts | $B tr -s ' ' | $B tr '\n' ';')"
 done
+if [ -e /tone.wav ]; then
+  t0=$(up); /bin/aplay -q -D hw:0,0 /tone.wav 2>&1 | $B sed 's/^/SIMGUEST APLAY /'; echo "SIMGUEST PLAYED from=$t0 to=$(up)"
+  $B sleep 1; /bin/aplay -q -D hw:0,0 /tone.wav && echo "SIMGUEST PLAYED AGAIN"
+fi
 echo "SIMGUEST USB $($B cat /sys/bus/pci/devices/0000:00:03.0/usb*/*-*/product 2>/dev/null) irqs:$($B grep 0000:00:03.0 /proc/interrupts | $B tr -s ' ')"
 $B ip addr add 10.42.0.50/24 dev eth0; $B ip link set eth0 up
 i=0; until $B ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 1; done
@@ -218,11 +231,28 @@ rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
 sim_modules=bochs; [[ $two -eq 1 ]] && sim_modules=virtio_gpu
 [[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules+=" igb"
-for m in $sim_modules; do modprobe -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
+[[ $sound -eq 1 ]] && sim_modules+=" snd_hda_codec_generic"
+for m in $sim_modules; do modprobe -C /dev/null -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
-[[ $gputest -eq 1 || $prompt -eq 1 ]] && [[ $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+[[ $gputest -eq 1 || $prompt -eq 1 || $sound -eq 1 ]] && [[ $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+if [[ $sound -eq 1 && $overlay -eq 1 ]]; then
+    "$GBIN" lift --emit-sound ov
+    # Also keep what the card is given: QEMU's drops sound on a busy machine.
+    cat > ov/etc/asound.conf <<'CONF'
+pcm.!plughw {
+    @args [ CARD DEV ]
+    @args.CARD { type string }
+    @args.DEV { type integer default 0 }
+    type file
+    slave.pcm { type plug slave.pcm { type hw card $CARD device $DEV } }
+    file "/var/lib/rotten-apple/log/played.raw"
+    format raw
+    truncate false
+}
+CONF
+fi
 if [[ $prompt -eq 1 && $overlay -eq 1 ]]; then
     mkdir -p ov/usr/share/rotten-apple
     "$GBIN" lift --kver "$KVER" --emit-guest-early "ov/usr/share/rotten-apple/guest-early-$KVER.cpio"
@@ -320,6 +350,8 @@ if [[ $pass -eq 1 || $gputest -eq 1 ]]; then
         # A whole device, which dom0 has a driver for, with plain MSI like an Intel GPU.
         -device nec-usb-xhci,id=usb,bus=pcie.0,addr=1d.0,msix=off,msi=on -device usb-tablet,bus=usb.0)
 fi
+[[ $sound -eq 1 ]] && devices+=(-audiodev wav,id=snd,path=played.wav,out.frequency=48000
+    -device ich9-intel-hda,msi=on -device hda-output,audiodev=snd)
 timeout "$TIMEOUT" qemu-system-x86_64 -machine $machine "${devices[@]}" -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
     -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 iommu=verbose guest_loglvl=all console=com1,vga com1=115200,8n1" \
@@ -395,6 +427,15 @@ else
     check "the guest outlives a killed presenter" 'SIMGUEST outlived its screen' logs/guest.log
     check "a presenter was there to kill"       'sim: killing presenter [0-9]+' logs/log/sim-kill.log
     check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log
+fi
+if [[ $sound -eq 1 ]]; then
+    check "dom0 found its sound card"           'sound cards: 1'           logs/log/init-*.log
+    check "the guest played to the end"         'SIMGUEST PLAYED AGAIN'    logs/guest.log
+    "$REPO/scripts/sim/tone.py" check logs/log/played.raw* > logs/tone.log 2>&1 || true
+    check "dom0 played exactly that, twice"     '^TONES 2'                logs/tone.log; cat logs/tone.log
+    "$REPO/scripts/sim/tone.py" check played.wav > logs/heard.log 2>&1 || true
+    check "and it came out of the sound card"   '^HEARD'                  logs/heard.log; cat logs/heard.log
+    grep -a sound logs/log/sound.log || true
 fi
 if [[ $pass -eq 1 ]]; then
     check "the cockpit gave the slice to the guest" 'attached to domain 1 at PCI 00:02.0' logs/log/passthrough.log

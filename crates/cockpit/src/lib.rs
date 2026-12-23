@@ -2367,6 +2367,9 @@ pub fn passthrough_ready_node(slot: u8) -> String {
     format!("data/rotten-apple/passthrough-{slot}")
 }
 
+/// As [`VIRTIO_GPU_READY_NODE`], for `rotten-apple sound`.
+pub const SOUND_READY_NODE: &str = "data/rotten-apple/sound";
+
 fn is_pvh(p: &Profile) -> bool {
     use rotten_apple_backend_xen::{select_mode, LsblkProbe, XenDomainMode};
     matches!(select_mode(p, &LsblkProbe).mode, XenDomainMode::Pvh)
@@ -2376,24 +2379,39 @@ fn is_pvh(p: &Profile) -> bool {
 /// from slot 2 up (the virtio-gpu is in 1). One helper process each.
 fn attach_pci_functions(domid: u32, functions: &[String]) -> Vec<EventEntry> {
     const LOG: &str = "/var/lib/rotten-apple/log/passthrough.log";
-    let start = |slot: u8, bdf: &String| -> std::io::Result<bool> {
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(LOG)?;
-        let mut child = std::process::Command::new("setsid")
-            .args(["/usr/local/bin/rotten-apple", "passthrough", &domid.to_string(), bdf, "--slot", &slot.to_string()])
-            .stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
-        let ready = {
-            let child = std::cell::RefCell::new(&mut child);
-            wait_for_node(domid, &passthrough_ready_node(slot), || matches!(child.borrow_mut().try_wait(), Ok(None)))
-        };
-        // Collect it whenever it ends, or it would stay a zombie.
-        std::thread::spawn(move || child.wait());
-        Ok(ready)
-    };
-    functions.iter().zip(2u8..).map(|(bdf, slot)| match start(slot, bdf) {
+    functions.iter().zip(2u8..).map(|(bdf, slot)| match start_helper(
+        domid, &["passthrough", &domid.to_string(), bdf, "--slot", &slot.to_string()], &passthrough_ready_node(slot), LOG,
+    ) {
         Ok(true) => EventEntry::success(&format!("gave {bdf} to domid {domid}")),
         Ok(false) => EventEntry::error(&format!("could not give {bdf} to domid {domid}; see {LOG}")),
         Err(e) => EventEntry::error(&format!("could not give {bdf} to domid {domid}: {e}")),
     }).collect()
+}
+
+/// Give the same kind of guest a sound card. It does without if that fails.
+fn attach_sound(domid: u32) -> EventEntry {
+    const LOG: &str = "/var/lib/rotten-apple/log/sound.log";
+    match start_helper(domid, &["sound", &domid.to_string()], SOUND_READY_NODE, LOG) {
+        Ok(true) => EventEntry::success(&format!("gave domid {domid} a sound card")),
+        Ok(false) => EventEntry::error(&format!("domid {domid} has no sound; see {LOG}")),
+        Err(e) => EventEntry::error(&format!("domid {domid} has no sound: {e}")),
+    }
+}
+
+/// Start a process that serves a device to a paused guest. True once it says,
+/// by writing `node`, that the guest may start.
+fn start_helper(domid: u32, args: &[&str], node: &str, log: &str) -> std::io::Result<bool> {
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let mut child = std::process::Command::new("setsid")
+        .arg("/usr/local/bin/rotten-apple").args(args)
+        .stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
+    let ready = {
+        let child = std::cell::RefCell::new(&mut child);
+        wait_for_node(domid, node, || matches!(child.borrow_mut().try_wait(), Ok(None)))
+    };
+    // Collect it whenever it ends, or it would stay a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(ready)
 }
 
 fn wait_for_node(domid: u32, node: &str, alive: impl Fn() -> bool) -> bool {
@@ -2693,6 +2711,13 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                                 for e in attach_pci_functions(domid, &functions) {
                                     let _ = msg_tx.send(Msg::Event(e));
                                 }
+                            }
+                            // Only with the virtual screen: without it, this
+                            // guest was not told to look for PCI devices.
+                            if p.gpu.mode == "virtio" && is_pvh(&p)
+                                && let Some(domid) = handle_to_domid(&h)
+                            {
+                                let _ = msg_tx.send(Msg::Event(attach_sound(domid)));
                             }
                             // Still paused: give a guest that belongs on the
                             // panel its screen and keyboard NOW, so its drivers

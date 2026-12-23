@@ -259,6 +259,12 @@ enum Commands {
         /// fixed /init into a previously-staged cpio without a rebuild.
         #[arg(long, value_name = "PATH")]
         emit_init: Option<PathBuf>,
+        /// Write the guest's early screen and keyboard drivers, for the kernel
+        /// `--kver`, to PATH and exit. For the simulator, like --emit-init.
+        #[arg(long, value_name = "PATH", requires = "kver")]
+        emit_guest_early: Option<PathBuf>,
+        #[arg(long, value_name = "VERSION")]
+        kver: Option<String>,
     },
 
     /// Enroll a signing identity into the release/stage trust root
@@ -727,9 +733,18 @@ fn main() -> ExitCode {
         Commands::Preflight { esp, backup_to, no_backup } =>
             cmd_preflight(esp, backup_to, no_backup),
         Commands::PlanLift => cmd_plan_lift(),
-        Commands::Lift { execute, grub_only, emit_init } => match emit_init {
-            Some(path) => cmd_emit_init(&path),
-            None => cmd_lift(!execute && !grub_only, grub_only),
+        Commands::Lift { execute, grub_only, emit_init, emit_guest_early, kver } => match (emit_init, emit_guest_early) {
+            (Some(path), _) => cmd_emit_init(&path),
+            (None, Some(path)) => {
+                let (archive, missing) = rotten_apple_bootstrapper::thin_dom0_rootfs::guest_early_archive(&kver.unwrap_or_default());
+                if !missing.is_empty() { eprintln!("missing: {missing:?}"); }
+                match std::fs::write(&path, archive) {
+                    Ok(()) if missing.is_empty() => ExitCode::SUCCESS,
+                    Ok(()) => ExitCode::FAILURE,
+                    Err(e) => { eprintln!("{}: {e}", path.display()); ExitCode::FAILURE }
+                }
+            }
+            (None, None) => cmd_lift(!execute && !grub_only, grub_only),
         },
         Commands::Enroll { dir, signers_out, tier, number, application, yes } =>
             enroll::cmd_enroll(

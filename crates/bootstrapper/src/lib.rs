@@ -40,6 +40,7 @@ mod autowire;
 pub use autowire::install_adjuncts;
 
 pub mod boot_mode;
+pub mod guest_early;
 pub mod hardware_census;
 /// Has the host's kernel moved on since the dom0 assets were staged? An
 /// on-demand inspection of an already-lifted machine, in `check-boot`'s shape.

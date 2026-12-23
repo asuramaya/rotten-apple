@@ -845,6 +845,22 @@ if mount_host_boot; then
             break
         fi
     done
+    # The host's initrd lacks the drivers for the guest's screen and keyboard,
+    # so a disk password prompt could not be seen or answered. Ours go onto
+    # this copy; the host's own file, which also boots bare metal, stays as is.
+    # They fit one kernel version only.
+    _early="/usr/share/rotten-apple/guest-early-$_gkver.cpio"
+    if [ -f "$_early" ] && [ -f "$GUEST_STAGE/initrd.img" ] && [ -f "$_pfx/vmlinuz-$_gkver" ]; then
+        if cat "$GUEST_STAGE/initrd.img" "$_early" > "$GUEST_STAGE/initrd.new" 2>/dev/null; then
+            mv "$GUEST_STAGE/initrd.new" "$GUEST_STAGE/initrd.img"
+            stage "ok    guest initrd: early screen and keyboard drivers added"
+        else
+            rm -f "$GUEST_STAGE/initrd.new"
+            stage "FAIL  guest initrd: could not add the early drivers; using it as it is"
+        fi
+    else
+        stage "guest initrd: no early drivers for $_gkver"
+    fi
 else
     stage "FAIL  could not mount host /boot for persistent log"
 fi
@@ -2937,6 +2953,40 @@ fn module_dep_files(module: &str, kver: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The guest's early screen and keyboard drivers for `kver`, and the names of
+/// those this host's kernel does not come with. See [`crate::guest_early`].
+pub fn guest_early_archive(kver: &str) -> (Vec<u8>, Vec<&'static str>) {
+    let (mut modules, mut missing) = (Vec::<(String, Vec<u8>)>::new(), Vec::new());
+    for driver in crate::guest_early::DRIVERS {
+        let files = module_dep_files(driver, kver);
+        if files.is_empty() { missing.push(driver); }
+        for f in files {
+            let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if modules.iter().any(|(n, _)| *n == name) { continue; }
+            match std::fs::read(&f) {
+                Ok(data) => modules.push((name, data)),
+                Err(_) => missing.push(driver),
+            }
+        }
+    }
+    (crate::guest_early::archive(&modules), missing)
+}
+
+/// Without these the guest still boots, so a missing driver is only reported.
+fn bundle_guest_early(spec: &RootfsSpec) -> Result<(), RootfsError> {
+    let (archive, missing) = guest_early_archive(&spec.kernel_release);
+    let to = spec.workdir.join(crate::guest_early::path_in_dom0(&spec.kernel_release));
+    let step = |e: std::io::Error| RootfsError::Step { step: "guest early drivers", detail: e.to_string() };
+    std::fs::create_dir_all(to.parent().unwrap_or(&spec.workdir)).map_err(step)?;
+    std::fs::write(&to, &archive).map_err(step)?;
+    eprintln!("    [rootfs/guest] early screen and keyboard drivers: {} KiB", archive.len() >> 10);
+    if !missing.is_empty() {
+        eprintln!("    [rootfs/guest] WARNING: this kernel lacks {missing:?}; a disk password prompt \
+                   in the guest may stay invisible");
+    }
+    Ok(())
+}
+
 /// Recursively collect every `*.ko` file under `dir`. The bundled module
 /// tree is nested (`kernel/drivers/net/...`), so a single `read_dir` pass
 /// isn't enough; this crate is std-only (no `walkdir`), hence the small
@@ -3203,6 +3253,7 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // 461 MiB unpacked, which caused both the dom0_mem unpack OOM and GRUB's
     // >4-extent ext4 load stall. See bundle_kernel_modules + boot_wedge memory.
     bundle_kernel_modules(spec)?;
+    bundle_guest_early(spec)?;
 
     // 2.6. Bundle the firmware the framebuffer GPU's driver needs — derived
     // from the machine being provisioned, NOT a hardcoded vendor matrix. The

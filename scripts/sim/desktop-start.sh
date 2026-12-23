@@ -10,7 +10,7 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [--prompt] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
@@ -23,14 +23,20 @@
 #   --gpu-test    instead of all that, dom0's one-shot GPU slice test, with the
 #                 same network card for a GPU and the kernel locked down as
 #                 under Secure Boot: a report on the ESP, then a reboot
+#   --prompt      a real systemd initrd (made here with dracut, or RA_SIM_INITRD)
+#                 and a throwaway encrypted disk that the key from the TPM does
+#                 not open: the guest must ask on the panel, and what is typed
+#                 on dom0's keyboard must open it. Implies --virtio
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0 pass=0 gputest=0
+overlay=1 virtio=0 pass=0 gputest=0 prompt=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
     --passthrough) pass=1; shift ;;
     --gpu-test) gputest=1; shift ;;
+    # Only the virtual screen shows text consoles; drm_xen_front cannot.
+    --prompt) prompt=1 virtio=1; shift ;;
     *) break ;;
 esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
@@ -106,7 +112,8 @@ done
 n=$($B timeout 30 $B dd if=/dev/input/$ev bs=24 count=4 2>/dev/null | $B wc -c)
 if [ -e /picture ]; then
   $B dmesg | $B grep -E '\[drm\] features|virtio_gpu' | $B sed 's/^/SIMGUEST DMESG /'
-  echo 0 > /sys/class/graphics/fbcon/cursor_blink; echo hello > /dev/tty1; $B sleep 1
+  # The boot text is here too: clear it, so that our lines stay off the pointer.
+  echo 0 > /sys/class/graphics/fbcon/cursor_blink; printf '\033[H\033[2Jhello\n' > /dev/tty1; $B sleep 1
   read stride < /sys/class/graphics/fb0/stride; IFS=, read w h < /sys/class/graphics/fb0/virtual_size
   $B dd if=/picture of=/dev/fb0 bs=$stride count=$h 2>/dev/null
   # A raw write is flushed only with the console's next output.
@@ -136,6 +143,19 @@ chmod 755 groot/init
 mkdir -p scratch/rotten-apple/log scratch/boot/rotten-apple
 echo marker > scratch/rotten-apple/vmlinuz; echo marker > scratch/boot/rotten-apple/vmlinuz
 cp "$ESP/vmlinuz" scratch/vmlinuz; cp guest-initrd.img scratch/initrd.img
+if [[ $prompt -eq 1 ]]; then
+    # As on a real /boot: files named after the kernel, and an initrd that
+    # knows nothing of our screen and keyboard.
+    if [[ -z ${RA_SIM_INITRD:-} ]]; then
+        RA_SIM_INITRD=$W/dracut-initrd.img
+        nice dracut --force --no-hostonly --no-hostonly-cmdline --kver "$KVER" --add "systemd crypt dm" --tmpdir "$W" \
+            --omit "network nfs iscsi nvmf multipath mdraid lvm btrfs plymouth fido2 tpm2-tss pcsc pkcs11 bluetooth resume" \
+            --omit-drivers "i915 xe nvidia nvidia-drm amdgpu nouveau radeon drm_xen_front xen-kbdfront virtio-gpu" \
+            "$RA_SIM_INITRD" > dracut.log 2>&1
+    fi
+    rm scratch/vmlinuz scratch/initrd.img
+    cp "$ESP/vmlinuz" "scratch/vmlinuz-$KVER"; cp "$RA_SIM_INITRD" "scratch/initrd.img-$KVER"
+fi
 part() { # IMG MB TYPE
     truncate -s "$2M" "$1"; echo "2048,,$3" | sfdisk -q "$1" >/dev/null; }
 part scratch.img 256 83
@@ -147,6 +167,10 @@ sed -e 's/^delay_after_boot.*/&\npresent_on_panel   = true/' \
     -e 's|^\[boot\]|[[storage.extra_disks]]\nkind = "block"\nsource = "/dev/loop5"\nmode = "ro"\n\n&|' \
     "$REPO/scripts/sim/sim-guest.toml" > state/sim-guest.toml
 [[ $pass -eq 1 ]] && printf '\n[[pci_passthrough]]\ndevice = "%s"\n' 0000:01:10.0 0000:00:1d.0 >> state/sim-guest.toml
+if [[ $prompt -eq 1 ]]; then
+    luks=$(uuidgen)
+    sed -i "s|^cmdline.*|cmdline = \"root=/dev/mapper/simroot ro console=hvc0 plymouth.enable=0 rd.luks.crypttab=no rd.luks.name=$luks=simroot rd.luks.key=$luks=/luks.key:LABEL=RAKEY rd.luks.options=$luks=keyfile-timeout=10s,timeout=0\"|" state/sim-guest.toml
+fi
 truncate -s 96M state.img; mke2fs -q -t ext4 -d state state.img
 truncate -s 8M guest-esp.img; mkfs.vfat guest-esp.img >/dev/null
 truncate -s 32M outbox.img; mke2fs -q -t ext4 -L ra-outbox outbox.img
@@ -174,6 +198,7 @@ mcopy -i espfs.img state.img guest-esp.img outbox.img ::rotten-apple/
 [[ $virtio -eq 1 ]] && echo on | mcopy -i espfs.img - ::rotten-apple/virtio-gpu
 dd if=espfs.img of=esp.img bs=1M seek=1 conv=notrunc status=none
 truncate -s 64M root.img bootp.img
+[[ $prompt -eq 1 ]] && printf ramses | cryptsetup luksFormat -q --type luks2 --uuid "$luks" --pbkdf pbkdf2 --pbkdf-force-iterations 1000 root.img -
 
 # --- dom0: the installed image, optionally with our binary laid over it.
 gzip -dc "$(find /boot -maxdepth 1 -name 'xen-*.gz' | sort | tail -1)" > xen
@@ -187,7 +212,11 @@ for m in $sim_modules; do modprobe -S "$KVER" --show-depends $m; done | awk '$1=
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
-[[ $gputest -eq 1 && $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+[[ $gputest -eq 1 || $prompt -eq 1 ]] && [[ $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+if [[ $prompt -eq 1 && $overlay -eq 1 ]]; then
+    mkdir -p ov/usr/share/rotten-apple
+    "$GBIN" lift --kver "$KVER" --emit-guest-early "ov/usr/share/rotten-apple/guest-early-$KVER.cpio"
+fi
 printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; done\nexec /init.image\n' > ov/init
 if [[ $pass -eq 1 ]]; then
     cat > ov/init.slice <<'K'
@@ -230,6 +259,17 @@ done
 [ ! -e /init.kill ] || until $B grep -q '^sim: left' $L/sim-kill.log 2>/dev/null; do $B sleep 1; done
 $B sleep 2; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
 K
+if [[ $prompt -eq 1 ]]; then
+    # Tell the outside when the guest asks, so that it can type.
+    cat > ov/init.done <<'K'
+#!/bin/busybox sh
+L=/var/lib/rotten-apple/log B=/bin/busybox
+until $B grep -qi 'enter passphrase' $L/console/* 2>/dev/null; do $B sleep 1; done
+$B sleep 2; echo "SIM: THE GUEST ASKS" > /dev/hvc0; i=0
+until $B grep -q 'Finished.*Setup for simroot' $L/console/* 2>/dev/null || [ $i -ge 25 ]; do i=$((i+1)); $B sleep 1; done
+$B sleep 1; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
+K
+fi
 chmod 755 ov/init.done
 sed -i 's|^exec |/init.done </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init ov/init.image
@@ -243,6 +283,11 @@ rm -f mon.sock
 (i=0; while sleep 0.5; do
     i=$((i+1))
     { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; } | socat - UNIX-CONNECT:mon.sock || true
+    if [[ $prompt -eq 1 ]] && grep -aq 'SIM: THE GUEST ASKS' serial.log; then
+        sleep 1; echo "screendump prompt.ppm" | socat - UNIX-CONNECT:mon.sock
+        for k in r a m s e s ret; do echo "sendkey $k" | socat - UNIX-CONNECT:mon.sock; sleep 0.2; done
+        sleep 1; echo "screendump typed.ppm" | socat - UNIX-CONNECT:mon.sock; prompt=0
+    fi
 done >/dev/null 2>&1) & wiggle=$!
 machine=q35,accel=kvm devices=()
 if [[ $pass -eq 1 || $gputest -eq 1 ]]; then
@@ -282,6 +327,19 @@ if [[ $gputest -eq 1 ]]; then
     if grep -q TIMEOUT logs/gpu-test.log; then echo "DESKTOP-VERIFY: FAIL the watchdog fired"; rc=1; fi
     exit $rc
 fi
+if [[ $prompt -eq 1 ]]; then
+    check "dom0 added the early drivers"        'early screen and keyboard drivers added' logs/log/init-*.log
+    sed -i 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r//g' logs/guest.log
+    check "the guest loaded them"               'Finished rotten-apple-early' logs/guest.log
+    check "it tried the TPM's key first"        'Mounted run-systemd-cryptsetup-key' logs/guest.log
+    check "then asked for the password"         '[Ee]nter passphrase'      logs/guest.log
+    "$REPO/scripts/sim/find-text.py" passphrase prompt.ppm > logs/prompt.log 2>&1 || true; cat logs/prompt.log
+    check "and dom0's panel showed that"        '^FOUND'                   logs/prompt.log
+    check "typing on dom0's keyboard opened the disk" 'Finished .*Setup for simroot' logs/guest.log
+    rm -f shot-*.ppm
+    echo "what the panel showed: $W/prompt.ppm"
+    exit $rc
+fi
 check "guest reached userspace"             'SIMGUEST up'              logs/guest.log
 check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
 check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log
@@ -291,7 +349,9 @@ else
     check "the guest found our virtio-gpu"      'SIMGUEST DMESG .*features:' logs/guest.log
     python3 "$REPO/scripts/sim/compare-shot.py" groot/picture $(ls -t shot-*.ppm) > logs/shot.log 2>&1 || true
     check "dom0's panel shows the guest's picture" '^MATCH' logs/shot.log; cat logs/shot.log
-    check "and its pointer, with no trail"      '^POINTER'                logs/shot.log; rm -f shot-*.ppm
+    check "and its pointer, with no trail"      '^POINTER'                logs/shot.log
+    # Hundreds of megabytes: keep them only to look into a failure.
+    if grep -q '^POINTER' logs/shot.log; then rm -f shot-*.ppm; fi
     check "the guest outlives a killed presenter" 'SIMGUEST outlived its screen' logs/guest.log
     check "a presenter was there to kill"       'sim: killing presenter [0-9]+' logs/log/sim-kill.log
     check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log

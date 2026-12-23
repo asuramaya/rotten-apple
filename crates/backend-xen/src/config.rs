@@ -643,8 +643,16 @@ fn default_bridge_name_from(sys_class_net: &std::path::Path) -> String {
 /// never scans its PCI bus. `pci=noacpi` makes it look for itself, which is
 /// how it finds our virtio-gpu and any function handed to it (nested Xen 4.20,
 /// 2026-12-22).
+///
+/// A guest shown on the panel also gets its text there (`console=tty0`), first,
+/// so that hvc0 stays the main console. systemd asks for a disk password on
+/// every console, and hvc0 alone would be one nobody is looking at.
 fn guest_cmdline(profile: &Profile) -> Option<String> {
-    let given = profile.boot.cmdline.clone();
+    let given = profile.boot.cmdline.clone().map(|c| match c.find("console=") {
+        Some(at) if profile.autostart.present_on_panel && !c.contains("console=tty") =>
+            format!("{}console=tty0 {}", &c[..at], &c[at..]),
+        _ => c,
+    });
     let has_pci = profile.gpu.mode == "virtio"
         || profile.claimed_pci_functions().is_ok_and(|f| !f.is_empty());
     if !has_pci {
@@ -1297,6 +1305,17 @@ mod tests {
         assert!(plan.cmdline.as_deref().unwrap().ends_with(" pci=noacpi"));
         plan.open_host_headroom(&p, 65220, 20);
         assert_eq!(plan.max_memkb, plan.target_memkb);
+    }
+
+    #[test]
+    fn a_guest_on_the_panel_prints_there_too() {
+        let mut p = direct_boot_profile();
+        let line = |p: &Profile| DomainConfigPlan::from_profile(p, XenDomainMode::Pvh).unwrap().cmdline.unwrap();
+        assert!(!line(&p).contains("tty0"));
+        p.autostart.present_on_panel = true;
+        assert!(line(&p).ends_with(" ro console=tty0 console=hvc0"), "{}", line(&p));
+        p.boot.cmdline = Some("console=tty1 console=hvc0".into());
+        assert_eq!(line(&p), "console=tty1 console=hvc0", "the manifest's own choice stands");
     }
 
     #[test]

@@ -10,19 +10,23 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
 #   --virtio      give the guest our virtio-gpu instead of vdispl, compare a
 #                 screenshot of dom0's panel with what the guest drew, then
 #                 kill the presenter: the guest must keep running
+#   --passthrough add an emulated IOMMU and a network card that can split
+#                 itself (SR-IOV, as Intel's GPUs do); dom0 makes one slice and
+#                 lends it to the guest, which must reach the network with it
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0
+overlay=1 virtio=0 pass=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
+    --passthrough) pass=1; shift ;;
     *) break ;;
 esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
@@ -40,7 +44,8 @@ mkdir -p groot/{bin,proc,sys,dev,mods}
 cp /usr/bin/busybox groot/bin/
 n=0
 gpu=drm_xen_front; [[ $virtio -eq 1 ]] && gpu=virtio_gpu
-for m in xen_kbdfront $gpu nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
+slice=; [[ $pass -eq 1 ]] && slice=igbvf
+for m in xen_kbdfront $gpu $slice nls_iso8859-1; do modprobe -S "$KVER" --show-depends "$m"; done \
   | awk '$1=="insmod" && !s[$2]++ {print $2}' | while read -r f; do
     n=$((n+1)); zstd -dqf "$f" -o "groot/mods/$(printf %02d $n)-$(basename "$f" .zst)"
 done
@@ -77,6 +82,12 @@ for d in /dev/xvd*; do
   $B mount -t vfat -o ro $d /key && echo "SIMGUEST KEY disk=$d sha=$($B sha256sum /key/luks.key | $B cut -c1-64)"
   $B umount /key; break
 done
+for v in /sys/bus/pci/drivers/igbvf/0000:*; do
+  [ -e $v ] || continue
+  n=$($B ls $v/net); $B ip link set $n up; $B ip addr add 10.0.2.77/24 dev $n; $B sleep 4
+  $B ping -c3 -W2 -I $n 10.0.2.2 >/dev/null 2>&1; echo "SIMGUEST SLICE $n ping=$? rx=$($B cat $v/net/$n/statistics/rx_bytes) $($B grep $n /proc/interrupts | $B tr -s ' ' | $B tr '\n' ';')"
+done
+echo "SIMGUEST USB $($B cat /sys/bus/pci/devices/0000:00:03.0/usb*/*-*/product 2>/dev/null) irqs:$($B grep 0000:00:03.0 /proc/interrupts | $B tr -s ' ')"
 $B ip addr add 10.42.0.50/24 dev eth0; $B ip link set eth0 up
 i=0; until $B ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 1; done
 ls_xen=$($B ls /dev/xen 2>&1 | $B tr '\n' ' '); echo "SIMGUEST dev-xen: $ls_xen"
@@ -104,10 +115,14 @@ if [ -e /picture ]; then
   # dom0 now kills the presenter. Reads of a device nobody serves give ff;
   # if they were left unanswered, this CPU would never get past one.
   gpu=/sys/bus/pci/devices/0000:00:01.0/config; i=0
+  # Three CPUs hammer it meanwhile, so that accesses are always in flight.
+  for c in 1 2 3; do (while [ ! -e /quiet ]; do $B dd if=$gpu of=/dev/null bs=64 count=1 2>/dev/null; done) & done
   until [ "$($B dd if=$gpu bs=2 count=1 2>/dev/null | $B od -An -tx1 | $B tr -d ' ')" = ffff ] || [ $i -ge 60 ]; do
     i=$((i+1)); $B sleep 0.5; done
+  : > /quiet; [ $i -lt 60 ] && for c in 0 1 2 3; do $B taskset -c $c $B true || i=60; done
   [ $i -lt 60 ] && echo "SIMGUEST outlived its screen"
 fi
+echo "SIMGUEST DONE"
 while :; do $B sleep 60; done
 G
 chmod 755 groot/init
@@ -127,6 +142,7 @@ mkdir -p state/{log,state,vtpm}; touch state/.rotten-apple-state
 sed -e 's/^delay_after_boot.*/&\npresent_on_panel   = true/' \
     -e 's|^\[boot\]|[[storage.extra_disks]]\nkind = "block"\nsource = "/dev/loop5"\nmode = "ro"\n\n&|' \
     "$REPO/scripts/sim/sim-guest.toml" > state/sim-guest.toml
+[[ $pass -eq 1 ]] && printf '\n[[pci_passthrough]]\ndevice = "%s"\n' 0000:01:10.0 0000:00:1d.0 >> state/sim-guest.toml
 truncate -s 96M state.img; mke2fs -q -t ext4 -d state state.img
 truncate -s 8M guest-esp.img; mkfs.vfat guest-esp.img >/dev/null
 truncate -s 32M outbox.img; mke2fs -q -t ext4 -L ra-outbox outbox.img
@@ -162,26 +178,55 @@ rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
 [[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
-modprobe -S "$KVER" --show-depends bochs | awk '$1=="insmod"{print $2}' | {
+sim_modules=bochs; [[ $pass -eq 1 ]] && sim_modules="bochs igb"
+for m in $sim_modules; do modprobe -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
 printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; done\nexec /init.image\n' > ov/init
+if [[ $pass -eq 1 ]]; then
+    cat > ov/init.slice <<'K'
+#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t sysfs s /sys
+for p in /sys/bus/pci/drivers/igb/0000:*; do
+    $B ip link set $($B ls $p/net) up; echo 1 > $p/sriov_numvfs; $B readlink $p/virtfn0
+done
+$B umount /sys
+K
+    chmod 755 ov/init.slice
+    sed -i 's|^exec |/init.slice\n&|' ov/init
+fi
 if [[ $virtio -eq 1 ]]; then
     cat > ov/init.kill <<'K'
 #!/bin/busybox sh
-L=/var/lib/rotten-apple/log B=/bin/busybox PATH=/usr/bin:/bin
+L=/var/lib/rotten-apple/log B=/bin/busybox PATH=/usr/sbin:/usr/bin:/sbin:/bin
 until $B grep -q 'SIMGUEST MOUSE' $L/console/* 2>/dev/null; do $B sleep 1; done
 $B sleep 4
 p=$(pgrep -o -f 'rotten-apple presenter')
 echo "sim: killing presenter $p of: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
 $B kill -9 $p; $B sleep 5
+xl vcpu-list >> $L/sim-kill.log 2>&1; $B sleep 2; xl vcpu-list >> $L/sim-kill.log 2>&1
 echo "sim: left: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
 while :; do $B sync; $B sleep 3; done
 K
     chmod 755 ov/init.kill
     sed -i 's|^exec |/init.kill </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 fi
+# Power off as soon as everything is on the state volume.
+cat > ov/init.done <<'K'
+#!/bin/busybox sh
+L=/var/lib/rotten-apple/log B=/bin/busybox
+until $B grep -q 'SIMGUEST DONE' $L/console/* 2>/dev/null; do
+    # No guest, nothing to wait for.
+    $B grep -q 'create_new rc=-' $L/cockpit-stderr.log 2>/dev/null && { $B sleep 2; $B sync; echo o > /proc/sysrq-trigger; }
+    $B sleep 1
+done
+[ ! -e /init.kill ] || until $B grep -q '^sim: left' $L/sim-kill.log 2>/dev/null; do $B sleep 1; done
+$B sleep 2; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
+K
+chmod 755 ov/init.done
+sed -i 's|^exec |/init.done </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
@@ -191,9 +236,17 @@ rm -f mon.sock
     i=$((i+1))
     { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; } | socat - UNIX-CONNECT:mon.sock || true
 done >/dev/null 2>&1) & wiggle=$!
-timeout "$TIMEOUT" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 5120 -smp 4 \
+machine=q35,accel=kvm devices=()
+if [[ $pass -eq 1 ]]; then
+    machine+=,kernel-irqchip=split
+    devices=(-device intel-iommu,intremap=on,caching-mode=on -device pcie-root-port,id=rp,bus=pcie.0,chassis=1
+        -netdev user,id=slice -device igb,bus=rp,netdev=slice
+        # A whole device, which dom0 has a driver for, with plain MSI like an Intel GPU.
+        -device nec-usb-xhci,id=usb,bus=pcie.0,addr=1d.0,msix=off,msi=on -device usb-tablet,bus=usb.0)
+fi
+timeout "$TIMEOUT" qemu-system-x86_64 -machine $machine "${devices[@]}" -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
-    -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 console=com1,vga com1=115200,8n1" \
+    -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 iommu=verbose guest_loglvl=all console=com1,vga com1=115200,8n1" \
     -drive file=scratch.img,format=raw,if=virtio -drive file=esp.img,format=raw,if=virtio \
     -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
     -chardev socket,id=tpmc,path="$W/tpm-cmd.sock.ctrl" -tpmdev emulator,id=tpm0,chardev=tpmc \
@@ -224,6 +277,13 @@ else
     check "the guest outlives a killed presenter" 'SIMGUEST outlived its screen' logs/guest.log
     check "a presenter was there to kill"       'sim: killing presenter [0-9]+' logs/log/sim-kill.log
     check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log
+fi
+if [[ $pass -eq 1 ]]; then
+    check "the cockpit gave the slice to the guest" 'attached to domain 1 at PCI 00:02.0' logs/log/passthrough.log
+    check "the guest's driver turned on its interrupts" "guest's driver has turned on MSI-X" logs/log/passthrough.log
+    check "the guest reached the network with it"  'SIMGUEST SLICE .* ping=0' logs/guest.log
+    check "a whole device works too, with plain MSI" 'SIMGUEST USB QEMU USB Tablet irqs:.*PCI-MSI-' logs/guest.log
+    cat logs/log/passthrough.log || true
 fi
 check "a peer without the token gets nothing" 'stranger got 0 bytes'    logs/guest.log
 check "the presenter refused that peer"      'evclone: refused 10.42'  logs/log/presenter.log

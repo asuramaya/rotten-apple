@@ -15,6 +15,7 @@ mod enroll;
 mod guest_unlock;
 mod input_clone;
 mod key_bridge;
+mod passthrough;
 mod submit;
 mod usbip_yubikey;
 mod virtio_screen;
@@ -44,6 +45,17 @@ struct Cli {
 enum Commands {
     /// Inspect host state: distro, UEFI, IOMMU, GPU, disk space, etc.
     Detect,
+
+    /// Hand a real PCI function to a PVH guest that has not started yet, and
+    /// serve it until the guest is gone (dom0; the cockpit runs this).
+    Passthrough {
+        domid: u32,
+        /// The function's address in dom0, e.g. 0000:00:02.1
+        bdf: String,
+        /// The PCI slot the guest finds it in, 2 to 6.
+        #[arg(long, default_value_t = 2)]
+        slot: u8,
+    },
 
     /// Interim guest-desktop presenter (dom0): minimal VNC client that
     /// paints a guest's headless desktop onto /dev/fb0 (VT2) and injects
@@ -768,6 +780,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Passthrough { domid, bdf, slot } => match passthrough::run(domid, &bdf, slot) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("passthrough: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Presenter { domid, devid, vt, capture, no_input, virtio_gpu } => {
             match &capture {
                 Some(d) => println!(

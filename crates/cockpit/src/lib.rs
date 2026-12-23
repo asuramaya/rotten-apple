@@ -2308,7 +2308,7 @@ fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
              presenter fault, not guest). See {log}"));
     }
 
-    if virtio && !wait_for_virtio_gpu(domid, || presenter_serving(presenter_pattern, &name)) {
+    if virtio && !wait_for_node(domid, VIRTIO_GPU_READY_NODE, || presenter_serving(presenter_pattern, &name)) {
         eprintln!("desktop: no virtio-gpu for domid {domid}, using vdispl. See {log}");
         // The restart below replaces whatever is left of that presenter.
         let _ = Command::new("pkill").args(["-TERM", "-f", presenter_pattern]).status();
@@ -2362,8 +2362,42 @@ pub const VIRTIO_GPU_READY_NODE: &str = "data/rotten-apple/virtio-gpu";
 /// on the panel. A file, because a lift rewrites the guest's manifest.
 const VIRTIO_GPU_SWITCH: &str = "/esp/rotten-apple/virtio-gpu";
 
-fn wait_for_virtio_gpu(domid: u32, alive: impl Fn() -> bool) -> bool {
-    let node = format!("/local/domain/{domid}/{VIRTIO_GPU_READY_NODE}");
+/// As [`VIRTIO_GPU_READY_NODE`], for `rotten-apple passthrough`.
+pub fn passthrough_ready_node(slot: u8) -> String {
+    format!("data/rotten-apple/passthrough-{slot}")
+}
+
+fn is_pvh(p: &Profile) -> bool {
+    use rotten_apple_backend_xen::{select_mode, LsblkProbe, XenDomainMode};
+    matches!(select_mode(p, &LsblkProbe).mode, XenDomainMode::Pvh)
+}
+
+/// Give a new, still paused PVH guest the PCI functions its manifest claims,
+/// from slot 2 up (the virtio-gpu is in 1). One helper process each.
+fn attach_pci_functions(domid: u32, functions: &[String]) -> Vec<EventEntry> {
+    const LOG: &str = "/var/lib/rotten-apple/log/passthrough.log";
+    let start = |slot: u8, bdf: &String| -> std::io::Result<bool> {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(LOG)?;
+        let mut child = std::process::Command::new("setsid")
+            .args(["/usr/local/bin/rotten-apple", "passthrough", &domid.to_string(), bdf, "--slot", &slot.to_string()])
+            .stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
+        let ready = {
+            let child = std::cell::RefCell::new(&mut child);
+            wait_for_node(domid, &passthrough_ready_node(slot), || matches!(child.borrow_mut().try_wait(), Ok(None)))
+        };
+        // Collect it whenever it ends, or it would stay a zombie.
+        std::thread::spawn(move || child.wait());
+        Ok(ready)
+    };
+    functions.iter().zip(2u8..).map(|(bdf, slot)| match start(slot, bdf) {
+        Ok(true) => EventEntry::success(&format!("gave {bdf} to domid {domid}")),
+        Ok(false) => EventEntry::error(&format!("could not give {bdf} to domid {domid}; see {LOG}")),
+        Err(e) => EventEntry::error(&format!("could not give {bdf} to domid {domid}: {e}")),
+    }).collect()
+}
+
+fn wait_for_node(domid: u32, node: &str, alive: impl Fn() -> bool) -> bool {
+    let node = format!("/local/domain/{domid}/{node}");
     for _ in 0..50 {
         let out = std::process::Command::new("xenstore-read").arg(&node).output();
         if out.is_ok_and(|o| o.status.success()) { return true; }
@@ -2651,6 +2685,15 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                             // show it was read, then zeroes + detaches it.
                             after_create_release_rakey(&p, &h.0,
                                 &|d| spawn_unlock_release(d, msg_tx));
+                            // libxl does this itself for PV and HVM.
+                            let functions = p.claimed_pci_functions().unwrap_or_default();
+                            if !functions.is_empty() && is_pvh(&p)
+                                && let Some(domid) = handle_to_domid(&h)
+                            {
+                                for e in attach_pci_functions(domid, &functions) {
+                                    let _ = msg_tx.send(Msg::Event(e));
+                                }
+                            }
                             // Still paused: give a guest that belongs on the
                             // panel its screen and keyboard NOW, so its drivers
                             // find a live backend at first probe. Best effort:

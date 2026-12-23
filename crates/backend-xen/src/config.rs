@@ -344,6 +344,10 @@ impl DomainConfigPlan {
         const HOST_RESERVE_MB: u64 = 5120;
 
         self.max_memkb = match profile.resources.memory_max_bytes {
+            // A device writes to memory without asking, so all of it has to
+            // be there: libxl refuses passthrough with populate-on-demand,
+            // which is what a ceiling above the target means.
+            _ if !self.pci_devices.is_empty() => self.target_memkb,
             Some(b) => (b / 1024).max(self.target_memkb),
             None => {
                 let host_cap_kb =
@@ -637,10 +641,13 @@ fn default_bridge_name_from(sys_class_net: &std::path::Path) -> String {
 
 /// A PVH guest has no ACPI host bridge, and with ACPI routing on Linux then
 /// never scans its PCI bus. `pci=noacpi` makes it look for itself, which is
-/// how it finds our virtio-gpu (nested Xen 4.20, 2026-12-22).
+/// how it finds our virtio-gpu and any function handed to it (nested Xen 4.20,
+/// 2026-12-22).
 fn guest_cmdline(profile: &Profile) -> Option<String> {
     let given = profile.boot.cmdline.clone();
-    if profile.gpu.mode != "virtio" {
+    let has_pci = profile.gpu.mode == "virtio"
+        || profile.claimed_pci_functions().is_ok_and(|f| !f.is_empty());
+    if !has_pci {
         return given;
     }
     Some(format!("{} pci=noacpi", given.unwrap_or_default()).trim_start().to_string())
@@ -1051,7 +1058,10 @@ impl OwnedDomainConfig {
             // power_mgmt=false is the right default for GPUs (don't let
             // the guest D3-suspend the iGPU; that breaks dom0 if the
             // device ever rebinds).
-            if !plan.pci_devices.is_empty() {
+            // libxl knows no passthrough for PVH. There, iommu_flag.rs gets
+            // the guest its IOMMU context, and `rotten-apple passthrough`
+            // attaches each function before the guest starts.
+            if !plan.pci_devices.is_empty() && !matches!(plan.mode, XenDomainMode::Pvh) {
                 let n = plan.pci_devices.len();
                 let arr = libc::calloc(n, std::mem::size_of::<sys::libxl_device_pci>())
                     as *mut sys::libxl_device_pci;
@@ -1185,7 +1195,8 @@ mod tests {
         // The operator's ask (2026-07-20): the guest sat at 16G/4vcpu
         // while the host idled on 44G free — max was registered equal to
         // target, so the ceiling was the boot allocation forever.
-        let p = ubuntu_profile(); // 8G active, 4 vcpus, no maxima
+        let mut p = ubuntu_profile(); // 8G active, 4 vcpus, no maxima
+        p.gpu.mode = "none".into(); // a real device rules the headroom out
         let mut plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
         assert_eq!(plan.max_memkb, plan.target_memkb, "pure default: balloon-down only");
 
@@ -1276,6 +1287,16 @@ mod tests {
             [tpm]
             mode = "none"
         "#)
+    }
+
+    #[test]
+    fn a_guest_with_a_real_device_gets_all_its_memory_at_once() {
+        let mut p = direct_boot_profile();
+        p.pci_passthrough.push(rotten_apple_manifest::PciPassthrough { device: "00:02.1".into(), description: None });
+        let mut plan = DomainConfigPlan::from_profile(&p, XenDomainMode::Pvh).unwrap();
+        assert!(plan.cmdline.as_deref().unwrap().ends_with(" pci=noacpi"));
+        plan.open_host_headroom(&p, 65220, 20);
+        assert_eq!(plan.max_memkb, plan.target_memkb);
     }
 
     #[test]

@@ -49,8 +49,11 @@ pub mod inputcfg;
 pub mod inputevent;
 pub mod ioreq;
 pub mod pciconfig;
+pub mod passthrough;
+pub mod pthost;
 pub mod probe;
 pub mod safety;
+mod server;
 pub mod sys;
 pub mod virtqueue;
 

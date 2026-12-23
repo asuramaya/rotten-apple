@@ -175,7 +175,7 @@ impl HypervisorBackend for XenBackend {
         // libxl_domain_config we just built; ao_how/aop_console_how NULL
         // means blocking semantics with no console attach. libxl reads
         // d_config and writes domid on success.
-        let rc = unsafe {
+        let mut create = || unsafe {
             sys::libxl_domain_create_new(
                 raw_ctx,
                 owned.raw_mut(),
@@ -183,6 +183,13 @@ impl HypervisorBackend for XenBackend {
                 ptr::null(),
                 ptr::null(),
             )
+        };
+        let rc = if plan.pci_devices.is_empty() || !matches!(plan.mode, crate::mode::XenDomainMode::Pvh) {
+            create()
+        } else {
+            let (rc, done) = crate::iommu_flag::with_iommu(create);
+            if !done { eprintln!("create_guest {}: no IOMMU context; its PCI devices will be refused", plan.name); }
+            rc
         };
         eprintln!("create_guest {}: libxl_domain_create_new rc={rc}", plan.name);
         // owned + _mem_reservation drop here regardless — dispose is required,

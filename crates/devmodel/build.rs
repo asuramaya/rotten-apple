@@ -44,6 +44,11 @@ fn main() {
         .allowlist_function("xc_interface_open")
         .allowlist_function("xc_interface_close")
         .allowlist_function("xc_domain_getinfo_single")
+        // Handing a real PCI device to a guest (passthrough.rs).
+        .allowlist_function("xc_(de)?assign_device")
+        .allowlist_function("xc_domain_(iomem_permission|memory_mapping)")
+        .allowlist_function("xc_physdev_(map_pirq_msi|unmap_pirq)")
+        .allowlist_function("xc_domain_(update|unbind)_msi_irq")
         .allowlist_type("xendevicemodel_.*")
         .allowlist_type("xenforeignmemory_.*")
         .allowlist_type("xenevtchn_.*")

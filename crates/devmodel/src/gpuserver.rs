@@ -1,6 +1,6 @@
 //! Serve one virtio-gpu to a guest over Xen's ioreq interface.
 //!
-//! Three parties:
+//! Three parties (the first and last are [`crate::server`]):
 //!
 //! - **This thread** answers the guest's register accesses. A vCPU is stopped
 //!   until each one is answered, so nothing slow happens here.
@@ -17,14 +17,12 @@ use crate::gpu::{self, Display, Gpu, Screen};
 use crate::guestmem::{GuestMem, Region, PAGE};
 use crate::ioreq::{self, DecodedIoreq, IoreqType};
 use crate::pciconfig::{self, MsixOutcome, PciFunction};
-use crate::probe::{self, Handles, IoreqServer, MappedPage};
+use crate::server::Server;
 use crate::sys;
 use crate::virtqueue::{Queue, QueueLayout};
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CONTROL_QUEUE: usize = 0;
 const CURSOR_QUEUE: usize = 1;
@@ -279,110 +277,20 @@ impl Drop for ForeignMem {
     }
 }
 
-/// Fork the reaper and wait until it is ready. The returned descriptor is
-/// what it watches: it closes when this process ends, however that happens.
-///
-/// # Safety
-/// The process must still be single-threaded.
-unsafe fn spawn_reaper(
-    evtchn: *mut sys::xenevtchn_handle,
-    bound: &[(sys::evtchn_port_t, u32)],
-    domid: u32,
-    id: sys::ioservid_t,
-    max_vcpu_id: u32,
-    log: &mut dyn FnMut(&str),
-) -> Result<OwnedFd, String> {
-    let pipe = || -> Result<(OwnedFd, OwnedFd), String> {
-        let mut p = [0; 2];
-        // SAFETY: a valid array of two; the descriptors are fresh and ours.
-        unsafe {
-            if libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-                return Err(format!("pipe: {}", std::io::Error::last_os_error()));
-            }
-            Ok((OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])))
-        }
-    };
-    let (alive_rx, alive_tx) = pipe()?;
-    let (ready_rx, ready_tx) = pipe()?;
-    // SAFETY: single-threaded, per this function's contract.
-    match unsafe { libc::fork() } {
-        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
-        0 => {
-            drop(alive_tx);
-            drop(ready_rx);
-            // Out of the way of signals meant for the process group.
-            // SAFETY: plain libc calls in our own process.
-            unsafe {
-                libc::setsid();
-                for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2] {
-                    libc::signal(s, libc::SIG_IGN);
-                }
-            }
-            // Mappings do not survive a fork, so everything but the event
-            // channels is opened again here.
-            let ready = Handles::open().and_then(|h| MappedPage::map(&h, domid, id).map(|p| (h, p)));
-            let (h, page) = match ready {
-                Ok(v) => v,
-                Err(e) => { log(&format!("gpu reaper: {e}")); std::process::exit(1) }
-            };
-            // SAFETY: writes one byte to our own pipe.
-            unsafe { libc::write(ready_tx.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
-            drop(ready_tx);
-            let mut f = std::fs::File::from(alive_rx);
-            let _ = f.read(&mut [0u8]); // returns at end of file
-            for vcpu in probe::reap_pending_slots(max_vcpu_id, |v| page.slot(v), log).to_notify {
-                if let Some((port, _)) = bound.iter().find(|(_, v)| *v == vcpu) {
-                    // SAFETY: bound before the fork on a file we still hold.
-                    unsafe { sys::xenevtchn_notify(evtchn, *port) };
-                }
-            }
-            drop(page);
-            drop(IoreqServer::adopt(&h, domid, id));
-            log("gpu reaper: device removed");
-            std::process::exit(0)
-        }
-        _ => {
-            drop(alive_rx);
-            drop(ready_tx);
-            let mut b = [0u8; 1];
-            match std::fs::File::from(ready_rx).read(&mut b) {
-                Ok(1) => Ok(alive_tx),
-                _ => Err("the reaper did not start".into()),
-            }
-        }
-    }
-}
-
-/// A device attached to a guest that has not started yet.
+/// The virtio-gpu, attached to a guest that has not started yet.
 pub struct Attached {
-    handles: Handles,
-    page: MappedPage,
-    bound: Vec<(sys::evtchn_port_t, u32)>,
-    domid: u32,
+    server: Server,
     bar0: u32,
-    _alive: OwnedFd,
 }
 
-/// Register the device. Call this while the guest is still paused, because
-/// Linux looks for PCI devices once, early in its boot, and from a process
-/// that has not started any threads, because this forks.
+/// Register the device. See [`Server::attach`] for when to call this.
 pub fn attach(domid: u32, log: &mut dyn FnMut(&str)) -> Result<Attached, String> {
-    let handles = Handles::open()?;
-    let max_vcpu_id = handles.max_vcpu_id(domid)?;
-    let mut server = IoreqServer::create(&handles, domid)?;
-    let page = MappedPage::map(&handles, domid, server.id)?;
-    server.map_port_range(ioreq::CONF1_CONFIG_ADDRESS_PORT_START, ioreq::CONF1_CONFIG_DATA_PORT_END)?;
-    server.map_pcidev(0, 0, 0, 0)?;
-    server.map_pcidev(0, 0, GPU_SLOT, 0)?;
     let bar0 = sys::HVM_BELOW_4G_MMIO_START;
-    server.map_mmio_range(u64::from(bar0), u64::from(pciconfig::BAR0_SIZE))?;
-    let bound = server.enable_and_bind(&page, max_vcpu_id)?;
-    // SAFETY: this function's contract.
-    let alive = unsafe { spawn_reaper(handles.xce, &bound, domid, server.id, max_vcpu_id, log)? };
-    // From here the reaper removes the device, not us.
-    std::mem::forget(server);
+    let mmio = [(u64::from(bar0), u64::from(pciconfig::BAR0_SIZE))];
+    // SAFETY: this function's contract is that one's.
+    let server = Server::attach(domid, GPU_SLOT, &mmio, "gpu", log)?;
     log(&format!("gpu: virtio-gpu attached to domain {domid} at PCI 00:0{GPU_SLOT}.0"));
-    Ok(Attached { handles, page, bound, domid, bar0, _alive: alive })
+    Ok(Attached { server, bar0 })
 }
 
 impl Attached {
@@ -395,16 +303,17 @@ impl Attached {
         quit: impl Fn() -> bool,
         log: impl Fn(&str) + Clone + Send + 'static,
     ) -> Result<(), String> {
+        let domid = self.server.domid;
         let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, screen.features(), &gpu::config())));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut regs = Registers {
             bridge: pciconfig::host_bridge_function(),
             gpu: function.clone(),
             bar0: u64::from(self.bar0),
-            injector: Injector::open(self.domid)?,
+            injector: Injector::open(domid)?,
             work: tx,
         };
-        let (mem, injector) = (ForeignMem::open(self.domid)?, Injector::open(self.domid)?);
+        let (mem, injector) = (ForeignMem::open(domid)?, Injector::open(domid)?);
         let device = {
             let log = log.clone();
             std::thread::spawn(move || {
@@ -413,35 +322,8 @@ impl Attached {
                 Ok::<(), String>(())
             })
         };
-        let mut latch = 0u32;
-        // Every access is offered to the log; only trouble is worth keeping.
-        let mut trouble = |l: &str| if l.starts_with("ANOMALY") || l.starts_with("PANIC") { log(l) };
-        let mut checked = Instant::now();
-        let result = loop {
-            if quit() || device.is_finished() {
-                break Ok(());
-            }
-            // Holding a dead guest's memory would keep it from going away.
-            if checked.elapsed() > Duration::from_millis(500) {
-                checked = Instant::now();
-                if !self.handles.is_alive(self.domid) {
-                    log("gpu: the guest is gone");
-                    break Ok(());
-                }
-            }
-            let port = match self.handles.next_event(500) {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
-                Err(e) => break Err(e),
-            };
-            let Some(&(_, vcpu)) = self.bound.iter().find(|(p, _)| *p == port) else { continue };
-            let answered = probe::dispatch_one_ioreq_with(self.page.slot(vcpu), vcpu, &mut latch, &mut trouble,
-                |d, is_ca, lane, latch| regs.respond(d, is_ca, lane, latch));
-            if answered {
-                // SAFETY: a port bound on this handle.
-                unsafe { sys::xenevtchn_notify(self.handles.xce, port) };
-            }
-        };
+        let result = self.server.serve(|| quit() || device.is_finished(), &log,
+            |d, is_ca, lane, latch| regs.respond(d, is_ca, lane, latch));
         drop(regs); // ends the device thread, which gives the panel back
         match device.join() {
             Ok(r) => result.and(r),

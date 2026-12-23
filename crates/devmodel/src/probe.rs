@@ -74,7 +74,7 @@ pub(crate) struct Handles {
     dmod: *mut sys::xendevicemodel_handle,
     fmem: *mut sys::xenforeignmemory_handle,
     pub(crate) xce: *mut sys::xenevtchn_handle,
-    xch: *mut sys::xc_interface,
+    pub(crate) xch: *mut sys::xc_interface,
 }
 
 impl Handles {
@@ -317,6 +317,13 @@ impl<'a> IoreqServer<'a> {
             }
             Ok((local as sys::evtchn_port_t, vcpu))
         }).collect()
+    }
+
+    /// Send it no more accesses. Those already waiting stay ours to answer.
+    pub(crate) fn disable(&mut self) {
+        // SAFETY: a live handle and our own server.
+        unsafe { sys::xendevicemodel_set_ioreq_server_state(self.handles.dmod, self.domid as sys::domid_t, self.id, 0) };
+        self.enabled = false;
     }
 
     /// Take over a server created earlier, to be removed on drop.
@@ -658,6 +665,11 @@ pub(crate) fn reap_pending_slots(
         }
     }
     outcome
+}
+
+/// Has every vCPU taken its answer?
+pub(crate) fn nothing_pending(max_vcpu_id: u32, slot_for: impl Fn(u32) -> *mut sys::ioreq) -> bool {
+    (0..=max_vcpu_id).all(|v| ioreq::IoreqState::from_raw(read_slot(slot_for(v)).state) == ioreq::IoreqState::None)
 }
 
 /// Fork a reaper/worker pair and, in the reaper, block until the worker

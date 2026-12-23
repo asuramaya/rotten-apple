@@ -36,6 +36,7 @@ pub mod config;
 pub mod ctx;
 pub mod backend;
 pub mod forensics;
+mod iommu_flag;
 pub mod mode;
 
 pub use backend::XenBackend;

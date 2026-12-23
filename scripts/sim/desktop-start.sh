@@ -179,7 +179,7 @@ truncate -s 64M root.img bootp.img
 gzip -dc "$(find /boot -maxdepth 1 -name 'xen-*.gz' | sort | tail -1)" > xen
 cp "$ESP/vmlinuz" vmlinuz; cp "$ESP/initrd.cpio.gz" dom0.cpio.gz; chmod u+w vmlinuz dom0.cpio.gz
 rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
-[[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/
+[[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/rotten-apple
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
 sim_modules=bochs; [[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules="bochs igb"

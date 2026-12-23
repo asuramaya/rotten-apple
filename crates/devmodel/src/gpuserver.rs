@@ -13,7 +13,7 @@
 //!   the worker as in [`crate::probe`], so that the pid our supervisor started
 //!   is the one doing the work and receiving its signals.
 
-use crate::gpu::{self, Display, Gpu, Screen};
+use crate::gpu::{self, Display, Gpu, Screen, VIRTIO_GPU_F_EDID};
 use crate::guestmem::{GuestMem, Region, PAGE};
 use crate::ioreq::{self, DecodedIoreq, IoreqType};
 use crate::pciconfig::{self, MsixOutcome, PciFunction};
@@ -24,6 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+const VIRTIO_GPU_EVENT_DISPLAY: u8 = 1;
 const CONTROL_QUEUE: usize = 0;
 const CURSOR_QUEUE: usize = 1;
 const GPU_SLOT: u8 = 1;
@@ -200,18 +201,31 @@ fn device_thread<D: Display>(
     log: impl Fn(&str),
 ) {
     let mut queues: [Option<Queue>; 2] = [None, None];
+    /// A configuration change, in place of a queue.
+    const CONFIG: usize = usize::MAX;
     let interrupt = |q: usize| {
         let o = {
             let mut f = lock(&function);
-            match f.common_cfg.queue_vector(q).filter(|v| *v < pciconfig::MSIX_VECTOR_COUNT) {
+            let vector = if q == CONFIG { f.common_cfg.config_vector() } else { f.common_cfg.queue_vector(q) };
+            match vector.filter(|v| *v < pciconfig::MSIX_VECTOR_COUNT) {
                 Some(v) if f.msix.enabled => f.msix.raise(v),
                 _ => return,
             }
         };
         injector.send(o);
     };
+    let beat = Duration::from_millis(200);
+    let mut ticked = std::time::Instant::now();
     loop {
-        match work.recv_timeout(Duration::from_millis(200)) {
+        // By the clock: a busy guest leaves no pause to time out in.
+        if ticked.elapsed() >= beat {
+            ticked = std::time::Instant::now();
+            if let Some(screens) = gpu.display.tick() && gpu.set_screens(screens) {
+                lock(&function).config_event(VIRTIO_GPU_EVENT_DISPLAY);
+                interrupt(CONFIG);
+            }
+        }
+        match work.recv_timeout(beat) {
             Ok(Work::Start(layouts)) => {
                 for (q, l) in layouts.into_iter().enumerate().take(2) {
                     queues[q] = l.and_then(|l| Queue::new(&mem, l).map_err(|e| log(&format!("gpu: queue {q}: {e}"))).ok());
@@ -225,7 +239,7 @@ fn device_thread<D: Display>(
                 log("gpu: reset by the guest");
                 let _ = done.send(());
             }
-            Err(RecvTimeoutError::Timeout) => gpu.display.tick(),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // Until both are empty. The cursor goes first, and again after every
@@ -304,7 +318,7 @@ impl Attached {
         log: impl Fn(&str) + Clone + Send + 'static,
     ) -> Result<(), String> {
         let domid = self.server.domid;
-        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, gpu::features(&screens), &gpu::config(&screens))));
+        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, VIRTIO_GPU_F_EDID, &gpu::config(&screens))));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut regs = Registers {
             bridge: pciconfig::host_bridge_function(),

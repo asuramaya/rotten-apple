@@ -872,29 +872,19 @@ impl KmsSink {
         Ok(Self::over(DrmDevice::probe()?, log))
     }
 
-    /// One sink per monitor, in the order of `panels`, all on the first one's
-    /// card. The first must work; another that does not is `None`.
-    pub fn open_panels(panels: &[Panel], log: impl Fn(&str) + Clone + 'static) -> Result<Vec<Option<Self>>, String> {
-        let first = panels.first().ok_or("no monitor")?;
-        if first.connector_id == 0 {
-            return Ok(vec![Some(Self::open(Box::new(log))?)]);
-        }
-        let card = Card::open(&first.card)?;
-        let mut used = Vec::new();
-        let mut sinks = Vec::new();
-        for (i, p) in panels.iter().enumerate() {
-            let named = { let (log, name) = (log.clone(), p.name.clone()); move |l: &str| log(&format!("{name}: {l}")) };
-            match DrmDevice::on_card(&card, Some(p.connector_id), &mut used) {
-                Ok(mut d) => {
-                    d.extra = i > 0;
-                    sinks.push(Some(Self::over(d, Box::new(named))));
-                }
-                Err(e) if i == 0 => return Err(format!("{}: {e}", p.name)),
-                Err(e) => { named(&format!("stays dark: {e}")); sinks.push(None); }
-            }
-        }
-        Ok(sinks)
+    /// Light one particular monitor: the main one, or another `beside` those
+    /// that are already lit, on their card.
+    pub fn open_panel(p: &Panel, beside: &[&KmsSink], log: Box<dyn Fn(&str)>) -> Result<Self, String> {
+        if p.connector_id == 0 { return Self::open(log); }
+        let card = match beside.first() { Some(k) => k.ops.card.clone(), None => Card::open(&p.card)? };
+        let used: Vec<u32> = beside.iter().flat_map(|k| [k.ops.crtc_id, k.ops.plane_id]).collect();
+        let mut dev = DrmDevice::on_card(&card, Some(p.connector_id), &used)?;
+        dev.extra = !beside.is_empty();
+        Ok(Self::over(dev, log))
     }
+
+    /// This monitor takes the place of the main one.
+    pub fn become_main(&mut self) { self.ops.extra = false; }
 
     fn over(dev: DrmDevice, log: Box<dyn Fn(&str)>) -> Self {
         log(&format!(
@@ -931,6 +921,79 @@ pub fn panels() -> Vec<Panel> {
 }
 
 fn panels_in(drm: &std::path::Path) -> Vec<Panel> {
+    let mut panels = connected_in(drm);
+    if let Some(first) = panels.first().cloned() {
+        panels.retain(|p| p.card == first.card);
+        // Without numbers there is no telling them apart later.
+        if panels.iter().any(|p| p.connector_id == 0) { panels.truncate(1); }
+    }
+    panels
+}
+
+/// As many monitors as a guest can have; the rest stay dark.
+pub const MAX_PANELS: usize = 4;
+
+/// Follows monitors as they are plugged in and out. Each keeps its place
+/// while it is connected; a new one gets the first free place.
+pub struct Monitors {
+    drm: std::path::PathBuf,
+    card: String,
+    places: Vec<Option<Panel>>,
+    /// The connectors that had a monitor at the last look.
+    seen: std::collections::BTreeSet<String>,
+}
+
+impl Monitors {
+    pub fn new(panels: Vec<Panel>) -> Self {
+        Self::watching("/sys/class/drm".into(), panels)
+    }
+
+    fn watching(drm: std::path::PathBuf, panels: Vec<Panel>) -> Self {
+        let card = panels.first().map(|p| p.card.clone()).unwrap_or_default();
+        let seen = panels.iter().map(|p| format!("{}-{}", p.card, p.name)).collect();
+        let mut places: Vec<_> = panels.into_iter().map(Some).collect();
+        places.resize(MAX_PANELS, None);
+        Monitors { drm, card, places, seen }
+    }
+
+    pub fn places(&self) -> &[Option<Panel>] { &self.places }
+
+    /// Look again. True if something changed. Cheap while nothing does: it
+    /// reads what the kernel already knows, one small file per connector.
+    pub fn poll(&mut self) -> bool {
+        // Numberless, so never more than the main one.
+        if self.places.iter().flatten().any(|p| p.connector_id == 0) { return false; }
+        let prefix = format!("{}-", self.card);
+        let Ok(entries) = std::fs::read_dir(&self.drm) else { return false };
+        let names = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix));
+        let read = |n: &str, f: &str| std::fs::read_to_string(self.drm.join(n).join(f)).unwrap_or_default();
+        let now: std::collections::BTreeSet<String> = names.filter(|n| read(n, "status").trim() == "connected").collect();
+        if now == self.seen { return false; }
+        // The kernel notices the plug by itself, but asks the monitor what it
+        // is (or forgets the last one) only when told to look.
+        for n in now.symmetric_difference(&self.seen) {
+            if !now.contains(n) || read(n, "modes").is_empty() {
+                let _ = std::fs::write(self.drm.join(n).join("status"), "detect");
+            }
+        }
+        self.seen = now;
+        let mut found = connected_in(&self.drm);
+        found.retain(|p| p.card == self.card && p.connector_id != 0);
+        let before = self.places.clone();
+        for p in &mut self.places {
+            match p.as_ref().and_then(|p| found.iter().position(|f| f == p)) {
+                Some(i) => { found.remove(i); }
+                None => *p = None,
+            }
+        }
+        for p in found {
+            if let Some(free) = self.places.iter_mut().find(|p| p.is_none()) { *free = Some(p); }
+        }
+        self.places != before
+    }
+}
+
+fn connected_in(drm: &std::path::Path) -> Vec<Panel> {
     let Ok(entries) = std::fs::read_dir(drm) else { return Vec::new() };
     let mut found: Vec<_> = entries
         .filter_map(|e| {
@@ -952,13 +1015,7 @@ fn panels_in(drm: &std::path::Path) -> Vec<Panel> {
         })
         .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut panels: Vec<Panel> = found.into_iter().map(|f| f.1).collect();
-    if let Some(first) = panels.first().cloned() {
-        panels.retain(|p| p.card == first.card);
-        // Without numbers there is no telling them apart later.
-        if panels.iter().any(|p| p.connector_id == 0) { panels.truncate(1); }
-    }
-    panels
+    found.into_iter().map(|f| f.1).collect()
 }
 
 // ------------------------------------------------------------------ real DRM
@@ -1066,7 +1123,7 @@ impl DrmDevice {
         });
         let mut why = String::from("no /dev/dri/card*");
         for c in cards {
-            match Card::open(&c).and_then(|card| Self::on_card(&card, None, &mut Vec::new())) {
+            match Card::open(&c).and_then(|card| Self::on_card(&card, None, &[])) {
                 Ok(d) => return Ok(d),
                 Err(e) => why = format!("{c}: {e}"),
             }
@@ -1075,8 +1132,8 @@ impl DrmDevice {
     }
 
     /// Set up connector `wanted`, or the main one. `used` has the CRTCs and
-    /// planes of the monitors set up before it, and gets this one's.
-    fn on_card(card: &Rc<Card>, wanted: Option<u32>, used: &mut Vec<u32>) -> Result<Self, String> {
+    /// planes of the monitors that are already lit.
+    fn on_card(card: &Rc<Card>, wanted: Option<u32>, used: &[u32]) -> Result<Self, String> {
         let raw = card.fd.as_raw_fd();
         let se = |what: &str, e: i32| format!("{what}: {}", strerr(e));
         let crtcs = read_ids(raw, DRM_IOCTL_MODE_GETRESOURCES,
@@ -1089,7 +1146,11 @@ impl DrmDevice {
         // The encoders lighting another monitor now: better not take theirs.
         let mut others: Vec<(u32, u32)> = Vec::new();
         for cid in conns {
-            let mut g = GetConnector { connector_id: cid, ..Default::default() };
+            // Room for one mode, or the kernel would probe the monitor afresh,
+            // which takes a while. SAFETY: plain old data.
+            let mut one = unsafe { std::mem::zeroed::<ModeInfo>() };
+            let mut g = GetConnector { connector_id: cid, count_modes: 1,
+                modes_ptr: &mut one as *mut ModeInfo as u64, ..Default::default() };
             dioctl(raw, DRM_IOCTL_MODE_GETCONNECTOR, &mut g).map_err(|e| se("getconnector", e))?;
             others.push((cid, g.encoder_id));
             if g.connection != DRM_MODE_CONNECTED || g.count_modes == 0 { continue; }
@@ -1171,7 +1232,6 @@ impl DrmDevice {
         let kprops = obj_props(raw, connector_id, DRM_MODE_OBJECT_CONNECTOR).map_err(|e| se("connector props", e))?;
         let p_conn_crtc_id = find(&kprops, "CRTC_ID")?;
 
-        used.extend([crtc_id, plane_id]);
         Ok(DrmDevice {
             card: card.clone(), extra: false, gntdev: None, connector_id, crtc_id, plane_id, mode,
             p_plane, p_crtc_active, p_crtc_mode_id, p_conn_crtc_id,
@@ -1991,6 +2051,40 @@ mod tests {
         assert_eq!(panels_in(&d)[0].size, (1920, 1080));
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(names(), [""; 0]);
+    }
+
+    #[test]
+    fn monitors_come_and_go_without_moving_the_others() {
+        let d = std::env::temp_dir().join(format!("ra-monitors-{}", std::process::id()));
+        let plug = |c: &str, id: u32, modes: &str| {
+            let c = d.join(c);
+            std::fs::create_dir_all(&c).unwrap();
+            let status = if modes.is_empty() { "disconnected" } else { "connected" };
+            for (f, v) in [("connector_id", id.to_string()), ("status", status.into()), ("modes", modes.into())] {
+                std::fs::write(c.join(f), v).unwrap();
+            }
+        };
+        plug("card1-eDP-1", 50, "3840x2400\n");
+        plug("card1-DP-1", 51, "");
+        plug("card1-DP-2", 52, "1920x1080\n");
+        let mut m = Monitors::watching(d.clone(), panels_in(&d));
+        let now = |m: &Monitors| m.places().iter().map(|p| p.as_ref().map_or("-".into(), |p| format!("{}x{}", p.name, p.size.0))).collect::<Vec<_>>().join(" ");
+        assert!(!m.poll());
+        assert_eq!(now(&m), "eDP-1x3840 DP-2x1920 - -");
+        plug("card1-DP-1", 51, "2560x1440\n");
+        plug("card0-DP-1", 51, "800x600\n"); // another card's
+        assert!(m.poll());
+        assert_eq!(now(&m), "eDP-1x3840 DP-2x1920 DP-1x2560 -");
+        plug("card1-DP-2", 52, "");
+        assert!(m.poll());
+        assert_eq!(now(&m), "eDP-1x3840 - DP-1x2560 -");
+        assert_eq!(std::fs::read_to_string(d.join("card1-DP-2/status")).unwrap(), "detect", "forget what it was");
+        assert!(!m.poll());
+        std::fs::remove_dir_all(d.join("card1-DP-1")).unwrap(); // a dock's sockets go with it
+        plug("card1-DP-9", 60, "1280x720\n");
+        assert!(m.poll());
+        assert_eq!(now(&m), "eDP-1x3840 DP-9x1280 - -");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

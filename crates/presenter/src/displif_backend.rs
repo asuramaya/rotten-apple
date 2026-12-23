@@ -987,6 +987,9 @@ pub struct PanelSink {
     /// Monitors besides the main one, for a guest that has several screens.
     /// They follow the main one: no main picture, nothing here either.
     extra: Vec<Option<crate::kms::KmsSink>>,
+    /// What is where, the main one first. Empty if we were never told.
+    panels: Vec<Option<crate::kms::Panel>>,
+    log: std::rc::Rc<dyn Fn(&str)>,
     /// Guest pixel format, noted from `present_dbuf` (the CPU-shaped
     /// `present` does not carry it); the KMS-copy tier needs it for ADDFB2.
     last_fourcc: u32,
@@ -998,33 +1001,73 @@ impl PanelSink {
         want: std::sync::Arc<std::sync::atomic::AtomicBool>,
         log: impl Fn(&str) + Clone + 'static,
     ) -> std::io::Result<Self> {
-        Self::with(target_vt, want, crate::kms::KmsSink::open(Box::new(log.clone())).map(|k| vec![Some(k)]), log)
+        Self::with(target_vt, want, crate::kms::KmsSink::open(Box::new(log.clone())), log)
     }
 
-    /// One screen per monitor, in this order.
-    pub fn open_panels(
+    /// On this monitor; see [`Self::set_panels`] for more.
+    pub fn open_panel(
         target_vt: i32,
         want: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        panels: &[crate::kms::Panel],
+        main: &crate::kms::Panel,
         log: impl Fn(&str) + Clone + 'static,
     ) -> std::io::Result<Self> {
-        Self::with(target_vt, want, crate::kms::KmsSink::open_panels(panels, log.clone()), log)
+        let kms = crate::kms::KmsSink::open_panel(main, &[], Box::new(log.clone()));
+        let mut sink = Self::with(target_vt, want, kms, log)?;
+        sink.panels = vec![Some(main.clone())];
+        Ok(sink)
+    }
+
+    /// The monitors are now these, screen 0 first. Those that did not change
+    /// are not touched.
+    pub fn set_panels(&mut self, panels: &[Option<crate::kms::Panel>]) {
+        let old = std::mem::replace(&mut self.panels, panels.to_vec());
+        self.extra.resize_with(panels.len().max(1) - 1, || None);
+        let changed: Vec<usize> = (0..panels.len()).filter(|i| old.get(*i).unwrap_or(&None) != &panels[*i]).collect();
+        // First let go of what is gone, so that its hardware can be used again.
+        for i in changed.iter().filter(|i| **i > 0) { self.extra[i - 1] = None; }
+        for i in changed {
+            let Some(p) = &panels[i] else {
+                // The main one's place in the machinery stays, showing nothing.
+                (self.log)(&format!("screen {i}: monitor unplugged"));
+                continue;
+            };
+            let (log, name) = (self.log.clone(), p.name.clone());
+            let named = Box::new(move |l: &str| log(&format!("{name}: {l}")));
+            let beside: Vec<_> = self.kms.iter().chain(self.extra.iter().flatten()).collect();
+            if beside.is_empty() { continue; } // no KMS here at all
+            match crate::kms::KmsSink::open_panel(p, &beside, named) {
+                Ok(k) if i == 0 => {
+                    let mut k = k;
+                    k.become_main();
+                    self.kms = Some(k);
+                }
+                Ok(k) => self.extra[i - 1] = Some(k),
+                Err(e) => (self.log)(&format!("{}: stays dark: {e}", p.name)),
+            }
+        }
+    }
+
+    /// Can `screen` show anything? The guest should not think it has a
+    /// monitor where it has not.
+    pub fn usable(&self, screen: usize) -> bool {
+        self.panels.get(screen).is_some_and(Option::is_some) && match screen.checked_sub(1) {
+            None => true, // there is always the CPU path
+            Some(i) => self.kms_active() && self.extra.get(i).and_then(Option::as_ref).is_some_and(|k| !k.copy_failed()),
+        }
     }
 
     fn with(
         target_vt: i32,
         want: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        sinks: Result<Vec<Option<crate::kms::KmsSink>>, String>,
-        log: impl Fn(&str),
+        kms: Result<crate::kms::KmsSink, String>,
+        log: impl Fn(&str) + 'static,
     ) -> std::io::Result<Self> {
         let fbdev = FbdevSink::open(target_vt, want)?;
-        let mut sinks = sinks.unwrap_or_else(|e| {
+        let kms = kms.inspect_err(|e| {
             log(&format!("KMS unavailable ({e}); CPU fbdev path"));
             log(&crate::kms::Tier::CpuScale.describe());
-            vec![None]
-        });
-        let kms = sinks.remove(0);
-        Ok(PanelSink { fbdev, kms, extra: sinks, last_fourcc: crate::kms::DRM_FORMAT_XRGB8888 })
+        }).ok();
+        Ok(PanelSink { fbdev, kms, extra: Vec::new(), panels: Vec::new(), log: std::rc::Rc::new(log), last_fourcc: crate::kms::DRM_FORMAT_XRGB8888 })
     }
 
     /// See [`FbdevSink::arm_escape`].

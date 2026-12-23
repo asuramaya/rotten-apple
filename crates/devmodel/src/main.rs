@@ -115,11 +115,12 @@ impl rotten_apple_devmodel::gpu::Display for FileDisplay {
         eprintln!("gpu: cursor {}", if argb.is_some() { "set" } else { "hidden" });
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> Option<Vec<rotten_apple_devmodel::gpu::Screen>> {
         if std::mem::take(&mut self.changed) {
             let _ = std::fs::write(&self.file, &self.screen);
             eprintln!("gpu: {} frames so far", self.shown);
         }
+        None
     }
 }
 

@@ -28,7 +28,8 @@
 #                 not open: the guest must ask on the panel, and what is typed
 #                 on dom0's keyboard must open it. Implies --virtio
 #   --two-screens dom0's card has a second monitor; the guest must get both
-#                 and show something else on each. Implies --virtio
+#                 and show something else on each, also after the second was
+#                 pulled out and plugged in again. Implies --virtio
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0
@@ -81,8 +82,8 @@ while [ $i -lt 450 ]; do
   k=$($B grep -c 'Xen Virtual Keyboard' /proc/bus/input/devices)
   # Ask for a probe: DRM otherwise refreshes `status` only every 10 s.
   for st in /sys/class/drm/card*-*/status; do [ -e $st ] && echo detect > $st; done
-  c=$($B cat /sys/class/drm/card*-*/status 2>/dev/null | $B sort -u)
-  m=$($B head -n1 /sys/class/drm/card*-*/modes 2>/dev/null)
+  c=$($B cat /sys/class/drm/card*-*/status 2>/dev/null | $B grep -x -m1 connected)
+  m=$($B cat /sys/class/drm/card*-*/modes 2>/dev/null | $B head -n1)
   if [ "$k" -ge 1 ] && [ "$c" = connected ]; then
     echo "SIMGUEST READY keyboard=$k display=$c mode=$m t=$(up)"; break
   fi
@@ -122,7 +123,11 @@ if [ -e /picture ]; then
   # A raw write is flushed only with the console's next output.
   echo again > /dev/tty1; $B sleep 3
   echo "SIMGUEST PICTURE ${w}x$h stride=$stride"
-  echo "SIMGUEST SCREENS $($B grep -lx connected /sys/class/drm/card*-*/status | $B wc -l)"
+  screens() { $B grep -lx connected /sys/class/drm/card*-*/status | $B wc -l; }
+  await() { i=0; until [ $(screens) = $1 ] || [ $i -ge 40 ]; do i=$((i+1)); $B sleep 0.25; done; echo "SIMGUEST SCREENS $(screens) t=$(up)"; }
+  had=$(screens); echo "SIMGUEST SCREENS $had t=$(up)"
+  # dom0 unplugs the second one now, and plugs it in again when told.
+  [ $had -lt 2 ] || { await 1; echo "SIMGUEST UNPLUGGED"; await 2; echo "SIMGUEST REPLUGGED"; $B sleep 1; }
   /bin/cursor 2>&1
 fi
 echo "SIMGUEST MOUSE dev=$ev bytes=$n"
@@ -240,8 +245,13 @@ if [[ $virtio -eq 1 ]]; then
     cat > ov/init.kill <<'K'
 #!/bin/busybox sh
 L=/var/lib/rotten-apple/log B=/bin/busybox PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ -e /two ]; then
+    second=/sys/class/drm/card0-Virtual-2/status
+    until $B grep -q 'SIMGUEST SCREENS 2' $L/console/* 2>/dev/null; do $B sleep 0.5; done; echo off > $second
+    until $B grep -q 'SIMGUEST UNPLUGGED' $L/console/* 2>/dev/null; do $B sleep 0.5; done; echo on > $second
+fi
 until $B grep -q 'SIMGUEST MOUSE' $L/console/* 2>/dev/null; do $B sleep 1; done
-[ ! -e /two ] || { $B sleep 1; echo "SIM: GIVE THE SCREENS BACK" > /dev/hvc0; $B sleep 5; }
+[ ! -e /two ] || { $B sleep 2; echo "SIM: GIVE THE SCREENS BACK" > /dev/hvc0; $B sleep 5; }
 $B sleep 4
 p=$(pgrep -o -f 'rotten-apple presenter')
 echo "sim: killing presenter $p of: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
@@ -371,6 +381,9 @@ else
     fi
     if [[ $two -eq 1 ]]; then
         check "the guest has two screens"       'SIMGUEST SCREENS 2'      logs/guest.log
+        check "it notices one being unplugged"  'SIMGUEST SCREENS 1'      logs/guest.log
+        sed -n '/SIMGUEST UNPLUGGED/,$p' logs/guest.log > logs/replug.log
+        check "and plugged in again"            'SIMGUEST SCREENS 2'      logs/replug.log
         python3 "$REPO/scripts/sim/compare-shot.py" --second $(ls -t second-*.ppm) > logs/second.log 2>&1 || true
         check "the second shows its own picture" '^SECOND'    logs/second.log; cat logs/second.log
         python3 "$REPO/scripts/sim/compare-shot.py" --console back-0.ppm back-1.ppm > logs/back.log 2>&1 || true

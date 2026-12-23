@@ -17,7 +17,8 @@ static int second(int fd, uint32_t crtc, uint32_t conn, uint32_t pointer) {
     struct drm_mode_modeinfo modes[64];
     struct drm_mode_get_connector g = {.connector_id = conn, .count_modes = 64, .modes_ptr = (uintptr_t)modes};
     TRY("connector", ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &g));
-    if (g.connection != 1 || g.count_modes < 1 || g.count_modes > 64) { puts("no second monitor"); return 1; }
+    if (g.connection != 1) return 0;
+    if (g.count_modes < 1 || g.count_modes > 64) { puts("second monitor: no modes"); return 1; }
     struct drm_mode_create_dumb d = {.width = modes[0].hdisplay, .height = modes[0].vdisplay, .bpp = 32};
     TRY("dumb", ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d));
     struct drm_mode_map_dumb m = {.handle = d.handle};

@@ -673,11 +673,8 @@ pub struct CommonCfg {
     config_msix_vector: u16,
     num_queues: u16,
     device_status: u8,
-    /// Never mutated in this phase — DEVICE_CFG stays a stub (Phase D),
-    /// and this is the counter of DEVICE_CFG changes, so it can only
-    /// ever read as 0 here. Kept as a real field (not a hardcoded 0 in
-    /// `read()`) so whichever phase starts mutating DEVICE_CFG has
-    /// somewhere to bump it that already round-trips and resets right.
+    /// Counts the changes we make to DEVICE_CFG
+    /// ([`PciFunction::config_event`]).
     config_generation: u8,
     queue_select: u16,
     queues: Vec<QueueState>,
@@ -731,6 +728,12 @@ impl CommonCfg {
         (v != VIRTIO_MSI_NO_VECTOR).then_some(v as usize)
     }
 
+    /// The MSI-X vector the driver chose for configuration changes, if any.
+    pub fn config_vector(&self) -> Option<usize> {
+        let v = self.config_msix_vector;
+        (v != VIRTIO_MSI_NO_VECTOR).then_some(v as usize)
+    }
+
     fn current_queue(&self) -> Option<&QueueState> {
         self.queues.get(self.queue_select as usize)
     }
@@ -780,8 +783,6 @@ impl CommonCfg {
         }
         self.isr_status = 0;
         self.last_notified_queue = None;
-        // config_generation is deliberately NOT touched here — see its
-        // field doc; nothing in this phase ever moves it away from 0.
     }
 
     /// `device_status`'s write path is where R12's reset and the
@@ -978,6 +979,13 @@ impl PciFunction {
         self.msix.set_function_mask(control & 0x4000 != 0).into_iter().map(|(_, o)| o).collect()
     }
 
+    /// Set `bits` in the first word of DEVICE_CFG, virtio-gpu's `events_read`.
+    /// The driver clears them through the second. The caller interrupts it.
+    pub fn config_event(&mut self, bits: u8) {
+        if let Some(b) = self.device_cfg.first_mut() { *b |= bits; }
+        self.common_cfg.config_generation = self.common_cfg.config_generation.wrapping_add(1);
+    }
+
     /// Read `size` bytes at `bar_offset` (an offset WITHIN BAR0, already
     /// translated from the guest-physical address by the caller).
     /// COMMON_CFG and ISR_CFG are real as of Phase C1 (Ra XXXII msg
@@ -1019,9 +1027,12 @@ impl PciFunction {
         } else if (BAR0_MSIX_TABLE_OFFSET..BAR0_MSIX_PBA_OFFSET).contains(&bar_offset) {
             self.msix_table_write(bar_offset - BAR0_MSIX_TABLE_OFFSET, size, value)
         } else {
+            // Of DEVICE_CFG only virtio-gpu's `events_clear` is writable.
+            if bar_offset == BAR0_DEVICE_CFG_OFFSET + 4 && let Some(b) = self.device_cfg.first_mut() {
+                *b &= !(value as u8);
+            }
             // PBA is read-only from the guest's side (it reflects OUR
-            // state, the guest never sets pending bits itself), and
-            // DEVICE_CFG still simply ignores writes for now.
+            // state, the guest never sets pending bits itself).
             Vec::new()
         }
     }
@@ -1219,6 +1230,20 @@ mod tests {
         assert_eq!(f.mmio_read(BAR0_DEVICE_CFG_OFFSET + 4, 4), 5);
         assert_eq!(f.mmio_read(BAR0_DEVICE_CFG_OFFSET, 4), 1);
         assert_eq!(f.mmio_read(BAR0_COMMON_CFG_OFFSET + 4, 4), 2, "offers its own features");
+    }
+
+    #[test]
+    fn an_event_stays_until_the_driver_clears_it() {
+        let mut f = virtio_gpu_function(0xF000_0000, 2, &[0; 16]);
+        assert_eq!(f.common_cfg.config_vector(), None);
+        f.mmio_write(BAR0_COMMON_CFG_OFFSET + 0x10, 2, 0);
+        assert_eq!(f.common_cfg.config_vector(), Some(0));
+        f.config_event(1);
+        assert_eq!(f.mmio_read(BAR0_COMMON_CFG_OFFSET + 0x15, 1), 1);
+        f.mmio_write(BAR0_DEVICE_CFG_OFFSET, 4, 0); // read-only
+        assert_eq!(f.mmio_read(BAR0_DEVICE_CFG_OFFSET, 4), 1);
+        f.mmio_write(BAR0_DEVICE_CFG_OFFSET + 4, 4, 1);
+        assert_eq!((f.mmio_read(BAR0_DEVICE_CFG_OFFSET, 4), f.mmio_read(BAR0_DEVICE_CFG_OFFSET + 4, 4)), (0, 0));
     }
 
     #[test]

@@ -71,6 +71,9 @@ fi
 accel=tcg; [[ -r /dev/kvm ]] && accel=kvm
 cpu=max; [[ $accel == kvm ]] && cpu=host
 
+# Newer OVMF has the memory attribute protocol; shim then maps Xen's code
+# read-only and Xen 4.20 page-faults on its own page tables. The Dell boots the
+# same pair, so it has no such protocol: switch it off here as well.
 rc=0
 timeout "$TMO" qemu-system-x86_64 \
   -machine "q35,smm=on,accel=$accel" -cpu "$cpu" -m 2048 \
@@ -78,6 +81,7 @@ timeout "$TMO" qemu-system-x86_64 \
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,unit=1,file="$D/vars.fd" \
   -drive file="$ESP",format=raw,if=virtio \
+  -fw_cfg name=opt/org.tianocore/UninstallMemAttrProtocol,string=y \
   "${tpmargs[@]}" -nographic -no-reboot -serial mon:stdio > "$LOG" 2>&1 || rc=$?
 echo "qemu rc=$rc" >> "$LOG"
 echo "log: $LOG (qemu rc=$rc; 124 = timeout, normal when a boot reaches a prompt)"

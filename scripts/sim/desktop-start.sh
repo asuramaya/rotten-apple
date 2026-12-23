@@ -10,7 +10,7 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
@@ -20,13 +20,17 @@
 #   --passthrough add an emulated IOMMU and a network card that can split
 #                 itself (SR-IOV, as Intel's GPUs do); dom0 makes one slice and
 #                 lends it to the guest, which must reach the network with it
+#   --gpu-test    instead of all that, dom0's one-shot GPU slice test, with the
+#                 same network card for a GPU and the kernel locked down as
+#                 under Secure Boot: a report on the ESP, then a reboot
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0 pass=0
+overlay=1 virtio=0 pass=0 gputest=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
     --passthrough) pass=1; shift ;;
+    --gpu-test) gputest=1; shift ;;
     *) break ;;
 esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
@@ -178,11 +182,12 @@ rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
 [[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
-sim_modules=bochs; [[ $pass -eq 1 ]] && sim_modules="bochs igb"
+sim_modules=bochs; [[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules="bochs igb"
 for m in $sim_modules; do modprobe -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
+[[ $gputest -eq 1 && $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
 printf '#!/bin/busybox sh\nfor m in /simmods/*.ko; do /bin/busybox insmod $m; done\nexec /init.image\n' > ov/init
 if [[ $pass -eq 1 ]]; then
     cat > ov/init.slice <<'K'
@@ -230,6 +235,7 @@ sed -i 's|^exec |/init.done </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
+[[ $gputest -eq 1 ]] && args+=" rotten_apple.gpu_test=0000:01:00.0 lockdown=integrity"
 # Wiggle dom0's mouse for the whole run.
 rm -f mon.sock
 (i=0; while sleep 0.5; do
@@ -237,7 +243,7 @@ rm -f mon.sock
     { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; } | socat - UNIX-CONNECT:mon.sock || true
 done >/dev/null 2>&1) & wiggle=$!
 machine=q35,accel=kvm devices=()
-if [[ $pass -eq 1 ]]; then
+if [[ $pass -eq 1 || $gputest -eq 1 ]]; then
     machine+=,kernel-irqchip=split
     devices=(-device intel-iommu,intremap=on,caching-mode=on -device pcie-root-port,id=rp,bus=pcie.0,chassis=1
         -netdev user,id=slice -device igb,bus=rp,netdev=slice
@@ -264,6 +270,16 @@ cat logs/log/console/* > logs/guest.log 2>/dev/null || true
 echo "workdir: $W"
 rc=0
 check() { if grep -aqE "$2" "${@:3}" 2>/dev/null; then echo "DESKTOP-VERIFY: PASS $1"; else echo "DESKTOP-VERIFY: FAIL $1"; rc=1; fi; }
+if [[ $gputest -eq 1 ]]; then
+    mcopy -o -i espfs.img ::rotten-apple/gpu-test.log logs/gpu-test.log || true
+    cat logs/gpu-test.log || true
+    check "the kernel was locked down"       'lockdown none \[integrity\]'  logs/gpu-test.log
+    check "the report has Xen's IOMMU lines" '^\(XEN\).*(VT-d|IOMMU|iommu)' logs/gpu-test.log
+    check "the slice was made and is ready to lend" 'RESULT: slice 0000:01:10.0 exists, held by pciback' logs/gpu-test.log
+    check "it finished before the watchdog"  '^DONE'                       logs/gpu-test.log
+    if grep -q TIMEOUT logs/gpu-test.log; then echo "DESKTOP-VERIFY: FAIL the watchdog fired"; rc=1; fi
+    exit $rc
+fi
 check "guest reached userspace"             'SIMGUEST up'              logs/guest.log
 check "guest has keyboard and display"      'SIMGUEST READY'           logs/guest.log
 check "keyboard connected in the presenter" 'vkbd: .*[Cc]onnected'     logs/log/presenter.log

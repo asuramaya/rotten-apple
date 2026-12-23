@@ -876,6 +876,45 @@ else
     stage "no state volume (marker .rotten-apple-state) — logs stay on /boot-host"
 fi
 
+# rotten_apple.gpu_test=BDF: a one-shot boot that asks one question, "can the
+# driver split this GPU into slices (SR-IOV) under Xen?", writes the answer to
+# rotten-apple/gpu-test.log on the ESP, and reboots. No cockpit, no guest.
+# scripts/gpu-slice-test.sh sets it up. The steps are written out one by one,
+# so that the last line names whatever wedged the machine.
+GPU_TEST="$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rotten_apple.gpu_test=//p' | tail -1)"
+gpu_say() {
+    stage "gpu-test: $*"
+    echo "$*" >> /esp/rotten-apple/gpu-test.log 2>/dev/null
+    sync
+}
+gpu_state() {
+    {
+        echo "--- panel, driver and interrupts"
+        for _c in /sys/class/drm/card*-*; do
+            [ -e "$_c/status" ] && echo "${_c##*/} $(cat "$_c/status") $(cat "$_c/enabled")"
+        done
+        for _d in "/sys/bus/pci/devices/$GPU_TEST" "/sys/bus/pci/devices/$GPU_TEST"/virtfn*; do
+            [ -e "$_d" ] || continue
+            _r="$(readlink -f "$_d")"; _v="$(readlink "$_d/driver")"
+            echo "${_r##*/} id $(cat "$_d/vendor"):$(cat "$_d/device") driver ${_v##*/}"
+            sed -n '/^0x0* 0x0* /!p' "$_d/resource"
+        done
+        echo "--- Xen: IOMMU"
+        xl dmesg 2>&1 | grep -iE 'vt-d|iommu|dmar|command line|fault' | tail -60
+        echo "--- dom0 kernel: GPU, lockdown"
+        dmesg | grep -iE 'xe 0|i915|\[drm|sr-?iov|guc|huc|lockdown|locked down|secure boot is|VF BAR|BUG|WARNING|Call Trace' | tail -120
+    } >> /esp/rotten-apple/gpu-test.log 2>&1
+    sync
+}
+if [ -n "$GPU_TEST" ]; then
+    : > /esp/rotten-apple/gpu-test.log
+    mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+    gpu_say "GPU $GPU_TEST, kernel $(uname -r), lockdown $(cat /sys/kernel/security/lockdown 2>&1)"
+    # Whatever happens to the screen, the machine comes back by itself.
+    (sleep 150; gpu_say "TIMEOUT: rebooting"; gpu_state; echo b > /proc/sysrq-trigger) &
+    gpu_say "loading the driver"
+fi
+
 # Light the panel. THE reason ThinDom0 black-screened for weeks: this is a
 # udev-less busybox PID 1, so nothing autoloads the GPU driver the way a
 # normal distro's coldplug (systemd-udevd) does. Under Xen PV the EFI/
@@ -1515,6 +1554,40 @@ fi
 # (level 6) print straight over the TUI at guest create. Errors (<=3)
 # still surface. The full stream is always in dmesg and the init log.
 echo "3 4 1 3" > /proc/sys/kernel/printk 2>/dev/null
+
+if [ -n "$GPU_TEST" ]; then
+    gpu_say "driver loaded; state before any slice:"
+    gpu_state
+    gpu_say "making one slice"
+    # For a guest: dom0's own driver must not start using it.
+    echo 0 > "/sys/bus/pci/devices/$GPU_TEST/sriov_drivers_autoprobe" 2>/dev/null
+    _out="$( (echo 1 > "/sys/bus/pci/devices/$GPU_TEST/sriov_numvfs") 2>&1)"
+    gpu_say "slices now: $(cat "/sys/bus/pci/devices/$GPU_TEST/sriov_numvfs" 2>&1) $_out"
+    sleep 5
+    gpu_state
+    _vf="$(readlink -f "/sys/bus/pci/devices/$GPU_TEST/virtfn0")"
+    if [ -e "$_vf" ]; then
+        # The next step for a guest: xen-pciback holds it, not a dom0 driver.
+        modprobe xen-pciback 2>/dev/null
+        echo pciback > "$_vf/driver_override"
+        [ -e "$_vf/driver" ] && echo "${_vf##*/}" > "$_vf/driver/unbind"
+        echo "${_vf##*/}" > /sys/bus/pci/drivers/pciback/new_slot
+        echo "${_vf##*/}" > /sys/bus/pci/drivers_probe
+        gpu_say "RESULT: slice ${_vf##*/} exists, held by $(basename "$(readlink "$_vf/driver")")"
+    else
+        gpu_say "RESULT: no slice"
+    fi
+    gpu_say "is the picture still there? rebooting in 20 seconds"
+    sleep 20
+    gpu_state
+    gpu_say "DONE"
+    umount /var/lib/rotten-apple 2>/dev/null
+    mount -o remount,ro /esp 2>/dev/null
+    sync
+    # The image has no reboot command.
+    echo b > /proc/sysrq-trigger
+    sleep 600
+fi
 
 stage "init complete — handing off to cockpit on tty1"
 

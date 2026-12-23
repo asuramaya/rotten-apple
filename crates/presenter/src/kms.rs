@@ -40,6 +40,7 @@
 //! cap does not disable legacy ioctls).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::raw::c_ulong;
 
@@ -868,10 +869,37 @@ impl KmsSink {
     /// Probe `/dev/dri/card*` and log the one-line summary. Does not take
     /// master and does not touch the panel.
     pub fn open(log: Box<dyn Fn(&str)>) -> Result<Self, String> {
-        let dev = DrmDevice::probe()?;
+        Ok(Self::over(DrmDevice::probe()?, log))
+    }
+
+    /// One sink per monitor, in the order of `panels`, all on the first one's
+    /// card. The first must work; another that does not is `None`.
+    pub fn open_panels(panels: &[Panel], log: impl Fn(&str) + Clone + 'static) -> Result<Vec<Option<Self>>, String> {
+        let first = panels.first().ok_or("no monitor")?;
+        if first.connector_id == 0 {
+            return Ok(vec![Some(Self::open(Box::new(log))?)]);
+        }
+        let card = Card::open(&first.card)?;
+        let mut used = Vec::new();
+        let mut sinks = Vec::new();
+        for (i, p) in panels.iter().enumerate() {
+            let named = { let (log, name) = (log.clone(), p.name.clone()); move |l: &str| log(&format!("{name}: {l}")) };
+            match DrmDevice::on_card(&card, Some(p.connector_id), &mut used) {
+                Ok(mut d) => {
+                    d.extra = i > 0;
+                    sinks.push(Some(Self::over(d, Box::new(named))));
+                }
+                Err(e) if i == 0 => return Err(format!("{}: {e}", p.name)),
+                Err(e) => { named(&format!("stays dark: {e}")); sinks.push(None); }
+            }
+        }
+        Ok(sinks)
+    }
+
+    fn over(dev: DrmDevice, log: Box<dyn Fn(&str)>) -> Self {
         log(&format!(
             "zero-copy KMS: {}, crtc {}, plane {}, mode {}x{}",
-            dev.card, dev.crtc_id, dev.plane_id, dev.mode.hdisplay, dev.mode.vdisplay
+            dev.card.name, dev.crtc_id, dev.plane_id, dev.mode.hdisplay, dev.mode.vdisplay
         ));
         let mut z = ZeroCopy::new(dev, log);
         // gntdev refuses dma-buf export in a PV domain outright
@@ -880,18 +908,31 @@ impl KmsSink {
         let guest_type = std::fs::read_to_string("/sys/hypervisor/guest_type").unwrap_or_default();
         z.rule_out_zero_copy_if_pv(&guest_type);
         z.announce_tier();
-        Ok(z)
+        z
     }
 }
 
-/// The connected panel's preferred size and EDID, from sysfs; the built-in
-/// one if there are several.
-pub fn panel_identity() -> Option<((u32, u32), Option<Vec<u8>>)> {
-    panel_identity_in(std::path::Path::new("/sys/class/drm"))
+/// A connected monitor: what it is, and where to light it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Panel {
+    pub card: String,
+    /// 0 if this kernel does not say (before 6.0).
+    pub connector_id: u32,
+    pub name: String,
+    pub size: (u32, u32),
+    pub edid: Option<Vec<u8>>,
 }
 
-fn panel_identity_in(drm: &std::path::Path) -> Option<((u32, u32), Option<Vec<u8>>)> {
-    let mut found: Vec<_> = std::fs::read_dir(drm).ok()?
+/// The connected monitors from sysfs, the main one first: the built-in one if
+/// there is one, else one on the integrated GPU. Only monitors on the same
+/// card as that one; showing on two cards at once is not supported.
+pub fn panels() -> Vec<Panel> {
+    panels_in(std::path::Path::new("/sys/class/drm"))
+}
+
+fn panels_in(drm: &std::path::Path) -> Vec<Panel> {
+    let Ok(entries) = std::fs::read_dir(drm) else { return Vec::new() };
+    let mut found: Vec<_> = entries
         .filter_map(|e| {
             let dir = e.ok()?.path();
             if std::fs::read_to_string(dir.join("status")).ok()?.trim() != "connected" { return None; }
@@ -899,21 +940,56 @@ fn panel_identity_in(drm: &std::path::Path) -> Option<((u32, u32), Option<Vec<u8
             let (w, h) = modes.lines().next()?.split_once('x')?;
             let h: String = h.chars().take_while(char::is_ascii_digit).collect(); // "1080i"
             let size = (w.parse().ok()?, h.parse().ok()?);
-            let name = dir.file_name()?.to_string_lossy().into_owned();
+            let full = dir.file_name()?.to_string_lossy().into_owned();
+            let (card, name) = full.split_once('-')?;
             let edid = std::fs::read(dir.join("edid")).ok().filter(|b| b.len() >= 128);
-            Some((!name.contains("eDP"), name, size, edid))
+            let connector_id = std::fs::read_to_string(dir.join("connector_id")).ok()
+                .and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let intel = std::fs::read_link(dir.join("device/device/driver")).ok()
+                .is_some_and(|d| d.ends_with("i915") || d.ends_with("xe"));
+            let panel = Panel { card: card.into(), connector_id, name: name.into(), size, edid };
+            Some(((!name.starts_with("eDP"), !intel, full), panel))
         })
         .collect();
-    found.sort();
-    found.into_iter().next().map(|(_, _, size, edid)| (size, edid))
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut panels: Vec<Panel> = found.into_iter().map(|f| f.1).collect();
+    if let Some(first) = panels.first().cloned() {
+        panels.retain(|p| p.card == first.card);
+        // Without numbers there is no telling them apart later.
+        if panels.iter().any(|p| p.connector_id == 0) { panels.truncate(1); }
+    }
+    panels
 }
 
 // ------------------------------------------------------------------ real DRM
 
+/// An open card. Being its master is a property of the open file, so the
+/// monitors on it share that: first one in, last one out.
+struct Card { fd: OwnedFd, name: String, masters: std::cell::Cell<u32> }
+
+impl Card {
+    fn open(name: &str) -> Result<Rc<Card>, String> {
+        let f = std::fs::OpenOptions::new().read(true).write(true)
+            .open(format!("/dev/dri/{name}"))
+            .map_err(|e| format!("open: {e}"))?;
+        let fd: OwnedFd = f.into();
+        let raw = fd.as_raw_fd();
+        // We only want master while possessing the panel: a first opener with
+        // no master is made master implicitly, so drop it straight away.
+        let _ = dioctl_none(raw, DRM_IOCTL_DROP_MASTER);
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut c = SetClientCap { capability: cap, value: 1 };
+            dioctl(raw, DRM_IOCTL_SET_CLIENT_CAP, &mut c).map_err(|e| format!("client-cap: {}", strerr(e)))?;
+        }
+        Ok(Rc::new(Card { fd, name: name.to_string(), masters: std::cell::Cell::new(0) }))
+    }
+}
+
 pub struct DrmDevice {
-    fd: OwnedFd,
+    card: Rc<Card>,
+    /// Not the main monitor: turn it off when leaving, if it was off before.
+    extra: bool,
     gntdev: Option<OwnedFd>,
-    card: String,
     connector_id: u32,
     crtc_id: u32,
     plane_id: u32,
@@ -990,7 +1066,7 @@ impl DrmDevice {
         });
         let mut why = String::from("no /dev/dri/card*");
         for c in cards {
-            match Self::probe_card(&c) {
+            match Card::open(&c).and_then(|card| Self::on_card(&card, None, &mut Vec::new())) {
                 Ok(d) => return Ok(d),
                 Err(e) => why = format!("{c}: {e}"),
             }
@@ -998,20 +1074,11 @@ impl DrmDevice {
         Err(why)
     }
 
-    fn probe_card(card: &str) -> Result<Self, String> {
-        let f = std::fs::OpenOptions::new().read(true).write(true)
-            .open(format!("/dev/dri/{card}"))
-            .map_err(|e| format!("open: {e}"))?;
-        let fd: OwnedFd = f.into();
-        let raw = fd.as_raw_fd();
+    /// Set up connector `wanted`, or the main one. `used` has the CRTCs and
+    /// planes of the monitors set up before it, and gets this one's.
+    fn on_card(card: &Rc<Card>, wanted: Option<u32>, used: &mut Vec<u32>) -> Result<Self, String> {
+        let raw = card.fd.as_raw_fd();
         let se = |what: &str, e: i32| format!("{what}: {}", strerr(e));
-        // We only want master while possessing the panel: a first opener with
-        // no master is made master implicitly, so drop it straight away.
-        let _ = dioctl_none(raw, DRM_IOCTL_DROP_MASTER);
-        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
-            let mut c = SetClientCap { capability: cap, value: 1 };
-            dioctl(raw, DRM_IOCTL_SET_CLIENT_CAP, &mut c).map_err(|e| se("client-cap", e))?;
-        }
         let crtcs = read_ids(raw, DRM_IOCTL_MODE_GETRESOURCES,
             |r| &mut r.count_crtcs, |r| &mut r.crtc_id_ptr).map_err(|e| se("getresources", e))?;
         let conns = read_ids(raw, DRM_IOCTL_MODE_GETRESOURCES,
@@ -1019,10 +1086,14 @@ impl DrmDevice {
 
         // Connector: connected eDP first, else first connected.
         let mut best: Option<(u32, GetConnector, Vec<ModeInfo>, Vec<u32>)> = None;
+        // The encoders lighting another monitor now: better not take theirs.
+        let mut others: Vec<(u32, u32)> = Vec::new();
         for cid in conns {
             let mut g = GetConnector { connector_id: cid, ..Default::default() };
             dioctl(raw, DRM_IOCTL_MODE_GETCONNECTOR, &mut g).map_err(|e| se("getconnector", e))?;
+            others.push((cid, g.encoder_id));
             if g.connection != DRM_MODE_CONNECTED || g.count_modes == 0 { continue; }
+            if wanted.is_some_and(|w| w != cid) { continue; }
             let (nm, ne) = (g.count_modes as usize, g.count_encoders as usize);
             let mut encs = vec![0u32; ne];
             // Safety: ModeInfo is plain-old-data (all-zero is valid); the
@@ -1045,7 +1116,12 @@ impl DrmDevice {
         let mode = *modes.iter().find(|m| m.type_ & DRM_MODE_TYPE_PREFERRED != 0)
             .or(modes.first()).ok_or("connector has no modes")?;
 
-        // CRTC: the current encoder's, else the first possible one.
+        // CRTC: the current encoder's, else a possible one that is idle, else
+        // the first possible one.
+        let busy: Vec<u32> = others.iter().filter(|(c, e)| *c != connector_id && *e != 0).filter_map(|(_, e)| {
+            let mut e = GetEncoder { encoder_id: *e, ..Default::default() };
+            dioctl(raw, DRM_IOCTL_MODE_GETENCODER, &mut e).ok().map(|()| e.crtc_id)
+        }).collect();
         let mut crtc_id = 0u32;
         let mut cand: Vec<u32> = vec![g.encoder_id];
         cand.extend(encs.iter().copied());
@@ -1053,8 +1129,10 @@ impl DrmDevice {
             if eid == 0 { continue; }
             let mut e = GetEncoder { encoder_id: eid, ..Default::default() };
             dioctl(raw, DRM_IOCTL_MODE_GETENCODER, &mut e).map_err(|x| se("getencoder", x))?;
-            if e.crtc_id != 0 { crtc_id = e.crtc_id; break; }
-            if let Some(i) = (0..crtcs.len()).find(|i| e.possible_crtcs & (1 << i) != 0) {
+            if e.crtc_id != 0 && !used.contains(&e.crtc_id) { crtc_id = e.crtc_id; break; }
+            let free = |i: &usize| e.possible_crtcs & (1 << i) != 0 && !used.contains(&crtcs[*i]);
+            if let Some(i) = (0..crtcs.len()).find(|i| free(i) && !busy.contains(&crtcs[*i]))
+                .or_else(|| (0..crtcs.len()).find(free)) {
                 crtc_id = crtcs[i]; break;
             }
         }
@@ -1071,7 +1149,7 @@ impl DrmDevice {
         for pid in pids {
             let mut p = GetPlane { plane_id: pid, ..Default::default() };
             dioctl(raw, DRM_IOCTL_MODE_GETPLANE, &mut p).map_err(|e| se("getplane", e))?;
-            if p.possible_crtcs & (1 << crtc_idx) == 0 { continue; }
+            if p.possible_crtcs & (1 << crtc_idx) == 0 || used.contains(&pid) { continue; }
             let props = obj_props(raw, pid, DRM_MODE_OBJECT_PLANE).map_err(|e| se("plane props", e))?;
             if props.iter().any(|(n, _, v)| n == "type" && *v == DRM_PLANE_TYPE_PRIMARY) {
                 plane = Some((pid, props));
@@ -1093,8 +1171,9 @@ impl DrmDevice {
         let kprops = obj_props(raw, connector_id, DRM_MODE_OBJECT_CONNECTOR).map_err(|e| se("connector props", e))?;
         let p_conn_crtc_id = find(&kprops, "CRTC_ID")?;
 
+        used.extend([crtc_id, plane_id]);
         Ok(DrmDevice {
-            fd, gntdev: None, card: card.to_string(), connector_id, crtc_id, plane_id, mode,
+            card: card.clone(), extra: false, gntdev: None, connector_id, crtc_id, plane_id, mode,
             p_plane, p_crtc_active, p_crtc_mode_id, p_conn_crtc_id,
             mode_blob: 0, modeset_done: false, saved: None, master: false,
         })
@@ -1110,7 +1189,7 @@ impl DrmDevice {
             count_props_ptr: counts.as_ptr() as u64, props_ptr: props.as_ptr() as u64,
             prop_values_ptr: vals.as_ptr() as u64, ..Default::default()
         };
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ATOMIC, &mut a)
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_ATOMIC, &mut a)
     }
 }
 
@@ -1118,8 +1197,10 @@ impl KmsOps for DrmDevice {
     fn mode_size(&self) -> (u32, u32) { (self.mode.hdisplay as u32, self.mode.vdisplay as u32) }
 
     fn acquire(&mut self) -> Result<(), i32> {
-        let raw = self.fd.as_raw_fd();
-        dioctl_none(raw, DRM_IOCTL_SET_MASTER)?;
+        let raw = self.card.fd.as_raw_fd();
+        if self.master { return Ok(()); }
+        if self.card.masters.get() == 0 { dioctl_none(raw, DRM_IOCTL_SET_MASTER)?; }
+        self.card.masters.set(self.card.masters.get() + 1);
         self.master = true;
         let mut c = unsafe { std::mem::zeroed::<CrtcCmd>() };
         c.crtc_id = self.crtc_id;
@@ -1132,7 +1213,7 @@ impl KmsOps for DrmDevice {
     }
 
     fn release(&mut self) {
-        let raw = self.fd.as_raw_fd();
+        let raw = self.card.fd.as_raw_fd();
         if self.master {
             if let Some((fb_id, x, y, mode)) = self.saved.take() {
                 let mut conn = self.connector_id;
@@ -1141,8 +1222,15 @@ impl KmsOps for DrmDevice {
                     crtc_id: self.crtc_id, fb_id, x, y, gamma_size: 0, mode_valid: 1, mode,
                 };
                 let _ = dioctl(raw, DRM_IOCTL_MODE_SETCRTC, &mut c);
+            } else if self.extra && self.modeset_done {
+                // It was off. Left on, it would go on showing the guest.
+                // SAFETY: plain old data; all zero means "off".
+                let mut c = unsafe { std::mem::zeroed::<CrtcCmd>() };
+                c.crtc_id = self.crtc_id;
+                let _ = dioctl(raw, DRM_IOCTL_MODE_SETCRTC, &mut c);
             }
-            let _ = dioctl_none(raw, DRM_IOCTL_DROP_MASTER);
+            self.card.masters.set(self.card.masters.get() - 1);
+            if self.card.masters.get() == 0 { let _ = dioctl_none(raw, DRM_IOCTL_DROP_MASTER); }
             self.master = false;
         }
         self.modeset_done = false;
@@ -1170,7 +1258,7 @@ impl KmsOps for DrmDevice {
         // Safety: we own the fd the export returned.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut p = PrimeHandle { fd: owned.as_raw_fd(), ..Default::default() };
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut p)?;
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut p)?;
         Ok(p.handle) // the GEM object holds its own dma-buf reference
     }
 
@@ -1180,16 +1268,16 @@ impl KmsOps for DrmDevice {
             flags: DRM_MODE_FB_MODIFIERS, ..Default::default() };
         f.handles[0] = handle; f.pitches[0] = stride; f.offsets[0] = offset;
         f.modifier[0] = DRM_FORMAT_MOD_LINEAR;
-        if dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f).is_err() {
+        if dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f).is_err() {
             // Simpler drivers take no modifiers; linear is all they have.
             f.flags = 0;
-            dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f)?;
+            dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_ADDFB2, &mut f)?;
         }
         Ok(f.fb_id)
     }
 
     fn remove_fb(&mut self, fb: u32, handle: u32) {
-        let raw = self.fd.as_raw_fd();
+        let raw = self.card.fd.as_raw_fd();
         if fb != 0 { let mut id = fb; let _ = dioctl(raw, DRM_IOCTL_MODE_RMFB, &mut id); }
         let mut g = [handle, 0u32];
         let _ = dioctl(raw, DRM_IOCTL_GEM_CLOSE, &mut g);
@@ -1198,7 +1286,7 @@ impl KmsOps for DrmDevice {
     fn dumb_create(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32> { self.dumb_create_impl(w, h) }
     fn dumb_map(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32> { self.dumb_map_impl(d) }
     fn dumb_free(&mut self, fb: u32, handle: u32) {
-        let raw = self.fd.as_raw_fd();
+        let raw = self.card.fd.as_raw_fd();
         if fb != 0 { let mut id = fb; let _ = dioctl(raw, DRM_IOCTL_MODE_RMFB, &mut id); }
         let mut d = DestroyDumb { handle };
         let _ = dioctl(raw, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
@@ -1207,12 +1295,12 @@ impl KmsOps for DrmDevice {
     fn cursor_image(&mut self, handle: Option<u32>) -> Result<(), i32> {
         let mut c = CursorCmd { flags: DRM_MODE_CURSOR_BO, crtc_id: self.crtc_id, ..Default::default() };
         if let Some(h) = handle { (c.handle, c.width, c.height) = (h, CURSOR_SIZE, CURSOR_SIZE); }
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
     }
 
     fn cursor_move(&mut self, x: i32, y: i32) -> Result<(), i32> {
         let mut c = CursorCmd { flags: DRM_MODE_CURSOR_MOVE, crtc_id: self.crtc_id, x, y, ..Default::default() };
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut c)
     }
 
     fn show(&mut self, fb: u32, src_w: u32, src_h: u32, dst: (i32, i32, u32, u32)) -> Result<(), i32> {
@@ -1230,7 +1318,7 @@ impl KmsOps for DrmDevice {
             if self.mode_blob == 0 {
                 let mut b = CreateBlob { data: &self.mode as *const ModeInfo as u64,
                     length: std::mem::size_of::<ModeInfo>() as u32, blob_id: 0 };
-                dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CREATEPROPBLOB, &mut b)?;
+                dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_CREATEPROPBLOB, &mut b)?;
                 self.mode_blob = b.blob_id;
             }
             objs.push((self.connector_id, vec![(self.p_conn_crtc_id, self.crtc_id as u64)]));
@@ -1263,7 +1351,7 @@ impl Drop for MmapMem {
 impl DrmDevice {
     fn dumb_create_impl(&mut self, w: u32, h: u32) -> Result<DumbInfo, i32> {
         let mut c = CreateDumb { width: w, height: h, bpp: 32, ..Default::default() };
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CREATE_DUMB, &mut c)?;
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_CREATE_DUMB, &mut c)?;
         Ok(DumbInfo { handle: c.handle, pitch: c.pitch, size: c.size })
     }
 }
@@ -1271,11 +1359,11 @@ impl DrmDevice {
 impl DrmDevice {
     fn dumb_map_impl(&mut self, d: &DumbInfo) -> Result<Box<dyn DumbMem>, i32> {
         let mut m = MapDumb { handle: d.handle, ..Default::default() };
-        dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_MAP_DUMB, &mut m)?;
+        dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_MAP_DUMB, &mut m)?;
         // Safety: standard dumb-buffer mmap of the fake offset the kernel gave.
         let p = unsafe {
             libc::mmap(std::ptr::null_mut(), d.size as usize, libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED, self.fd.as_raw_fd(), m.offset as libc::off_t)
+                libc::MAP_SHARED, self.card.fd.as_raw_fd(), m.offset as libc::off_t)
         };
         if p == libc::MAP_FAILED { return Err(errno()); }
         Ok(Box::new(MmapMem { ptr: p as *mut u8, len: d.size as usize }))
@@ -1286,7 +1374,7 @@ impl Drop for DrmDevice {
     fn drop(&mut self) {
         if self.mode_blob != 0 {
             let mut id = self.mode_blob;
-            let _ = dioctl(self.fd.as_raw_fd(), DRM_IOCTL_MODE_DESTROYPROPBLOB, &mut id);
+            let _ = dioctl(self.card.fd.as_raw_fd(), DRM_IOCTL_MODE_DESTROYPROPBLOB, &mut id);
         }
     }
 }
@@ -1876,25 +1964,33 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_panel_is_the_one_described() {
+    fn the_built_in_panel_comes_first_and_other_cards_do_not_count() {
         let d = std::env::temp_dir().join(format!("ra-panel-{}", std::process::id()));
-        for (c, status, modes, edid) in [
-            ("card0-DP-1", "connected", "1920x1080i\n", vec![]),
-            ("card1-eDP-1", "connected", "3840x2400\n1920x1200\n", vec![7u8; 256]),
-            ("card1-HDMI-A-1", "disconnected", "", vec![]),
+        for (c, id, status, modes, edid) in [
+            ("card0-DP-1", "40\n", "connected", "1920x1080i\n", vec![]),
+            ("card1-DP-3", "51\n", "connected", "1920x1080\n", vec![]),
+            ("card1-eDP-1", "50\n", "connected", "3840x2400\n1920x1200\n", vec![7u8; 256]),
+            ("card1-HDMI-A-1", "52\n", "disconnected", "", vec![]),
         ] {
             let c = d.join(c);
             std::fs::create_dir_all(&c).unwrap();
-            for (f, v) in [("status", status.as_bytes()), ("modes", modes.as_bytes()), ("edid", &edid)] {
+            for (f, v) in [("connector_id", id.as_bytes()), ("status", status.as_bytes()), ("modes", modes.as_bytes()), ("edid", &edid)] {
                 std::fs::write(c.join(f), v).unwrap();
             }
         }
         std::fs::create_dir_all(d.join("card0")).unwrap();
-        assert_eq!(panel_identity_in(&d), Some(((3840, 2400), Some(vec![7; 256]))));
+        let names = || panels_in(&d).into_iter().map(|p| format!("{} {} {}", p.card, p.name, p.connector_id)).collect::<Vec<_>>();
+        assert_eq!(names(), ["card1 eDP-1 50", "card1 DP-3 51"]);
+        let p = panels_in(&d).remove(0);
+        assert_eq!((p.size, p.edid), ((3840, 2400), Some(vec![7; 256])));
+        // An older kernel does not number them: then only the main one.
+        std::fs::remove_file(d.join("card1-DP-3/connector_id")).unwrap();
+        assert_eq!(names(), ["card1 eDP-1 50"]);
         std::fs::remove_dir_all(d.join("card1-eDP-1")).unwrap();
-        assert_eq!(panel_identity_in(&d), Some(((1920, 1080), None)));
+        assert_eq!(names(), ["card0 DP-1 40"]);
+        assert_eq!(panels_in(&d)[0].size, (1920, 1080));
         std::fs::remove_dir_all(&d).unwrap();
-        assert_eq!(panel_identity_in(&d), None);
+        assert_eq!(names(), [""; 0]);
     }
 
     #[test]

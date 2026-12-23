@@ -10,7 +10,7 @@
 # Unprivileged: reads the world-readable copies on the ESP, needs only kvm
 # group membership. Never writes outside its workdir.
 #
-# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [--prompt] [WORKDIR]
+# Usage: scripts/sim/desktop-start.sh [--installed] [--virtio] [--passthrough] [--gpu-test] [--prompt] [--two-screens] [WORKDIR]
 #   RA_SIM_BIN=…  use another binary, e.g. an old build as a control
 #   --installed   test the rotten-apple binary already in the image
 #                 (default: overlay target/release/rotten-apple)
@@ -27,9 +27,11 @@
 #                 and a throwaway encrypted disk that the key from the TPM does
 #                 not open: the guest must ask on the panel, and what is typed
 #                 on dom0's keyboard must open it. Implies --virtio
+#   --two-screens dom0's card has a second monitor; the guest must get both
+#                 and show something else on each. Implies --virtio
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0 pass=0 gputest=0 prompt=0
+overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
@@ -37,6 +39,7 @@ while :; do case "${1:-}" in
     --gpu-test) gputest=1; shift ;;
     # Only the virtual screen shows text consoles; drm_xen_front cannot.
     --prompt) prompt=1 virtio=1; shift ;;
+    --two-screens) two=1 virtio=1; shift ;;
     *) break ;;
 esac; done
 W="${1:-$(mktemp -d)}"; mkdir -p "$W"; cd "$W"
@@ -47,7 +50,7 @@ GBIN="${RA_SIM_BIN:-$REPO/target/release/rotten-apple}"
 wiggle=
 # Only our own helpers: the mouse loop and a software TPM a failed step left.
 trap 'kill $wiggle $(cat "$W/tpm.pid" 2>/dev/null) 2>/dev/null || true' EXIT
-rm -rf shot-*.ppm groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
+rm -rf shot-*.ppm second-*.ppm back-*.ppm groot scratch state esp ./*.img ./*.cpio.gz logs serial.log
 
 # --- the guest: busybox + the two frontends, reporting on hvc0.
 mkdir -p groot/{bin,proc,sys,dev,mods}
@@ -78,7 +81,7 @@ while [ $i -lt 450 ]; do
   k=$($B grep -c 'Xen Virtual Keyboard' /proc/bus/input/devices)
   # Ask for a probe: DRM otherwise refreshes `status` only every 10 s.
   for st in /sys/class/drm/card*-*/status; do [ -e $st ] && echo detect > $st; done
-  c=$($B cat /sys/class/drm/card*-*/status 2>/dev/null)
+  c=$($B cat /sys/class/drm/card*-*/status 2>/dev/null | $B sort -u)
   m=$($B head -n1 /sys/class/drm/card*-*/modes 2>/dev/null)
   if [ "$k" -ge 1 ] && [ "$c" = connected ]; then
     echo "SIMGUEST READY keyboard=$k display=$c mode=$m t=$(up)"; break
@@ -119,6 +122,7 @@ if [ -e /picture ]; then
   # A raw write is flushed only with the console's next output.
   echo again > /dev/tty1; $B sleep 3
   echo "SIMGUEST PICTURE ${w}x$h stride=$stride"
+  echo "SIMGUEST SCREENS $($B grep -lx connected /sys/class/drm/card*-*/status | $B wc -l)"
   /bin/cursor 2>&1
 fi
 echo "SIMGUEST MOUSE dev=$ev bytes=$n"
@@ -207,7 +211,8 @@ rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
 [[ $overlay -eq 1 ]] && cp "$GBIN" ov/usr/local/bin/rotten-apple
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
-sim_modules=bochs; [[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules="bochs igb"
+sim_modules=bochs; [[ $two -eq 1 ]] && sim_modules=virtio_gpu
+[[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules+=" igb"
 for m in $sim_modules; do modprobe -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
@@ -236,6 +241,7 @@ if [[ $virtio -eq 1 ]]; then
 #!/bin/busybox sh
 L=/var/lib/rotten-apple/log B=/bin/busybox PATH=/usr/sbin:/usr/bin:/sbin:/bin
 until $B grep -q 'SIMGUEST MOUSE' $L/console/* 2>/dev/null; do $B sleep 1; done
+[ ! -e /two ] || { $B sleep 1; echo "SIM: GIVE THE SCREENS BACK" > /dev/hvc0; $B sleep 5; }
 $B sleep 4
 p=$(pgrep -o -f 'rotten-apple presenter')
 echo "sim: killing presenter $p of: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
@@ -244,7 +250,7 @@ xl vcpu-list >> $L/sim-kill.log 2>&1; $B sleep 2; xl vcpu-list >> $L/sim-kill.lo
 echo "sim: left: $(pgrep -f 'rotten-apple presenter' | $B tr '\n' ' ')" >> $L/sim-kill.log
 while :; do $B sync; $B sleep 3; done
 K
-    chmod 755 ov/init.kill
+    chmod 755 ov/init.kill; [[ $two -eq 0 ]] || touch ov/two
     sed -i 's|^exec |/init.kill </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 fi
 # Power off as soon as everything is on the state volume.
@@ -278,11 +284,18 @@ args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.
 [[ $gputest -eq 1 ]] && args+=" rotten_apple.gpu_test=0000:01:00.0"
 # Both must work with Secure Boot, under which dom0's kernel is locked down.
 [[ $gputest -eq 1 || $pass -eq 1 ]] && args+=" lockdown=integrity"
+# QEMU's second monitor is unplugged unless a viewer asks; plug it in here.
+display=(-vga std)
+[[ $two -eq 1 ]] && args+=" video=Virtual-2:e" display=(-vga none -device virtio-vga,id=video,max_outputs=2 -trace virtio_gpu_update_cursor -D qemu.log)
 # Wiggle dom0's mouse for the whole run.
 rm -f mon.sock
 (i=0; while sleep 0.5; do
     i=$((i+1))
-    { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; } | socat - UNIX-CONNECT:mon.sock || true
+    { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; [[ $two -eq 0 ]] || echo "screendump second-$i.ppm video 1"; } | socat - UNIX-CONNECT:mon.sock || true
+    if [[ $two -eq 1 ]] && grep -aq 'SIM: GIVE THE SCREENS BACK' serial.log; then
+        echo "sendkey meta_l-shift-esc" | socat - UNIX-CONNECT:mon.sock; sleep 2
+        printf 'screendump back-0.ppm\nscreendump back-1.ppm video 1\n' | socat - UNIX-CONNECT:mon.sock; two=0
+    fi
     if [[ $prompt -eq 1 ]] && grep -aq 'SIM: THE GUEST ASKS' serial.log; then
         sleep 1; echo "screendump prompt.ppm" | socat - UNIX-CONNECT:mon.sock
         for k in r a m s e s ret; do echo "sendkey $k" | socat - UNIX-CONNECT:mon.sock; sleep 0.2; done
@@ -304,7 +317,7 @@ timeout "$TIMEOUT" qemu-system-x86_64 -machine $machine "${devices[@]}" -cpu hos
     -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
     -chardev socket,id=tpmc,path="$W/tpm-cmd.sock.ctrl" -tpmdev emulator,id=tpm0,chardev=tpmc \
     -device tpm-crb,tpmdev=tpm0 \
-    -nic user,model=virtio-net-pci -vga std -display none -serial stdio -monitor unix:mon.sock,server,nowait -no-reboot \
+    -nic user,model=virtio-net-pci "${display[@]}" -display none -serial stdio -monitor unix:mon.sock,server,nowait -no-reboot \
     </dev/null > serial.log 2>&1 || true
 
 # --- collect logs from the state volume (journal replayed on our copy).
@@ -347,11 +360,25 @@ if [[ $virtio -eq 0 ]]; then
     check "display connected in the presenter"  'CONNECTED — 1 connector'  logs/log/presenter.log
 else
     check "the guest found our virtio-gpu"      'SIMGUEST DMESG .*features:' logs/guest.log
-    python3 "$REPO/scripts/sim/compare-shot.py" groot/picture $(ls -t shot-*.ppm) > logs/shot.log 2>&1 || true
+    python3 "$REPO/scripts/sim/compare-shot.py" groot/picture \
+        "$(sed -n 's/.*SIMGUEST PICTURE .*stride=\([0-9]*\).*/\1/p' logs/guest.log | head -1)" $(ls -t shot-*.ppm) > logs/shot.log 2>&1 || true
     check "dom0's panel shows the guest's picture" '^MATCH' logs/shot.log; cat logs/shot.log
-    check "and its pointer, with no trail"      '^POINTER'                logs/shot.log
+    if [[ $two -eq 0 ]]; then
+        check "and its pointer, with no trail"  '^POINTER'                logs/shot.log
+    else
+        check "its pointer is there, in hardware" 'scanout 0, x 600, y 400,' qemu.log
+        check "and the second screen has its own" 'scanout 1, x 200, y 100,' qemu.log
+    fi
+    if [[ $two -eq 1 ]]; then
+        check "the guest has two screens"       'SIMGUEST SCREENS 2'      logs/guest.log
+        python3 "$REPO/scripts/sim/compare-shot.py" --second $(ls -t second-*.ppm) > logs/second.log 2>&1 || true
+        check "the second shows its own picture" '^SECOND'    logs/second.log; cat logs/second.log
+        python3 "$REPO/scripts/sim/compare-shot.py" --console back-0.ppm back-1.ppm > logs/back.log 2>&1 || true
+        check "Super+Shift+Esc gives dom0 both screens back" '^CONSOLE'   logs/back.log; cat logs/back.log
+        if grep -q '^SECOND' logs/second.log; then rm -f second-*.ppm; fi
+    fi
     # Hundreds of megabytes: keep them only to look into a failure.
-    if grep -q '^POINTER' logs/shot.log; then rm -f shot-*.ppm; fi
+    if [[ $rc -eq 0 ]]; then rm -f shot-*.ppm; fi
     check "the guest outlives a killed presenter" 'SIMGUEST outlived its screen' logs/guest.log
     check "a presenter was there to kill"       'sim: killing presenter [0-9]+' logs/log/sim-kill.log
     check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log

@@ -298,13 +298,13 @@ impl Attached {
     /// running. `display` is made on the thread that will use it.
     pub fn run<D: Display>(
         self,
-        screen: Screen,
+        screens: Vec<Screen>,
         display: impl FnOnce() -> Result<D, String> + Send + 'static,
         quit: impl Fn() -> bool,
         log: impl Fn(&str) + Clone + Send + 'static,
     ) -> Result<(), String> {
         let domid = self.server.domid;
-        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, screen.features(), &gpu::config())));
+        let function = Arc::new(Mutex::new(pciconfig::virtio_gpu_function(self.bar0, gpu::features(&screens), &gpu::config(&screens))));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut regs = Registers {
             bridge: pciconfig::host_bridge_function(),
@@ -318,7 +318,7 @@ impl Attached {
             let log = log.clone();
             std::thread::spawn(move || {
                 let display = display()?;
-                device_thread(Gpu::new(screen, display), mem, injector, function, rx, log);
+                device_thread(Gpu::new(screens, display), mem, injector, function, rx, log);
                 Ok::<(), String>(())
             })
         };

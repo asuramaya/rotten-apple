@@ -984,6 +984,9 @@ impl Drop for FbdevSink {
 pub struct PanelSink {
     fbdev: FbdevSink,
     kms: Option<crate::kms::KmsSink>,
+    /// Monitors besides the main one, for a guest that has several screens.
+    /// They follow the main one: no main picture, nothing here either.
+    extra: Vec<Option<crate::kms::KmsSink>>,
     /// Guest pixel format, noted from `present_dbuf` (the CPU-shaped
     /// `present` does not carry it); the KMS-copy tier needs it for ADDFB2.
     last_fourcc: u32,
@@ -995,16 +998,33 @@ impl PanelSink {
         want: std::sync::Arc<std::sync::atomic::AtomicBool>,
         log: impl Fn(&str) + Clone + 'static,
     ) -> std::io::Result<Self> {
+        Self::with(target_vt, want, crate::kms::KmsSink::open(Box::new(log.clone())).map(|k| vec![Some(k)]), log)
+    }
+
+    /// One screen per monitor, in this order.
+    pub fn open_panels(
+        target_vt: i32,
+        want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        panels: &[crate::kms::Panel],
+        log: impl Fn(&str) + Clone + 'static,
+    ) -> std::io::Result<Self> {
+        Self::with(target_vt, want, crate::kms::KmsSink::open_panels(panels, log.clone()), log)
+    }
+
+    fn with(
+        target_vt: i32,
+        want: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        sinks: Result<Vec<Option<crate::kms::KmsSink>>, String>,
+        log: impl Fn(&str),
+    ) -> std::io::Result<Self> {
         let fbdev = FbdevSink::open(target_vt, want)?;
-        let kms = match crate::kms::KmsSink::open(Box::new(log.clone())) {
-            Ok(k) => Some(k),
-            Err(e) => {
-                log(&format!("KMS unavailable ({e}); CPU fbdev path"));
-                log(&crate::kms::Tier::CpuScale.describe());
-                None
-            }
-        };
-        Ok(PanelSink { fbdev, kms, last_fourcc: crate::kms::DRM_FORMAT_XRGB8888 })
+        let mut sinks = sinks.unwrap_or_else(|e| {
+            log(&format!("KMS unavailable ({e}); CPU fbdev path"));
+            log(&crate::kms::Tier::CpuScale.describe());
+            vec![None]
+        });
+        let kms = sinks.remove(0);
+        Ok(PanelSink { fbdev, kms, extra: sinks, last_fourcc: crate::kms::DRM_FORMAT_XRGB8888 })
     }
 
     /// See [`FbdevSink::arm_escape`].
@@ -1027,9 +1047,28 @@ impl PanelSink {
         self.kms_live() || self.kms_copy_live()
     }
 
-    /// For a guest that says what it changed (virtio-gpu): `src` is its whole
-    /// frame, `dirty` the part to update.
-    pub fn present_region(&mut self, src: &[u8], stride: usize, w: u32, h: u32, fourcc: u32, dirty: crate::kms::Region) {
+    fn sink(&mut self, screen: usize) -> Option<&mut crate::kms::KmsSink> {
+        match screen.checked_sub(1) {
+            None => self.kms.as_mut(),
+            Some(i) => self.extra.get_mut(i)?.as_mut(),
+        }
+    }
+
+    /// For a guest that says what it changed (virtio-gpu): `src` is the whole
+    /// frame of `screen`, `dirty` the part to update.
+    #[allow(clippy::too_many_arguments)] // a frame and where it goes
+    pub fn present_region(&mut self, screen: usize, src: &[u8], stride: usize, w: u32, h: u32, fourcc: u32, dirty: crate::kms::Region) {
+        if screen > 0 {
+            // If it fails it stays dark; the main monitor is not affected.
+            if self.kms_active() && self.sink(screen).is_some_and(|k| !k.copy_failed()) {
+                let on_panel = self.kms_gate();
+                if let Some(k) = self.sink(screen) {
+                    k.rule_out_zero_copy("this guest's frames come from its own memory");
+                    k.present_region(src, stride, w, h, fourcc, dirty, on_panel);
+                }
+            }
+            return;
+        }
         // Zero-copy needs grant references, which this guest has none of.
         if let Some(k) = &mut self.kms { k.rule_out_zero_copy("this guest's frames come from its own memory"); }
         if self.kms_copy_live() {
@@ -1039,20 +1078,25 @@ impl PanelSink {
             }
         }
         // As in `present`: the last tier takes whole frames.
-        if let Some(k) = &mut self.kms { k.release(); }
+        self.release_kms();
         self.fbdev.present(src, stride, w, h);
     }
 
-    pub fn blank(&mut self) {
-        if let Some(k) = &mut self.kms { k.blank(); }
+    pub fn blank(&mut self, screen: usize) {
+        if let Some(k) = self.sink(screen) { k.blank(); }
     }
 
-    pub fn set_cursor(&mut self, argb: Option<&[u8]>) {
-        if let Some(k) = &mut self.kms { k.set_cursor(argb); }
+    pub fn set_cursor(&mut self, screen: usize, argb: Option<&[u8]>) {
+        if let Some(k) = self.sink(screen) { k.set_cursor(argb); }
     }
 
-    pub fn move_cursor(&mut self, x: i32, y: i32) {
-        if let Some(k) = &mut self.kms { k.move_cursor(x, y); }
+    pub fn move_cursor(&mut self, screen: usize, x: i32, y: i32) {
+        if let Some(k) = self.sink(screen) { k.move_cursor(x, y); }
+    }
+
+    fn release_kms(&mut self) {
+        for k in self.extra.iter_mut().flatten() { k.release(); }
+        if let Some(k) = &mut self.kms { k.release(); }
     }
 
     fn wanted(&self) -> bool {
@@ -1061,7 +1105,7 @@ impl PanelSink {
 
     /// KMS first (drop master, restore CRTC), then the VT dance.
     fn release_all(&mut self) {
-        if let Some(k) = &mut self.kms { k.release(); }
+        self.release_kms();
         self.fbdev.release_panel();
     }
 
@@ -1078,7 +1122,7 @@ impl PanelSink {
                 "    [presenter] VT{} lost to tty{} -- not painting over it; \
                  panel released (SIGUSR1 re-takes)",
                 self.fbdev.target_vt, active_vt().unwrap_or(-1));
-            if let Some(k) = &mut self.kms { k.release(); }
+            self.release_kms();
             self.fbdev.holding = false;
             self.fbdev.want.store(false, std::sync::atomic::Ordering::Relaxed);
             return false;
@@ -1136,6 +1180,7 @@ impl Sink for PanelSink {
             self.fbdev.take_panel();
             if self.fbdev.holding && self.fbdev.still_own_vt() {
                 if let Some(k) = &mut self.kms { k.reshow(); }
+                for k in self.extra.iter_mut().flatten().filter(|k| k.has_last()) { k.reshow(); }
             }
         }
     }

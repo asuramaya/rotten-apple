@@ -95,7 +95,7 @@ struct FileDisplay {
 }
 
 impl rotten_apple_devmodel::gpu::Display for FileDisplay {
-    fn show(&mut self, f: &rotten_apple_devmodel::gpu::Frame, d: rotten_apple_devmodel::gpu::Rect) {
+    fn show(&mut self, _screen: usize, f: &rotten_apple_devmodel::gpu::Frame, d: rotten_apple_devmodel::gpu::Rect) {
         self.screen.resize(f.width as usize * f.height as usize * 4, 0);
         for y in d.y as usize..(d.y + d.h) as usize {
             let (from, to) = (y * f.stride + d.x as usize * 4, (y * f.width as usize + d.x as usize) * 4);
@@ -111,7 +111,7 @@ impl rotten_apple_devmodel::gpu::Display for FileDisplay {
         }
     }
 
-    fn cursor(&mut self, argb: Option<&[u8]>) {
+    fn cursor(&mut self, _screen: usize, argb: Option<&[u8]>) {
         eprintln!("gpu: cursor {}", if argb.is_some() { "set" } else { "hidden" });
     }
 
@@ -128,7 +128,7 @@ fn serve_gpu(domid: u32, size: (u32, u32), file: std::path::PathBuf, max_seconds
     let end = std::time::Instant::now() + std::time::Duration::from_secs(max_seconds);
     let screen = rotten_apple_devmodel::gpu::Screen { size, edid: None };
     let display = move || Ok(FileDisplay { file, screen: Vec::new(), shown: 0, changed: false });
-    attached.run(screen, display, || std::time::Instant::now() >= end, |l: &str| eprintln!("{l}"))
+    attached.run(vec![screen], display, || std::time::Instant::now() >= end, |l: &str| eprintln!("{l}"))
 }
 
 fn main() -> std::process::ExitCode {

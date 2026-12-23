@@ -64,7 +64,7 @@ enum Commands {
     Sound {
         #[arg(required_unless_present = "list")]
         domid: Option<u32>,
-        /// Only say what there is to play on.
+        /// Only say what there is to play on and to record from.
         #[arg(long)]
         list: bool,
     },

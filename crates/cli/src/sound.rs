@@ -1,9 +1,10 @@
 //! `rotten-apple sound`: a guest's sound card. Its one output goes to
 //! whatever dom0 finds best to play on: headphones once they are plugged in,
-//! else the built-in speaker.
+//! else the built-in speaker. Its input comes from the best microphone by the
+//! same rules, which is open only while the guest records.
 
 use crate::alsa::{Alsa, Pcm, Profile};
-use rotten_apple_devmodel::sound::{Format, Speaker};
+use rotten_apple_devmodel::sound::{Audio, Format, Way};
 use rotten_apple_devmodel::soundserver;
 use rotten_apple_presenter::metal::RealXenStore;
 use rotten_apple_presenter::XenStore as _;
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Sound kept in the card. More survives a busier dom0, and lags more.
 const LATENCY: Duration = Duration::from_millis(60);
+/// Room for what is recorded. It is fetched at once, so more costs nothing.
+const RECORD_ROOM: Duration = Duration::from_millis(250);
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -22,9 +25,10 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 fn log(l: &str) { println!("{l}"); }
 
-/// Something to play on.
+/// Something to play on or to record from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Output {
+struct End {
+    way: Way,
     card: u32,
     pcm: String,
     /// Its name in the card's profile, if the card has one.
@@ -35,8 +39,8 @@ struct Output {
     priority: u32,
 }
 
-impl Output {
-    /// Higher is better; none if nothing would be heard.
+impl End {
+    /// Higher is better; none if there would be only silence.
     fn score(&self, plugged: Option<bool>) -> Option<u32> {
         let base = match (&self.jack, plugged) {
             (Some(_), Some(false)) => return None,
@@ -63,63 +67,78 @@ fn proc_card(n: u32, f: &str) -> std::path::PathBuf {
     Path::new("/proc/asound").join(format!("card{n}")).join(f)
 }
 
-fn outputs(a: &'static Alsa, card: &Card) -> Vec<Output> {
+fn ends(a: &'static Alsa, card: &Card) -> Vec<End> {
     let (n, usb) = (card.number, proc_card(card.number, "usbid").exists());
     let mut found = Vec::new();
     if let Some((p, verb)) = &card.profile {
-        for device in p.list(&format!("_devices/{verb}")) {
+        for device in p.list(&format!("_devices/{verb}")) { for way in [Way::Play, Way::Record] {
+            let word = match way { Way::Play => "Playback", Way::Record => "Capture" };
             let get = |k: &str| p.get(&format!("{k}/{device}/{verb}")).filter(|v| !v.is_empty());
-            let Some(pcm) = get("PlaybackPCM") else { continue };
-            found.push(Output {
-                card: n, pcm: public_name(&pcm), jack: get("JackControl"), hdmi: device.starts_with("HDMI"), usb,
-                priority: get("PlaybackPriority").and_then(|v| v.parse().ok()).unwrap_or(0), device: Some(device),
+            let Some(pcm) = get(&format!("{word}PCM")) else { continue };
+            found.push(End {
+                way, card: n, pcm: public_name(&pcm), jack: get("JackControl"), hdmi: device.starts_with("HDMI"), usb,
+                priority: get(&format!("{word}Priority")).and_then(|v| v.parse().ok()).unwrap_or(0), device: Some(device.clone()),
             });
-        }
+        } }
     }
     if !found.is_empty() { return found; }
     // No profile: the first device is the analogue one, and the driver itself
     // switches between headphones and speaker. HDMI outputs start at 3.
-    let plain = |d: u32, jack: Option<String>| Output {
-        card: n, pcm: format!("plughw:{n},{d}"), device: None, hdmi: jack.is_some(), jack, usb, priority: 0,
+    let plain = |way, d: u32, jack: Option<String>| End {
+        way, card: n, pcm: format!("plughw:{n},{d}"), device: None, hdmi: jack.is_some(), jack, usb, priority: 0,
     };
-    if proc_card(n, "pcm0p").exists() { found.push(plain(0, None)); }
+    if proc_card(n, "pcm0p").exists() { found.push(plain(Way::Play, 0, None)); }
+    if proc_card(n, "pcm0c").exists() { found.push(plain(Way::Record, 0, None)); }
     for d in 3..12 {
         let jack = format!("HDMI/DP,pcm={d} Jack");
-        if proc_card(n, &format!("pcm{d}p")).exists() && a.jack(n, &jack).is_some() { found.push(plain(d, Some(jack))); }
+        if proc_card(n, &format!("pcm{d}p")).exists() && a.jack(n, &jack).is_some() { found.push(plain(Way::Play, d, Some(jack))); }
     }
     found
 }
 
-/// Controls between a card's output and its sockets, by the names Linux
+/// Controls between a card and its sockets, by the names Linux
 /// drivers use when no profile says which they are.
-fn on_the_way_out(name: &str) -> bool {
+fn on_the_way(way: Way, name: &str) -> bool {
+    if way == Way::Record { return matches!(name, "Capture" | "Mic" | "Headset") || name.starts_with("Digital"); }
     matches!(name, "Master" | "PCM" | "Front" | "Line Out" | "Desktop Speaker" | "Bass Speaker")
         || name.starts_with("Speaker") || name.starts_with("Headphone")
 }
 
-enum Playing {
+enum Going {
     Card(Pcm),
-    /// No card: swallow it as fast as one would play it.
-    Nowhere { since: Instant, taken: u64 },
+    /// No card: as fast as one would, swallow sound or give silence.
+    Nowhere { since: Instant, frames: u64 },
 }
 
-pub struct Alsas {
+fn nowhere() -> Going { Going::Nowhere { since: Instant::now(), frames: 0 } }
+
+/// Frames such a card would have moved by now, but at most `room`.
+fn due(since: Instant, frames: &mut u64, f: Format, ahead: Duration, room: usize) -> usize {
+    let all = (since.elapsed() + ahead).as_micros() * u128::from(f.rate) / 1_000_000;
+    let n = (all as u64).saturating_sub(*frames).min(room as u64);
+    *frames += n;
+    n as usize
+}
+
+/// One direction, between its start and its end.
+struct Line { format: Format, going: Going, end: Option<End>, stopped: Option<Instant> }
+
+struct Cards {
     alsa: Option<&'static Alsa>,
     cards: Vec<Card>,
     /// `/proc/asound/cards` as of the last look.
     listing: String,
-    outputs: Vec<Output>,
-    format: Option<Format>,
-    playing: Option<(Playing, Option<Output>)>,
-    stopped: Option<Instant>,
+    ends: Vec<End>,
+    /// By [`Way`].
+    lines: [Option<Line>; 2],
+    /// Why something did not open. Tried every second, said once.
+    trouble: String,
 }
 
-impl Alsas {
+impl Cards {
     fn new() -> Self {
-        let alsa = Alsa::load().map_err(|e| log(&format!("sound: {e}; the guest's sound goes nowhere"))).ok();
-        Alsas {
-            alsa, cards: Vec::new(), listing: String::new(), outputs: Vec::new(), format: None, playing: None, stopped: None,
-        }
+        let alsa = Alsa::load().map_err(|e| log(&format!("sound: {e}; the guest hears and records nothing"))).ok();
+        Cards { alsa, cards: Vec::new(), listing: String::new(), ends: Vec::new(), lines: [None, None], trouble: String::new() }
     }
 
     fn look(&mut self) {
@@ -141,19 +160,19 @@ impl Alsas {
             });
             self.cards.push(Card { number, id, profile, ready: false });
         }
-        self.outputs = self.cards.iter().flat_map(|c| outputs(a, c)).collect();
-        for o in &self.outputs { log(&format!("sound: found {o:?}")); }
+        self.ends = self.cards.iter().flat_map(|c| ends(a, c)).collect();
+        for o in &self.ends { log(&format!("sound: found {o:?}")); }
     }
 
-    fn best(&self) -> Option<Output> {
+    fn best(&self, way: Way) -> Option<End> {
         let a = self.alsa?;
-        let score = |o: &Output| o.score(o.jack.as_ref().and_then(|j| a.jack(o.card, j)));
+        let score = |o: &End| o.score(o.jack.as_ref().and_then(|j| a.jack(o.card, j)));
         // The first of equals: `max_by_key` would take the last.
-        self.outputs.iter().rev().filter_map(|o| Some((score(o)?, o))).max_by_key(|(s, _)| *s).map(|(_, o)| o.clone())
+        self.ends.iter().rev().filter(|o| o.way == way).filter_map(|o| Some((score(o)?, o))).max_by_key(|(s, _)| *s).map(|(_, o)| o.clone())
     }
 
-    /// Set the card's mixer so that `o` can be heard.
-    fn prepare(&mut self, o: &Output) {
+    /// Set the card's mixer so that sound gets to or from `o`.
+    fn prepare(&mut self, o: &End) {
         let (Some(a), Some(card)) = (self.alsa, self.cards.iter_mut().find(|c| c.number == o.card)) else { return };
         let warn = |r: Result<(), String>| if let Err(e) = r { log(&format!("sound: {}: {e}", card.id.trim())) };
         match (&card.profile, &o.device) {
@@ -162,102 +181,130 @@ impl Alsas {
                     let _ = p.set("_boot", None); // not every profile has this
                     warn(p.set("_verb", Some(verb)));
                 }
-                for d in p.list("_enadevs") { if d != *device { warn(p.set("_disdev", Some(&d))); } }
+                // Leave the other direction alone: it may be running.
+                let rival = |d: &String| d != device
+                    && self.ends.iter().any(|e| e.card == o.card && e.way == o.way && e.device.as_ref() == Some(d))
+                    && !self.lines.iter().flatten().any(|l| l.end.as_ref().is_some_and(|e| e.card == o.card && e.device.as_ref() == Some(d)));
+                for d in p.list("_enadevs").iter().filter(|d| rival(d)) { warn(p.set("_disdev", Some(d))); }
                 warn(p.set("_enadev", Some(device)));
-                let names: Vec<String> = ["PlaybackMixerElem", "PlaybackMasterElem"].iter()
+                let names: Vec<String> = match o.way {
+                    Way::Play => ["PlaybackMixerElem", "PlaybackMasterElem"],
+                    Way::Record => ["CaptureMixerElem", "CaptureMasterElem"],
+                }.iter()
                     .filter_map(|k| p.get(&format!("{k}/{device}/{verb}"))).collect();
-                if !names.is_empty() { a.unmute(o.card, |n| names.iter().any(|w| w == n)); }
+                if !names.is_empty() { a.unmute(o.card, o.way == Way::Record, |n| names.iter().any(|w| w == n)); }
             }
-            _ if !card.ready => a.unmute(o.card, on_the_way_out),
-            _ => {}
+            _ => a.unmute(o.card, o.way == Way::Record, |n| on_the_way(o.way, n)),
         }
         card.ready = true;
     }
 
-    /// Begin on the best output there is now.
-    fn begin(&mut self, f: Format) {
-        // Close first: many outputs can be open only once.
-        self.playing = None;
-        let to = self.best();
-        if let (Some(a), Some(o)) = (self.alsa, &to) {
+    /// Begin on the best there is now.
+    fn begin(&mut self, way: Way, format: Format) {
+        // Close first: many devices can be open only once.
+        self.lines[way as usize] = None;
+        let end = self.best(way);
+        let mut going = nowhere();
+        if let (Some(a), Some(o)) = (self.alsa, &end) {
             self.prepare(o);
-            match a.open(&o.pcm, f.rate, f.channels, f.sample, LATENCY.as_micros() as u32) {
+            let (record, room) = match way { Way::Play => (false, LATENCY), Way::Record => (true, RECORD_ROOM) };
+            match a.open(&o.pcm, record, format.rate, format.channels, format.sample, room.as_micros() as u32) {
                 Ok(p) => {
-                    log(&format!("sound: {} Hz to {} ({})", f.rate, o.pcm, o.device.as_deref().unwrap_or("no profile")));
-                    self.playing = Some((Playing::Card(p), to));
-                    return;
+                    log(&format!("sound: {way:?} at {} Hz on {} ({})", format.rate, o.pcm, o.device.as_deref().unwrap_or("no profile")));
+                    going = Going::Card(p);
                 }
-                Err(e) => log(&format!("sound: {e}")),
+                Err(e) if e != self.trouble => {
+                    log(&format!("sound: {e}"));
+                    self.trouble = e;
+                }
+                Err(_) => {}
             }
         }
-        self.playing = Some((Playing::Nowhere { since: Instant::now(), taken: 0 }, to));
+        self.lines[way as usize] = Some(Line { format, going, end, stopped: None });
     }
 }
 
-impl Speaker for Alsas {
-    fn open(&mut self, f: Format) {
-        self.stopped = None;
-        self.format = Some(f);
+impl Audio for Cards {
+    fn open(&mut self, way: Way, f: Format) {
         self.look();
-        self.begin(f);
+        self.begin(way, f);
     }
 
     fn write(&mut self, data: &[u8]) -> usize {
-        let (Some(f), Some((playing, _))) = (self.format, &mut self.playing) else { return data.len() };
-        match playing {
-            Playing::Card(p) => match p.write(data, f.frame()) {
-                Ok(n) => n * f.frame(),
-                Err(e) => {
-                    log(&format!("sound: {e}"));
-                    *playing = Playing::Nowhere { since: Instant::now(), taken: 0 };
-                    0
-                }
-            },
-            Playing::Nowhere { since, taken } => {
-                let due = (since.elapsed() + LATENCY).as_micros() * u128::from(f.rate) / 1_000_000;
-                let n = (due as u64).saturating_sub(*taken).min((data.len() / f.frame()) as u64);
-                *taken += n;
-                n as usize * f.frame()
-            }
+        let Some(Line { format: f, going, .. }) = &mut self.lines[Way::Play as usize] else { return data.len() };
+        let frame = f.frame();
+        frame * match going {
+            Going::Card(p) => p.write(data, frame).unwrap_or_else(|e| {
+                log(&format!("sound: {e}"));
+                *going = nowhere();
+                0
+            }),
+            Going::Nowhere { since, frames } => due(*since, frames, *f, LATENCY, data.len() / frame),
         }
     }
 
     fn waiting(&mut self) -> usize {
-        match (self.format, &mut self.playing) {
-            (Some(f), Some((Playing::Card(p), _))) => p.delay() * f.frame(),
+        match &mut self.lines[Way::Play as usize] {
+            Some(Line { format, going: Going::Card(p), .. }) => p.delay() * format.frame(),
             _ => 0,
         }
     }
 
-    fn stop(&mut self) {
-        if let Some((Playing::Card(p), _)) = &mut self.playing {
-            p.finish();
-            if p.gaps > 0 { log(&format!("sound: ran dry {} times", p.gaps)); }
+    fn read(&mut self, data: &mut [u8]) -> usize {
+        let Some(Line { format: f, going, .. }) = &mut self.lines[Way::Record as usize] else { return 0 };
+        let frame = f.frame();
+        frame * match going {
+            Going::Card(p) => p.read(data, frame).unwrap_or_else(|e| {
+                log(&format!("sound: {e}"));
+                *going = nowhere();
+                0
+            }),
+            Going::Nowhere { since, frames } => {
+                let n = due(*since, frames, *f, Duration::ZERO, data.len() / frame);
+                data[..n * frame].fill(0);
+                n
+            }
         }
-        self.stopped = Some(Instant::now());
+    }
+
+    fn stop(&mut self, way: Way) {
+        let line = &mut self.lines[way as usize];
+        if let Some(Line { going: Going::Card(p), stopped, .. }) = line {
+            if p.gaps > 0 { log(&format!("sound: {way:?} had {} gaps", p.gaps)); }
+            if way == Way::Play {
+                p.finish();
+                *stopped = Some(Instant::now());
+                return;
+            }
+        }
+        // A microphone must not listen a moment longer.
+        if line.take().is_some() && way == Way::Record { log("sound: stopped recording"); }
     }
 
     fn tick(&mut self) {
-        if let Some(t) = self.stopped {
-            // Long since heard. A closed card can go to sleep.
-            if t.elapsed() > Duration::from_secs(2) { self.playing = None; self.stopped = None; self.format = None; }
-            return;
+        for way in [Way::Play, Way::Record] {
+            let Some(line) = &self.lines[way as usize] else { continue };
+            if let Some(t) = line.stopped {
+                // Long since heard. A closed card can go to sleep.
+                if t.elapsed() > Duration::from_secs(2) { self.lines[way as usize] = None; }
+                continue;
+            }
+            // Something was plugged in or out.
+            let f = line.format;
+            self.look();
+            let best = self.best(way);
+            let Some(line) = &self.lines[way as usize] else { continue };
+            if line.end != best || (matches!(line.going, Going::Nowhere { .. }) && best.is_some()) { self.begin(way, f); }
         }
-        let Some(f) = self.format else { return };
-        // Headphones went in or out, or a card came or went.
-        self.look();
-        let best = self.best();
-        let Some((playing, on)) = &self.playing else { return };
-        if *on != best || (matches!(playing, Playing::Nowhere { .. }) && best.is_some()) { self.begin(f); }
     }
 }
 
-/// Say what there is to play on, touching nothing.
+/// Say what there is to play on and record from, touching nothing.
 pub fn list() -> Result<(), String> {
     Alsa::load()?;
-    let mut s = Alsas::new();
+    let mut s = Cards::new();
     s.look();
-    println!("best now: {:?}", s.best());
+    for way in [Way::Play, Way::Record] { println!("best to {way:?} now: {:?}", s.best(way)); }
     Ok(())
 }
 
@@ -269,16 +316,16 @@ pub fn run(domid: u32) -> Result<(), String> {
     let attached = soundserver::attach(domid, &mut log)?;
     let node = format!("/local/domain/{domid}/{}", rotten_apple_cockpit::SOUND_READY_NODE);
     RealXenStore::open().and_then(|mut xs| xs.write(&node, "1")).map_err(|e| e.0)?;
-    attached.run(Alsas::new, || QUIT.load(Ordering::Relaxed), log)
+    attached.run(Cards::new, || QUIT.load(Ordering::Relaxed), log)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn output(name: &str, jack: bool, usb: bool, priority: u32) -> Output {
-        Output {
-            card: 0, pcm: String::new(), device: Some(name.into()), jack: jack.then(|| "Jack".into()),
+    fn output(name: &str, jack: bool, usb: bool, priority: u32) -> End {
+        End {
+            way: Way::Play, card: 0, pcm: String::new(), device: Some(name.into()), jack: jack.then(|| "Jack".into()),
             hdmi: name.starts_with("HDMI"), usb, priority,
         }
     }
@@ -302,11 +349,20 @@ mod tests {
 
     #[test]
     fn without_a_card_sound_still_takes_its_time() {
-        let mut s = Alsas { alsa: None, cards: vec![], listing: String::new(), outputs: vec![], format: None, playing: None, stopped: None };
-        s.open(Format { rate: 48000, channels: 2, sample: 2 });
+        let mut s = Cards { alsa: None, cards: vec![], listing: String::new(), ends: vec![], lines: [None, None], trouble: String::new() };
+        s.open(Way::Play, Format { rate: 48000, channels: 2, sample: 2 });
         let second = vec![0; 48000 * 4];
         let first = s.write(&second);
         assert!((48 * 60 * 4..48 * 500 * 4).contains(&first), "{first}");
         assert!(s.write(&second) < second.len() / 2);
+
+        s.open(Way::Record, Format { rate: 48000, channels: 2, sample: 2 });
+        let mut took = vec![7; 48000 * 4];
+        std::thread::sleep(Duration::from_millis(20));
+        let n = s.read(&mut took);
+        assert!((48 * 20 * 4..48 * 500 * 4).contains(&n), "{n}");
+        assert!(took[..n].iter().all(|b| *b == 0) && took[n] == 7);
+        s.stop(Way::Record);
+        assert_eq!(s.read(&mut took), 0);
     }
 }

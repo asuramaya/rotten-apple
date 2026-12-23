@@ -31,7 +31,8 @@
 #                 and show something else on each, also after the second was
 #                 pulled out and plugged in again. Implies --virtio
 #   --sound       dom0 has a sound card that records; what the guest plays
-#                 must be in the recording. Implies --virtio
+#                 must be in the recording. What its microphone hears
+#                 must reach the guest. Implies --virtio
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0 sound=0
@@ -72,7 +73,7 @@ ldd "$GBIN" | grep -oE '/[^ ]+' | sort -u | while read -r l; do
     mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
 if [[ $sound -eq 1 ]]; then
     "$REPO/scripts/sim/tone.py" make groot/tone.wav
-    cp "$(command -v aplay)" groot/bin/; mkdir -p groot/usr/share; cp -r /usr/share/alsa groot/usr/share/; rm -rf groot/usr/share/alsa/ucm2
+    cp "$(command -v aplay)" groot/bin/; cp groot/bin/aplay groot/bin/arecord; mkdir -p groot/usr/share; cp -r /usr/share/alsa groot/usr/share/; rm -rf groot/usr/share/alsa/ucm2
     ldd groot/bin/aplay | grep -oE '/[^ ]+' | sort -u | while read -r l; do mkdir -p "groot$(dirname "$l")"; cp -L "$l" "groot$l"; done
 fi
 if [[ $virtio -eq 1 ]]; then
@@ -112,7 +113,13 @@ for v in /sys/bus/pci/drivers/igbvf/0000:*; do
 done
 if [ -e /tone.wav ]; then
   t0=$(up); /bin/aplay -q -D hw:0,0 /tone.wav 2>&1 | $B sed 's/^/SIMGUEST APLAY /'; echo "SIMGUEST PLAYED from=$t0 to=$(up)"
-  $B sleep 1; /bin/aplay -q -D hw:0,0 /tone.wav && echo "SIMGUEST PLAYED AGAIN"
+  $B sleep 1
+  # Both ways at once, as in a call. Then play what was heard.
+  /bin/arecord -q -D hw:0,0 -f S16_LE -c 2 -r 48000 -d 5 /heard.wav & rec=$!
+  /bin/aplay -q -D hw:0,0 /tone.wav && echo "SIMGUEST PLAYED AGAIN"
+  wait $rec && echo "SIMGUEST RECORDED $($B stat -c %s /heard.wav)"
+  /bin/aplay -q -D hw:0,0 /heard.wav
+  $B sleep 1; echo "SIMGUEST PLAYS ON"; /bin/aplay -q -D hw:0,0 /tone.wav && echo "SIMGUEST PLAYED ON"
 fi
 echo "SIMGUEST USB $($B cat /sys/bus/pci/devices/0000:00:03.0/usb*/*-*/product 2>/dev/null) irqs:$($B grep 0000:00:03.0 /proc/interrupts | $B tr -s ' ')"
 $B ip addr add 10.42.0.50/24 dev eth0; $B ip link set eth0 up
@@ -245,13 +252,25 @@ pcm.!plughw {
     @args [ CARD DEV ]
     @args.CARD { type string }
     @args.DEV { type integer default 0 }
-    type file
-    slave.pcm { type plug slave.pcm { type hw card $CARD device $DEV } }
-    file "/var/lib/rotten-apple/log/played.raw"
-    format raw
-    truncate false
+    type asym
+    playback.pcm {
+        type file
+        slave.pcm { type plug slave.pcm { type hw card $CARD device $DEV } }
+        file "/var/lib/rotten-apple/log/played.raw"
+        format raw
+        truncate false
+    }
+    # What the microphone hears.
+    capture.pcm {
+        type file
+        slave.pcm { type plug slave.pcm { type hw card $CARD device $DEV } }
+        file "/dev/null"
+        infile "/etc/heard.raw"
+        format raw
+    }
 }
 CONF
+    tail -c +45 groot/tone.wav > ov/etc/heard.raw
 fi
 if [[ $prompt -eq 1 && $overlay -eq 1 ]]; then
     mkdir -p ov/usr/share/rotten-apple
@@ -279,6 +298,11 @@ if [ -e /two ]; then
     second=/sys/class/drm/card0-Virtual-2/status
     until $B grep -q 'SIMGUEST SCREENS 2' $L/console/* 2>/dev/null; do $B sleep 0.5; done; echo off > $second
     until $B grep -q 'SIMGUEST UNPLUGGED' $L/console/* 2>/dev/null; do $B sleep 0.5; done; echo on > $second
+fi
+if [ -e /etc/heard.raw ]; then
+    # Pull out the sound card while it plays.
+    until $B grep -q 'SIMGUEST PLAYS ON' $L/console/* 2>/dev/null; do $B sleep 0.2; done
+    d=$($B readlink -f /sys/class/sound/card0/device); echo "${d##*/}" > /sys/bus/pci/drivers/snd_hda_intel/unbind
 fi
 until $B grep -q 'SIMGUEST MOUSE' $L/console/* 2>/dev/null; do $B sleep 1; done
 [ ! -e /two ] || { $B sleep 2; echo "SIM: GIVE THE SCREENS BACK" > /dev/hvc0; $B sleep 5; }
@@ -351,7 +375,8 @@ if [[ $pass -eq 1 || $gputest -eq 1 ]]; then
         -device nec-usb-xhci,id=usb,bus=pcie.0,addr=1d.0,msix=off,msi=on -device usb-tablet,bus=usb.0)
 fi
 [[ $sound -eq 1 ]] && devices+=(-audiodev wav,id=snd,path=played.wav,out.frequency=48000
-    -device ich9-intel-hda,msi=on -device hda-output,audiodev=snd)
+    -device ich9-intel-hda,msi=on -device hda-output,audiodev=snd
+    -audiodev none,id=mic -device ich9-intel-hda,msi=on -device hda-duplex,audiodev=mic)
 timeout "$TIMEOUT" qemu-system-x86_64 -machine $machine "${devices[@]}" -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
     -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 iommu=verbose guest_loglvl=all console=com1,vga com1=115200,8n1" \
@@ -429,10 +454,15 @@ else
     check "nothing of that presenter is left"   '^sim: left: $'            logs/log/sim-kill.log
 fi
 if [[ $sound -eq 1 ]]; then
-    check "dom0 found its sound card"           'sound cards: 1'           logs/log/init-*.log
+    check "dom0 found its sound card"           'sound cards: 2'           logs/log/init-*.log
     check "the guest played to the end"         'SIMGUEST PLAYED AGAIN'    logs/guest.log
     "$REPO/scripts/sim/tone.py" check logs/log/played.raw* > logs/tone.log 2>&1 || true
-    check "dom0 played exactly that, twice"     '^TONES 2'                logs/tone.log; cat logs/tone.log
+    check "it recorded at the same time"        'SIMGUEST RECORDED 9600'   logs/guest.log
+    check "the microphone was opened for that"  'Record at 48000 Hz on plughw:1,0' logs/log/sound.log
+    check "and closed again"                    'stopped recording'        logs/log/sound.log
+    check "it plays on when the card is pulled" 'SIMGUEST PLAYED ON'       logs/guest.log
+    check "on the other card"                   'Play at 48000 Hz on plughw:1,0' logs/log/sound.log
+    check "dom0 played exactly that, and what the guest heard" '^TONES 3'                logs/tone.log; cat logs/tone.log
     "$REPO/scripts/sim/tone.py" check played.wav > logs/heard.log 2>&1 || true
     check "and it came out of the sound card"   '^HEARD'                  logs/heard.log; cat logs/heard.log
     grep -a sound logs/log/sound.log || true

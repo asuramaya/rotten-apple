@@ -46,11 +46,25 @@ impl Chain {
         Ok(out)
     }
 
+    /// Room for an answer, in bytes.
+    pub fn room(&self) -> u64 {
+        self.writable.iter().map(|w| u64::from(w.1)).sum()
+    }
+
     /// Write as much of `data` as the guest gave room for; returns the count.
-    pub fn write_all(&self, mem: &impl GuestMem, mut data: &[u8]) -> io::Result<u32> {
+    pub fn write_all(&self, mem: &impl GuestMem, data: &[u8]) -> io::Result<u32> {
+        self.write_from(mem, 0, data)
+    }
+
+    /// The same, `skip` bytes further on.
+    pub fn write_from(&self, mem: &impl GuestMem, mut skip: u64, mut data: &[u8]) -> io::Result<u32> {
         let mut done = 0;
         for &(gpa, len) in &self.writable {
+            let over = skip.min(u64::from(len));
+            skip -= over;
+            let (gpa, len) = (gpa + over, u64::from(len) - over);
             let n = data.len().min(len as usize);
+            if n == 0 { continue; }
             mem.write(gpa, &data[..n])?;
             data = &data[n..];
             done += n as u32;

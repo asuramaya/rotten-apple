@@ -32,6 +32,8 @@ functions! {
     snd_pcm_open: fn(*mut P, *const c_char, c_int, c_int) -> c_int;
     snd_pcm_set_params: fn(P, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
     snd_pcm_writei: fn(P, *const c_void, c_ulong) -> c_long;
+    snd_pcm_readi: fn(P, *mut c_void, c_ulong) -> c_long;
+    snd_pcm_start: fn(P) -> c_int;
     snd_pcm_recover: fn(P, c_int, c_int) -> c_int;
     snd_pcm_delay: fn(P, *mut c_long) -> c_int;
     snd_pcm_drain: fn(P) -> c_int;
@@ -68,6 +70,12 @@ functions! {
     snd_mixer_selem_set_playback_dB_all: fn(P, c_long, c_int) -> c_int;
     snd_mixer_selem_get_playback_volume_range: fn(P, *mut c_long, *mut c_long) -> c_int;
     snd_mixer_selem_set_playback_volume_all: fn(P, c_long) -> c_int;
+    snd_mixer_selem_has_capture_switch: fn(P) -> c_int;
+    snd_mixer_selem_set_capture_switch_all: fn(P, c_int) -> c_int;
+    snd_mixer_selem_has_capture_volume: fn(P) -> c_int;
+    snd_mixer_selem_set_capture_dB_all: fn(P, c_long, c_int) -> c_int;
+    snd_mixer_selem_get_capture_volume_range: fn(P, *mut c_long, *mut c_long) -> c_int;
+    snd_mixer_selem_set_capture_volume_all: fn(P, c_long) -> c_int;
 }
 
 pub struct Alsa(Functions);
@@ -79,12 +87,12 @@ unsafe fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
 
-/// An open output. SAFETY of every call below: live handles made by the
+/// An open output or input. SAFETY of every call below: live handles made by the
 /// library, used by one thread, freed once.
 pub struct Pcm {
     a: &'static Alsa,
     h: P,
-    /// How often it ran dry, which is heard as a click.
+    /// How often it ran dry, or over, which is heard as a click.
     pub gaps: u32,
 }
 
@@ -102,15 +110,16 @@ impl Alsa {
     }
 
     /// Never blocks. `sample` is 2 or 4 bytes.
-    pub fn open(&'static self, name: &str, rate: u32, channels: u32, sample: u32, latency_us: u32) -> Result<Pcm, String> {
-        const PLAYBACK: c_int = 0;
+    pub fn open(&'static self, name: &str, record: bool, rate: u32, channels: u32, sample: u32, latency_us: u32) -> Result<Pcm, String> {
         const NONBLOCK: c_int = 1;
         const RW_INTERLEAVED: c_int = 3;
         let format = if sample == 4 { 10 } else { 2 }; // S32_LE, S16_LE
         let mut h = std::ptr::null_mut();
-        self.check(name, unsafe { (self.0.snd_pcm_open)(&mut h, c(name).as_ptr(), PLAYBACK, NONBLOCK) })?;
+        self.check(name, unsafe { (self.0.snd_pcm_open)(&mut h, c(name).as_ptr(), c_int::from(record), NONBLOCK) })?;
         let pcm = Pcm { a: self, h, gaps: 0 };
         self.check(name, unsafe { (self.0.snd_pcm_set_params)(h, format, RW_INTERLEAVED, channels, rate, 1, latency_us) })?;
+        // Playing starts by itself once there is enough to play.
+        if record { self.check(name, unsafe { (self.0.snd_pcm_start)(h) })?; }
         Ok(pcm)
     }
 
@@ -146,7 +155,7 @@ impl Alsa {
 
     /// Cards start muted. Unmute these controls and set them to 0 dB: how
     /// loud it is, is for the guest to decide.
-    pub fn unmute(&self, card: u32, wanted: impl Fn(&str) -> bool) {
+    pub fn unmute(&self, card: u32, record: bool, wanted: impl Fn(&str) -> bool) {
         let f = &self.0;
         let null = std::ptr::null_mut();
         unsafe {
@@ -157,7 +166,15 @@ impl Alsa {
             {
                 let mut e = (f.snd_mixer_first_elem)(m);
                 while !e.is_null() {
-                    if wanted(&text((f.snd_mixer_selem_get_name)(e))) {
+                    let wanted = wanted(&text((f.snd_mixer_selem_get_name)(e)));
+                    if wanted && record {
+                        if (f.snd_mixer_selem_has_capture_switch)(e) != 0 { (f.snd_mixer_selem_set_capture_switch_all)(e, 1); }
+                        if (f.snd_mixer_selem_has_capture_volume)(e) != 0 && (f.snd_mixer_selem_set_capture_dB_all)(e, 0, -1) < 0 {
+                            let (mut low, mut high) = (0, 0);
+                            (f.snd_mixer_selem_get_capture_volume_range)(e, &mut low, &mut high);
+                            (f.snd_mixer_selem_set_capture_volume_all)(e, high);
+                        }
+                    } else if wanted {
                         if (f.snd_mixer_selem_has_playback_switch)(e) != 0 { (f.snd_mixer_selem_set_playback_switch_all)(e, 1); }
                         if (f.snd_mixer_selem_has_playback_volume)(e) != 0 && (f.snd_mixer_selem_set_playback_dB_all)(e, 0, -1) < 0 {
                             let (mut low, mut high) = (0, 0);
@@ -185,6 +202,18 @@ impl Pcm {
             self.gaps += 1;
             self.a.check("write", unsafe { (f.snd_pcm_recover)(self.h, n as c_int, 1) })?;
         }
+        Ok(0)
+    }
+
+    /// Frames recorded; 0 if there are no new ones.
+    pub fn read(&mut self, data: &mut [u8], frame: usize) -> Result<usize, String> {
+        let f = &self.a.0;
+        let n = unsafe { (f.snd_pcm_readi)(self.h, data.as_mut_ptr().cast(), (data.len() / frame) as c_ulong) };
+        if n >= 0 { return Ok(n as usize); }
+        if n as c_int == -libc::EAGAIN { return Ok(0); }
+        self.gaps += 1;
+        self.a.check("read", unsafe { (f.snd_pcm_recover)(self.h, n as c_int, 1) })?;
+        self.a.check("read", unsafe { (f.snd_pcm_start)(self.h) })?;
         Ok(0)
     }
 

@@ -2013,7 +2013,8 @@ pub fn parse_module_holders(proc_modules: &str, driver: &str) -> Vec<String> {
 fn apt_install_dependencies() -> Result<()> {
     eprintln!("    [apt] apt-get install -y mmdebstrap cpio");
     let out = std::process::Command::new("apt-get")
-        .args(["install", "-y", "--no-install-recommends", "mmdebstrap", "cpio"])
+        // Ubuntu updates itself in the background; wait for it, up to 5 minutes.
+        .args(["-o", "DPkg::Lock::Timeout=300", "install", "-y", "--no-install-recommends", "mmdebstrap", "cpio"])
         .env("DEBIAN_FRONTEND", "noninteractive")
         .output()
         .map_err(|e| ThinDom0Error::PreFlight(format!("spawn apt-get: {e}")))?;

@@ -31,6 +31,21 @@ pub struct XenBackend {
 }
 
 impl XenBackend {
+    /// Why a guest is no longer running, as Xen numbers the reasons. None
+    /// while it runs.
+    pub fn shutdown_reason(&self, domid: u32) -> Option<u32> {
+        let mut ctx = self.ctx.borrow_mut();
+        // SAFETY: init, fill and dispose, as in `status`.
+        unsafe {
+            let mut info: sys::libxl_dominfo = std::mem::zeroed();
+            sys::libxl_dominfo_init(&mut info);
+            let rc = sys::libxl_domain_info(ctx.raw_mut(), &mut info, domid);
+            let reason = (rc == 0 && info.shutdown && !info.dying).then_some(info.shutdown_reason as u32);
+            sys::libxl_dominfo_dispose(&mut info);
+            reason
+        }
+    }
+
     /// Open a libxl context. Fails on non-Xen hosts (no `/dev/xen/privcmd`),
     /// non-root callers, or libxl version skew. Errors carry libxl's
     /// diagnostic in the `detail` field.

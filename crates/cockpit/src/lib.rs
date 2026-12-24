@@ -24,6 +24,7 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+mod power;
 pub mod escape;
 pub mod fbview;
 pub mod net_panel;
@@ -1683,16 +1684,24 @@ fn worker_loop_direct(cmd_rx: Receiver<Cmd>, msg_tx: Sender<Msg>) {
     push_snapshot(&backend, &msg_tx);
 
     let mut last_poll = Instant::now();
+    let mut desktop = None;
     loop {
         // Wait for a command up to the next poll deadline.
         let next_poll = last_poll + POLL_INTERVAL;
         let now = Instant::now();
         let timeout = next_poll.saturating_duration_since(now);
 
+        follow_desktop(&backend, &msg_tx, &mut desktop);
         match cmd_rx.recv_timeout(timeout) {
             Ok(Cmd::Shutdown) => return,
             Ok(cmd) => {
-                dispatch(&backend, &msg_tx, cmd);
+                // Shut down from here, it is not the computer they mean.
+                if let Cmd::Stop { handle, .. } = &cmd
+                    && desktop.is_some_and(|d: power::Desktop| handle_to_domid(handle) == Some(d.domid))
+                {
+                    desktop = None;
+                }
+                dispatch(&backend, &msg_tx, cmd, &mut desktop);
                 // Re-poll after any state-changing action so the UI
                 // reflects the result immediately.
                 push_snapshot(&backend, &msg_tx);
@@ -2664,7 +2673,31 @@ fn push_snapshot(backend: &XenBackend, msg_tx: &Sender<Msg>) {
     let _ = msg_tx.send(Msg::Snapshot(Snapshot { domains, host, net: probe_net_view() }));
 }
 
-fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
+/// Do with the computer what its user did with the desktop.
+fn follow_desktop(backend: &XenBackend, msg_tx: &Sender<Msg>, desktop: &mut Option<power::Desktop>) {
+    let Some(d) = *desktop else { return };
+    let Some(ended) = backend.shutdown_reason(d.domid).and_then(power::Ended::from_reason) else { return };
+    *desktop = None;
+    let handle = GuestHandle(d.domid.to_string());
+    let others = backend.list().into_iter()
+        .filter(|g| !is_dom0(&g.handle) && g.handle != handle && g.state != GuestState::Stopped).count();
+    let mut then = power::decide(ended, d.since.elapsed(), others);
+    if !power::is_ours() { then = power::Then::Stay("the desktop is off"); }
+    eprintln!("desktop: domid {} ended ({ended:?}), {others} other guests: {then:?}", d.domid);
+    // Its last picture is no use to anybody. A crashed guest itself is kept,
+    // to look at.
+    let _ = std::process::Command::new("pkill").args(["-TERM", "-f", "[b]in/rotten-apple presenter"]).status();
+    if ended != power::Ended::Crash && let Err(e) = backend.destroy_guest(&handle) {
+        eprintln!("desktop: could not remove domid {}: {e}", d.domid);
+    }
+    let _ = msg_tx.send(Msg::Event(match then {
+        power::Then::Stay(why) => EventEntry::error(why),
+        power::Then::PowerOff | power::Then::Restart => EventEntry::error(&format!(
+            "could not end the computer: {}", power::end(then == power::Then::Restart))),
+    }));
+}
+
+fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut Option<power::Desktop>) {
     let entry = match cmd {
         Cmd::Refresh => return,
         Cmd::Start(h) => match backend.start_guest(&h) {
@@ -2733,8 +2766,12 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                             // said autostart meant "running", not "frozen
                             // until someone finds the Enter key".
                             match backend.start_guest(&h) {
-                                Ok(()) => EventEntry::success(&format!(
-                                    "started {} → domid {h}", p.name())),
+                                Ok(()) => {
+                                    if p.autostart.present_on_panel && let Some(domid) = handle_to_domid(&h) {
+                                        *desktop = Some(power::Desktop { domid, since: Instant::now() });
+                                    }
+                                    EventEntry::success(&format!("started {} → domid {h}", p.name()))
+                                }
                                 Err(e) => EventEntry::error(&format!(
                                     "{} created (domid {h}) but unpause \
                                      failed: {e}", p.name())),
@@ -2746,7 +2783,11 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd) {
                 }
             }
         }
-        Cmd::LaunchDesktop { domid } => launch_desktop(domid, false),
+        Cmd::LaunchDesktop { domid } => {
+            // After a cockpit restart, this is how we hear of it again.
+            if desktop.is_none() { *desktop = Some(power::Desktop { domid, since: Instant::now() }); }
+            launch_desktop(domid, false)
+        }
         Cmd::PromoteXenDefault => promote_xen_default(),
         // The engine lives in orchestratord; in direct/libxl mode there
         // is no engine to talk to. Surface a clear toast instead of

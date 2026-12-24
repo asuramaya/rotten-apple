@@ -163,9 +163,13 @@ if [ -e /picture ]; then
   [ $i -lt 60 ] && echo "SIMGUEST outlived its screen"
 fi
 echo "SIMGUEST DONE"
+[ ! -e /end ] || { $B sleep 3; $B $($B cat /end) -f; }
 while :; do $B sleep 60; done
 G
 chmod 755 groot/init
+# A guest whose screen we do not kill ends as its user would end it: the
+# computer has to follow.
+[[ $virtio -eq 1 || $prompt -eq 1 || $gputest -eq 1 ]] && end= || { end=${RA_SIM_END:-poweroff}; echo $end > groot/end; }
 (cd groot && find . -mindepth 1 | cpio --quiet -o -H newc -R 0:0 | gzip -1) > guest-initrd.img
 
 # --- scratch disk: stands in for the host /boot (guest kernel + marker).
@@ -327,8 +331,10 @@ until $B grep -q 'SIMGUEST DONE' $L/console/* 2>/dev/null; do
     $B sleep 1
 done
 [ ! -e /init.kill ] || until $B grep -q '^sim: left' $L/sim-kill.log 2>/dev/null; do $B sleep 1; done
+[ ! -e /follow ] || { $B sleep 40; echo "SIM: DOM0 DID NOT FOLLOW" > /dev/hvc0; }
 $B sleep 2; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
 K
+[[ -z $end ]] || touch ov/follow
 if [[ $prompt -eq 1 ]]; then
     # Tell the outside when the guest asks, so that it can type.
     cat > ov/init.done <<'K'
@@ -480,6 +486,12 @@ check "the guest's own client is accepted"   'evclone: client .* connected' logs
 check "a dom0 mouse move reaches the guest"  'SIMGUEST MOUSE dev=event[0-9]+ bytes=96' logs/guest.log
 check "dom0 unsealed and resealed the key"   'guest-unlock prepare: rc=0 status=ready resealed-from-install$' logs/log/init-*.log
 check "the guest read exactly that key"      "SIMGUEST KEY disk=.* sha=$(sha256sum < blob/key | cut -c1-64)" logs/guest.log
+if [[ -n $end ]]; then
+    want=PowerOff; [[ $end == reboot ]] && want=Restart
+    check "dom0 saw the desktop end ($end)"  "other guests: $want\$"  logs/log/cockpit-stderr.log
+    if grep -aq 'DOM0 DID NOT FOLLOW' serial.log; then echo "DESKTOP-VERIFY: FAIL the computer followed"; rc=1; else echo "DESKTOP-VERIFY: PASS the computer followed"; fi
+    grep -ah 'power: ' logs/log/cockpit-stderr.log || true
+fi
 grep -ahE 'guest-unlock' logs/log/init-*.log || true
 grep -ahE 'SIMGUEST' logs/guest.log | tr -d '\r' || true
 grep -ahE 'desktop: .* attach' logs/log/*.log || true

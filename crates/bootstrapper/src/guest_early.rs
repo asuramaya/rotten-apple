@@ -50,6 +50,18 @@ pub fn archive(modules: &[(String, Vec<u8>)]) -> Vec<u8> {
     a.finish()
 }
 
+pub const POWER_IN_DOM0: &str = "usr/share/rotten-apple/guest-power.cpio";
+
+/// An ACPI table that describes the laptop's batteries. The kernel takes
+/// tables from an initrd, if they come before anything compressed: so this
+/// goes in front of the guest's own. See guest_power.asl.
+pub fn power_archive() -> Vec<u8> {
+    let mut a = Cpio::default();
+    a.dirs("kernel/firmware/acpi");
+    a.entry("kernel/firmware/acpi/ra-power.aml", 0o100644, include_bytes!("guest_power.aml"));
+    a.finish()
+}
+
 /// The "newc" format the kernel reads.
 #[derive(Default)]
 struct Cpio { out: Vec<u8>, inode: u32, made: std::collections::BTreeSet<String> }

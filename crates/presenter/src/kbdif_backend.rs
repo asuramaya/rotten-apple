@@ -52,6 +52,11 @@ const PROT_WRITE: c_int = 2;
 
 // evdev
 const EV_SYN: u16 = 0x00;
+const EV_SW: u16 = 0x05;
+const SW_LID: u16 = 0;
+const KEY_POWER: u16 = 116;
+const KEY_BRIGHTNESSDOWN: u16 = 224;
+const KEY_BRIGHTNESSUP: u16 = 225;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
@@ -203,6 +208,9 @@ pub struct InputDev {
     pub keyboard: bool,
     pub pointer: bool,
     pub touch: bool,
+    /// Not a keyboard, but it has the power button, the brightness keys or
+    /// the lid: we listen to those, and leave the device to others too.
+    pub buttons: bool,
 }
 
 /// Plain-language reason a device matched none of keyboard/pointer/touch,
@@ -265,6 +273,8 @@ pub fn parse_input_devices(text: &str, log: impl Fn(&str)) -> Vec<InputDev> {
         let mut ev: u64 = 0;
         let mut abs: u64 = 0;
         let mut prop: u64 = 0;
+        let mut lid = false;
+        let mut keys: Vec<u64> = Vec::new();
         for line in block.lines() {
             if let Some(n) = line.strip_prefix("N: Name=") {
                 name = n.trim().trim_matches('"').to_string();
@@ -278,6 +288,11 @@ pub fn parse_input_devices(text: &str, log: impl Fn(&str)) -> Vec<InputDev> {
                 ev = u64::from_str_radix(b.trim(), 16).unwrap_or(0);
             } else if let Some(b) = line.strip_prefix("B: PROP=") {
                 prop = u64::from_str_radix(b.trim(), 16).unwrap_or(0);
+            } else if let Some(b) = line.strip_prefix("B: KEY=") {
+                // Highest word first.
+                keys = b.split_whitespace().rev().map(|w| u64::from_str_radix(w, 16).unwrap_or(0)).collect();
+            } else if let Some(b) = line.strip_prefix("B: SW=") {
+                lid = u64::from_str_radix(b.trim(), 16).unwrap_or(0) & 1 << SW_LID != 0;
             } else if let Some(b) = line.strip_prefix("B: ABS=") {
                 // The last word is the low 64 bits of the ABS bitmask.
                 abs = b.split_whitespace().last()
@@ -296,9 +311,12 @@ pub fn parse_input_devices(text: &str, log: impl Fn(&str)) -> Vec<InputDev> {
         // but a tiny mask, so require the full keyboard signature for
         // `keyboard` (REP bit 0x14 set) to avoid grabbing a power button.
         let keyboard = has_key && ev & (1 << 0x14) != 0 && !has_rel;
-        if keyboard || has_rel || touch {
+        let has = |k: u16| keys.get(usize::from(k / 64)).is_some_and(|w| w & 1 << (k % 64) != 0);
+        let other = keyboard || has_rel || touch;
+        let buttons = !other && (lid || [KEY_POWER, KEY_BRIGHTNESSUP, KEY_BRIGHTNESSDOWN].into_iter().any(has));
+        if other || buttons {
             out.push(InputDev {
-                path, name, keyboard, pointer: has_rel, touch,
+                path, name, keyboard, pointer: has_rel, touch, buttons,
             });
         } else {
             let reason = skip_reason(has_key, has_abs, has_mt_axes, is_direct);
@@ -831,7 +849,7 @@ fn forward_session(
     // carries keyboards only, so the guest never gets double input.
     if crate::evclone::EVCLONE_ENABLED {
         devs.retain(|d| {
-            let keep = crate::evclone::kbdif_should_forward(d.keyboard, true);
+            let keep = d.buttons || crate::evclone::kbdif_should_forward(d.keyboard, true);
             if !keep {
                 log(&format!("vkbd: leaving \"{}\" ({}) to evclone", d.name, d.path));
             }
@@ -858,7 +876,7 @@ fn forward_session(
                 // — possession is a state, not a lifetime.
                 log(&format!(
                     "vkbd: forwarding {} ({}{}{})", d.path, d.name,
-                    if d.keyboard { ", keyboard" } else { "" },
+                    if d.keyboard { ", keyboard" } else if d.buttons { ", buttons" } else { "" },
                     if d.touch { ", touch" } else if d.pointer { ", pointer" } else { "" },
                 ));
                 files.push((d, f));
@@ -866,7 +884,7 @@ fn forward_session(
             Err(e) => log(&format!("vkbd: cannot open {}: {e}", d.path)),
         }
     }
-    if files.is_empty() {
+    if files.iter().all(|(d, _)| d.buttons) {
         log("vkbd: dom0 has NO forwardable input devices — the guest will \
              have no keyboard (load psmouse / i2c-hid in dom0)");
     }
@@ -876,6 +894,7 @@ fn forward_session(
     let mut pfds: Vec<libc::pollfd> = files.iter()
         .map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
         .collect();
+    let backlight = crate::backlight::Backlight::find();
     let mut grabbed = false;
     let (mut meta, mut shift) = (false, false);
     // Locally-tracked lock state, mirrored onto the physical keyboard's own
@@ -908,7 +927,7 @@ fn forward_session(
         // Possession transition: grab exactly while the panel is wanted.
         let want_now = want.load(Ordering::Relaxed);
         if want_now != grabbed {
-            for (_, f) in &files {
+            for (_, f) in files.iter().filter(|(d, _)| !d.buttons) {
                 let arg: c_long = if want_now { 1 } else { 0 };
                 unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, arg) };
             }
@@ -974,6 +993,12 @@ fn forward_session(
                             want.store(false, Ordering::Relaxed);
                             continue;
                         }
+                        if let KEY_BRIGHTNESSUP | KEY_BRIGHTNESSDOWN = code {
+                            if value != 0 && let Some(b) = &backlight { b.step(code == KEY_BRIGHTNESSUP); }
+                            continue;
+                        }
+                        // The rest of such a device is for whoever owns it.
+                        if files[i].0.buttons && code != KEY_POWER { continue; }
                         if value == 2 {
                             continue; // autorepeat: the frontend repeats
                         }
@@ -1025,6 +1050,9 @@ fn forward_session(
                             ring.post(&key_event(code, value == 1));
                             posted = true;
                         }
+                    }
+                    EV_SW if code == SW_LID => {
+                        if let Some(b) = &backlight { b.lid(value != 0); }
                     }
                     EV_REL => {
                         match code {
@@ -1318,11 +1346,25 @@ I: Bus=0019 Vendor=0000 Product=0005 Version=0000
 N: Name=\"Lid Switch\"
 H: Handlers=event0
 B: EV=21
+B: SW=1
 
 I: Bus=0019 Vendor=0000 Product=0003 Version=0000
 N: Name=\"Power Button\"
 H: Handlers=kbd event1
 B: EV=3
+B: KEY=8000 10000000000000 0
+
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name=\"Video Bus\"
+H: Handlers=kbd event28
+B: EV=3
+B: KEY=3e000b00000000 0 0 0
+
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name=\"Dell Privacy Driver\"
+H: Handlers=kbd event22
+B: EV=13
+B: KEY=101000000000000 0 0 0
 
 I: Bus=0011 Vendor=0001 Product=0001 Version=ab54
 N: Name=\"AT Translated Set 2 keyboard\"
@@ -1355,13 +1397,17 @@ B: PROP=0
 B: EV=7";
         let devs = parse_input_devices(text, |_| {});
         let by = |n: &str| devs.iter().find(|d| d.name == n).cloned();
-        // The keyboard is forwarded; lid/power buttons are NOT (a stray
-        // power button grab would be a very bad day).
+        // The keyboard is forwarded. Lid, power and brightness are listened
+        // to as "buttons", which are never grabbed (a stray power button grab
+        // would be a very bad day).
         let kbd = by("AT Translated Set 2 keyboard").expect("keyboard forwarded");
         assert!(kbd.keyboard && !kbd.pointer);
         assert_eq!(kbd.path, "/dev/input/event3");
-        assert!(by("Lid Switch").is_none());
-        assert!(by("Power Button").is_none());
+        for n in ["Lid Switch", "Power Button", "Video Bus"] {
+            let d = by(n).unwrap_or_else(|| panic!("{n}"));
+            assert!(d.buttons && !d.keyboard && !d.pointer && !d.touch, "{n}");
+        }
+        assert!(!kbd.buttons && by("Dell Privacy Driver").is_none());
         // Pointer: EV_REL present.
         let mouse = by("PS/2 Generic Mouse").expect("mouse forwarded");
         assert!(mouse.pointer && !mouse.keyboard);

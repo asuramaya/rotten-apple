@@ -33,7 +33,7 @@ pub(crate) struct ForeignMem {
 unsafe impl Send for ForeignMem {}
 
 impl ForeignMem {
-    fn open(domid: u32) -> Result<Self, String> {
+    pub(crate) fn open(domid: u32) -> Result<Self, String> {
         // SAFETY: a null logger is allowed.
         let fmem = unsafe { sys::xenforeignmemory_open(std::ptr::null_mut(), 0) };
         if fmem.is_null() {

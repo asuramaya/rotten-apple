@@ -51,6 +51,7 @@ pub mod ioreq;
 pub mod pciconfig;
 pub mod passthrough;
 mod pciback;
+pub mod power;
 pub mod pthost;
 pub mod probe;
 pub mod safety;

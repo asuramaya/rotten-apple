@@ -17,6 +17,7 @@ mod input_clone;
 mod key_bridge;
 mod alsa;
 mod passthrough;
+mod power;
 mod sound;
 mod submit;
 mod usbip_yubikey;
@@ -68,6 +69,10 @@ enum Commands {
         #[arg(long)]
         list: bool,
     },
+
+    /// Show a guest the laptop's batteries. The cockpit starts this.
+    #[command(hide = true)]
+    Power { domid: u32 },
 
     /// Interim guest-desktop presenter (dom0): minimal VNC client that
     /// paints a guest's headless desktop onto /dev/fb0 (VT2) and injects
@@ -277,6 +282,10 @@ enum Commands {
         emit_guest_early: Option<PathBuf>,
         #[arg(long, value_name = "VERSION")]
         kver: Option<String>,
+        /// Write the guest's battery table, as an initrd, to PATH and exit.
+        /// For the simulator, like --emit-init.
+        #[arg(long, value_name = "PATH")]
+        emit_guest_power: Option<PathBuf>,
         /// Put what dom0 needs for sound on this host under DIR and exit.
         /// For the simulator, like --emit-init.
         #[arg(long, value_name = "DIR")]
@@ -749,6 +758,12 @@ fn main() -> ExitCode {
         Commands::Preflight { esp, backup_to, no_backup } =>
             cmd_preflight(esp, backup_to, no_backup),
         Commands::PlanLift => cmd_plan_lift(),
+        Commands::Lift { emit_guest_power: Some(path), .. } => {
+            match std::fs::write(&path, rotten_apple_bootstrapper::guest_early::power_archive()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => { eprintln!("{}: {e}", path.display()); ExitCode::FAILURE }
+            }
+        }
         Commands::Lift { emit_sound: Some(dir), .. } => {
             let loaded = rotten_apple_bootstrapper::thin_dom0::host_loaded_modules();
             match rotten_apple_bootstrapper::sound::bundle(&dir, &loaded) {
@@ -756,7 +771,7 @@ fn main() -> ExitCode {
                 Err(e) => { eprintln!("{}: {e}", dir.display()); ExitCode::FAILURE }
             }
         }
-        Commands::Lift { execute, grub_only, emit_init, emit_guest_early, kver, emit_sound: None } => match (emit_init, emit_guest_early) {
+        Commands::Lift { execute, grub_only, emit_init, emit_guest_early, kver, emit_sound: None, emit_guest_power: None } => match (emit_init, emit_guest_early) {
             (Some(path), _) => cmd_emit_init(&path),
             (None, Some(path)) => {
                 let (archive, missing) = rotten_apple_bootstrapper::thin_dom0_rootfs::guest_early_archive(&kver.unwrap_or_default());
@@ -822,6 +837,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("sound: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Power { domid } => match power::run(domid) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("power: {e}");
                 ExitCode::FAILURE
             }
         },

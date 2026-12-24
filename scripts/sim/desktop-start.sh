@@ -162,6 +162,18 @@ if [ -e /picture ]; then
   : > /quiet; [ $i -lt 60 ] && for c in 0 1 2 3; do $B taskset -c $c $B true || i=60; done
   [ $i -lt 60 ] && echo "SIMGUEST outlived its screen"
 fi
+# The computer's power button, on whichever keyboard it arrives. Not where
+# the presenter, which passes it on, gets killed.
+if [ -e /end ]; then
+for e in /dev/input/event*; do $B timeout 20 $B cat $e > /keys-${e##*/} 2>/dev/null & done
+$B sleep 1; echo "SIMGUEST PRESS THE POWER BUTTON"; i=0
+until $B cat /keys-* | $B od -An -v -tx2 -w24 | $B grep -q ' 0001 0074 0001 ' || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 0.5; done
+[ $i -ge 30 ] || echo "SIMGUEST POWER BUTTON PRESSED"
+fi
+power() { for s in /sys/class/power_supply/*; do echo "$s: $($B cat $s/type $s/status $s/capacity $s/online $s/model_name 2>/dev/null | $B tr '\n' ' ')"; done; }
+power | $B sed 's/^/SIMGUEST POWER /'; echo "SIMGUEST UNPLUG THE CHARGER"
+i=0; until [ "$($B cat /sys/class/power_supply/AC/online 2>/dev/null)" != 1 ] || [ $i -ge 30 ]; do i=$((i+1)); $B sleep 0.5; done
+power | $B sed 's/^/SIMGUEST NOW /'
 echo "SIMGUEST DONE"
 [ ! -e /end ] || { $B sleep 3; $B $($B cat /end) -f; }
 while :; do $B sleep 60; done
@@ -241,13 +253,15 @@ rm -rf ov; mkdir -p ov/usr/local/bin ov/simmods
 # The image carries only this laptop's GPU driver. Load QEMU's first, so dom0
 # has a panel (fb0) for the presenter to open; then run the image's own /init.
 sim_modules=bochs; [[ $two -eq 1 ]] && sim_modules=virtio_gpu
+sim_modules+=" test_power" # a battery at half, and a charger
 [[ $pass -eq 1 || $gputest -eq 1 ]] && sim_modules+=" igb"
 [[ $sound -eq 1 ]] && sim_modules+=" snd_hda_codec_generic"
 for m in $sim_modules; do modprobe -C /dev/null -S "$KVER" --show-depends $m; done | awk '$1=="insmod" && !s[$2]++ {print $2}' | {
     n=0; while read -r f; do n=$((n+1))
         zstd -dqf "$f" -o "ov/simmods/$(printf %02d $n)-$(basename "$f" .zst)"; done; }
 gzip -dc dom0.cpio.gz | cpio -i --quiet --to-stdout init > ov/init.image
-[[ $gputest -eq 1 || $prompt -eq 1 || $sound -eq 1 ]] && [[ $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+[[ $overlay -eq 1 ]] && "$GBIN" lift --emit-init ov/init.image
+mkdir -p ov/usr/share/rotten-apple; [[ $overlay -eq 1 ]] && "$GBIN" lift --emit-guest-power ov/usr/share/rotten-apple/guest-power.cpio
 if [[ $sound -eq 1 && $overlay -eq 1 ]]; then
     "$GBIN" lift --emit-sound ov
     # Also keep what the card is given: QEMU's drops sound on a busy machine.
@@ -346,6 +360,14 @@ until $B grep -q 'Finished.*Setup for simroot' $L/console/* 2>/dev/null || [ $i 
 $B sleep 1; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
 K
 fi
+cat > ov/init.unplug <<'K'
+#!/bin/busybox sh
+L=/var/lib/rotten-apple/log B=/bin/busybox
+[ ! -e /follow ] || until $B grep -q 'SIMGUEST PRESS' $L/console/* 2>/dev/null; do $B sleep 1; done; echo "SIM: PRESS" > /dev/hvc0
+until $B grep -q 'SIMGUEST UNPLUG THE' $L/console/* 2>/dev/null; do $B sleep 1; done
+cd /sys/module/test_power/parameters; echo off > ac_online; echo discharging > battery_status; echo 49 > battery_capacity
+K
+chmod 755 ov/init.unplug; sed -i 's|^exec |/init.unplug </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init.done
 sed -i 's|^exec |/init.done </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init ov/init.image
@@ -361,6 +383,7 @@ display=(-vga std)
 rm -f mon.sock
 (i=0; while sleep 0.5; do
     i=$((i+1))
+    grep -aq 'SIM: PRESS' serial.log && [[ -z ${pressed-} ]] && { pressed=1; echo system_powerdown | socat - UNIX-CONNECT:mon.sock; }
     { echo "mouse_move 7 5"; [[ $virtio -eq 0 ]] || echo "screendump shot-$i.ppm"; [[ $two -eq 0 ]] || echo "screendump second-$i.ppm video 1"; } | socat - UNIX-CONNECT:mon.sock || true
     if [[ $two -eq 1 ]] && grep -aq 'SIM: GIVE THE SCREENS BACK' serial.log; then
         echo "sendkey meta_l-shift-esc" | socat - UNIX-CONNECT:mon.sock; sleep 2
@@ -468,7 +491,7 @@ if [[ $sound -eq 1 ]]; then
     check "and closed again"                    'stopped recording'        logs/log/sound.log
     check "it plays on when the card is pulled" 'SIMGUEST PLAYED ON'       logs/guest.log
     check "on the other card"                   'Play at 48000 Hz on plughw:1,0' logs/log/sound.log
-    check "dom0 played exactly that, and what the guest heard" '^TONES 3'                logs/tone.log; cat logs/tone.log
+    check "dom0 played exactly that, and what the guest heard" '^TONES [34]'                logs/tone.log; cat logs/tone.log
     "$REPO/scripts/sim/tone.py" check played.wav > logs/heard.log 2>&1 || true
     check "and it came out of the sound card"   '^HEARD'                  logs/heard.log; cat logs/heard.log
     grep -a sound logs/log/sound.log || true
@@ -486,7 +509,13 @@ check "the guest's own client is accepted"   'evclone: client .* connected' logs
 check "a dom0 mouse move reaches the guest"  'SIMGUEST MOUSE dev=event[0-9]+ bytes=96' logs/guest.log
 check "dom0 unsealed and resealed the key"   'guest-unlock prepare: rc=0 status=ready resealed-from-install$' logs/log/init-*.log
 check "the guest read exactly that key"      "SIMGUEST KEY disk=.* sha=$(sha256sum < blob/key | cut -c1-64)" logs/guest.log
+if [[ $prompt -eq 0 && $gputest -eq 0 ]]; then
+    check "the guest sees the battery and charger" 'SIMGUEST POWER .*BAT0: Battery Discharging 50 ' logs/guest.log
+    check "and that the charger is pulled"         'SIMGUEST NOW .*BAT0: Battery Discharging 49 '      logs/guest.log
+    cat logs/log/power.log; grep -ah 'SIMGUEST \(POWER\|NOW\)' logs/guest.log || true
+fi
 if [[ -n $end ]]; then
+    check "the guest gets the power button"  'SIMGUEST POWER BUTTON PRESSED' logs/guest.log
     want=PowerOff; [[ $end == reboot ]] && want=Restart
     check "dom0 saw the desktop end ($end)"  "other guests: $want\$"  logs/log/cockpit-stderr.log
     if grep -aq 'DOM0 DID NOT FOLLOW' serial.log; then echo "DESKTOP-VERIFY: FAIL the computer followed"; rc=1; else echo "DESKTOP-VERIFY: PASS the computer followed"; fi

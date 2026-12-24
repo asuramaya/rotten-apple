@@ -2378,6 +2378,8 @@ pub fn passthrough_ready_node(slot: u8) -> String {
 
 /// As [`VIRTIO_GPU_READY_NODE`], for `rotten-apple sound`.
 pub const SOUND_READY_NODE: &str = "data/rotten-apple/sound";
+/// And for `rotten-apple power`.
+pub const POWER_READY_NODE: &str = "data/rotten-apple/power";
 
 fn is_pvh(p: &Profile) -> bool {
     use rotten_apple_backend_xen::{select_mode, LsblkProbe, XenDomainMode};
@@ -2404,6 +2406,16 @@ fn attach_sound(domid: u32) -> EventEntry {
         Ok(true) => EventEntry::success(&format!("gave domid {domid} a sound card")),
         Ok(false) => EventEntry::error(&format!("domid {domid} has no sound; see {LOG}")),
         Err(e) => EventEntry::error(&format!("domid {domid} has no sound: {e}")),
+    }
+}
+
+/// Let a guest see the laptop's batteries. It does without if that fails.
+fn attach_power(domid: u32) -> EventEntry {
+    const LOG: &str = "/var/lib/rotten-apple/log/power.log";
+    match start_helper(domid, &["power", &domid.to_string()], POWER_READY_NODE, LOG) {
+        Ok(true) => EventEntry::success(&format!("domid {domid} sees the batteries")),
+        Ok(false) => EventEntry::error(&format!("domid {domid} sees no batteries; see {LOG}")),
+        Err(e) => EventEntry::error(&format!("domid {domid} sees no batteries: {e}")),
     }
 }
 
@@ -2751,6 +2763,11 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut 
                                 && let Some(domid) = handle_to_domid(&h)
                             {
                                 let _ = msg_tx.send(Msg::Event(attach_sound(domid)));
+                            }
+                            if p.autostart.present_on_panel && is_pvh(&p)
+                                && let Some(domid) = handle_to_domid(&h)
+                            {
+                                let _ = msg_tx.send(Msg::Event(attach_power(domid)));
                             }
                             // Still paused: give a guest that belongs on the
                             // panel its screen and keyboard NOW, so its drivers

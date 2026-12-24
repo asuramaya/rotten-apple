@@ -850,16 +850,23 @@ if mount_host_boot; then
     # this copy; the host's own file, which also boots bare metal, stays as is.
     # They fit one kernel version only.
     _early="/usr/share/rotten-apple/guest-early-$_gkver.cpio"
-    if [ -f "$_early" ] && [ -f "$GUEST_STAGE/initrd.img" ] && [ -f "$_pfx/vmlinuz-$_gkver" ]; then
-        if cat "$GUEST_STAGE/initrd.img" "$_early" > "$GUEST_STAGE/initrd.new" 2>/dev/null; then
+    if [ ! -f "$_early" ] || [ ! -f "$_pfx/vmlinuz-$_gkver" ]; then
+        stage "guest initrd: no early drivers for $_gkver"
+        _early=
+    fi
+    # The table that shows the guest the batteries, for any kernel. First, as
+    # the kernel wants it.
+    _power=/usr/share/rotten-apple/guest-power.cpio
+    [ -f "$_power" ] || _power=
+    if [ -n "$_early$_power" ] && [ -f "$GUEST_STAGE/initrd.img" ]; then
+        if cat $_power "$GUEST_STAGE/initrd.img" $_early > "$GUEST_STAGE/initrd.new" 2>/dev/null; then
             mv "$GUEST_STAGE/initrd.new" "$GUEST_STAGE/initrd.img"
-            stage "ok    guest initrd: early screen and keyboard drivers added"
+            [ -z "$_power" ] || stage "ok    guest initrd: battery table added"
+            [ -z "$_early" ] || stage "ok    guest initrd: early screen and keyboard drivers added"
         else
             rm -f "$GUEST_STAGE/initrd.new"
-            stage "FAIL  guest initrd: could not add the early drivers; using it as it is"
+            stage "FAIL  guest initrd: could not add anything; using it as it is"
         fi
-    else
-        stage "guest initrd: no early drivers for $_gkver"
     fi
 else
     stage "FAIL  could not mount host /boot for persistent log"
@@ -2991,6 +2998,7 @@ fn bundle_guest_early(spec: &RootfsSpec) -> Result<(), RootfsError> {
     let step = |e: std::io::Error| RootfsError::Step { step: "guest early drivers", detail: e.to_string() };
     std::fs::create_dir_all(to.parent().unwrap_or(&spec.workdir)).map_err(step)?;
     std::fs::write(&to, &archive).map_err(step)?;
+    std::fs::write(spec.workdir.join(crate::guest_early::POWER_IN_DOM0), crate::guest_early::power_archive()).map_err(step)?;
     eprintln!("    [rootfs/guest] early screen and keyboard drivers: {} KiB", archive.len() >> 10);
     if !missing.is_empty() {
         eprintln!("    [rootfs/guest] WARNING: this kernel lacks {missing:?}; a disk password prompt \

@@ -274,7 +274,8 @@ pcm.!plughw {
     playback.pcm {
         type file
         slave.pcm { type plug slave.pcm { type hw card $CARD device $DEV } }
-        file "/var/lib/rotten-apple/log/played.raw"
+        # Not on a disk, which could hold the player up.
+        file "/run/played.raw"
         format raw
         truncate false
     }
@@ -345,6 +346,7 @@ until $B grep -q 'SIMGUEST DONE' $L/console/* 2>/dev/null; do
     $B sleep 1
 done
 [ ! -e /init.kill ] || until $B grep -q '^sim: left' $L/sim-kill.log 2>/dev/null; do $B sleep 1; done
+$B cp /run/played.raw* $L/ 2>/dev/null
 [ ! -e /follow ] || { $B sleep 40; echo "SIM: DOM0 DID NOT FOLLOW" > /dev/hvc0; }
 $B sleep 2; $B sync; $B sleep 1; echo o > /proc/sysrq-trigger
 K
@@ -495,6 +497,10 @@ if [[ $sound -eq 1 ]]; then
     "$REPO/scripts/sim/tone.py" check played.wav > logs/heard.log 2>&1 || true
     check "and it came out of the sound card"   '^HEARD'                  logs/heard.log; cat logs/heard.log
     grep -a sound logs/log/sound.log || true
+    # Players give up on a card that stands still for half a second.
+    if grep -aq 'did not run us' logs/log/sound.log; then
+        echo "NOTE: this machine was too busy to run the simulation in time; failed sound checks mean nothing, run it again"
+    fi
 fi
 if [[ $pass -eq 1 ]]; then
     check "the cockpit gave the slice to the guest" 'attached to domain 1 at PCI 00:02.0' logs/log/passthrough.log

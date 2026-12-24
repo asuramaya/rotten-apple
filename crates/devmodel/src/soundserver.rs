@@ -8,11 +8,13 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 const CONTROL_QUEUE: usize = 0;
+const LATE: Duration = Duration::from_millis(200);
 /// Above the slots for real PCI functions, 2 to 6.
 const SOUND_SLOT: u8 = 7;
 
 fn device_thread<A: Audio>(mut sound: Sound<A>, mut dev: Device, log: impl Fn(&str)) {
     let mut ticked = Instant::now();
+    let mut woke = ticked;
     loop {
         if ticked.elapsed() >= Duration::from_secs(1) {
             ticked = Instant::now();
@@ -20,7 +22,14 @@ fn device_thread<A: Audio>(mut sound: Sound<A>, mut dev: Device, log: impl Fn(&s
         }
         // While it plays, come back well before a buffer runs dry or over.
         let wait = if sound.busy() { Duration::from_millis(8) } else { Duration::from_millis(500) };
-        match dev.work.recv_timeout(wait) {
+        // Linux gives up on a sound card that stands still for half a second
+        // or so. When that happens, say whose fault it was.
+        let (busy, before) = (sound.busy(), Instant::now());
+        if busy && before - woke > LATE { log(&format!("sound: held up for {} ms by the card or its files", (before - woke).as_millis())); }
+        let got = dev.work.recv_timeout(wait);
+        woke = Instant::now();
+        if busy && woke - before > LATE { log(&format!("sound: dom0 did not run us for {} ms", (woke - before).as_millis())); }
+        match got {
             Ok(Work::Start(layouts)) => dev.start(layouts, &log),
             Ok(Work::Kick) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Work::Reset(done)) => {

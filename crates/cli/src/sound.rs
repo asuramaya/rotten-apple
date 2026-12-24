@@ -17,6 +17,10 @@ const LATENCY: Duration = Duration::from_millis(60);
 /// Room for what is recorded. It is fetched at once, so more costs nothing.
 const RECORD_ROOM: Duration = Duration::from_millis(250);
 
+/// A card that takes or gives nothing for this long is stuck. The guest's
+/// programs would soon give up on it.
+const STUCK: Duration = Duration::from_millis(700);
+
 static QUIT: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -121,7 +125,7 @@ fn due(since: Instant, frames: &mut u64, f: Format, ahead: Duration, room: usize
 }
 
 /// One direction, between its start and its end.
-struct Line { format: Format, going: Going, end: Option<End>, stopped: Option<Instant> }
+struct Line { format: Format, going: Going, end: Option<End>, stopped: Option<Instant>, asked: Instant, moved: Instant }
 
 struct Cards {
     alsa: Option<&'static Alsa>,
@@ -199,6 +203,22 @@ impl Cards {
         card.ready = true;
     }
 
+    /// Asked to move sound that has not moved for long: start over.
+    fn unstick(&mut self, way: Way) {
+        let Some(l) = &self.lines[way as usize] else { return };
+        // Nothing asked of it for a while is not the card's fault.
+        let (format, stuck) = (l.format, l.asked.elapsed() < STUCK / 2 && l.moved.elapsed() > STUCK);
+        let idle = l.asked.elapsed() >= STUCK / 2;
+        if stuck {
+            log(&format!("sound: {way:?} is stuck, starting it again"));
+            self.begin(way, format);
+        }
+        if let Some(l) = &mut self.lines[way as usize] {
+            if idle { l.moved = Instant::now(); }
+            l.asked = Instant::now();
+        }
+    }
+
     /// Begin on the best there is now.
     fn begin(&mut self, way: Way, format: Format) {
         // Close first: many devices can be open only once.
@@ -220,7 +240,7 @@ impl Cards {
                 Err(_) => {}
             }
         }
-        self.lines[way as usize] = Some(Line { format, going, end, stopped: None });
+        self.lines[way as usize] = Some(Line { format, going, end, stopped: None, asked: Instant::now(), moved: Instant::now() });
     }
 }
 
@@ -231,16 +251,19 @@ impl Audio for Cards {
     }
 
     fn write(&mut self, data: &[u8]) -> usize {
-        let Some(Line { format: f, going, .. }) = &mut self.lines[Way::Play as usize] else { return data.len() };
+        self.unstick(Way::Play);
+        let Some(Line { format: f, going, moved, .. }) = &mut self.lines[Way::Play as usize] else { return data.len() };
         let frame = f.frame();
-        frame * match going {
+        let n = match going {
             Going::Card(p) => p.write(data, frame).unwrap_or_else(|e| {
                 log(&format!("sound: {e}"));
                 *going = nowhere();
                 0
             }),
             Going::Nowhere { since, frames } => due(*since, frames, *f, LATENCY, data.len() / frame),
-        }
+        };
+        if n > 0 { *moved = Instant::now(); }
+        n * frame
     }
 
     fn waiting(&mut self) -> usize {
@@ -251,9 +274,10 @@ impl Audio for Cards {
     }
 
     fn read(&mut self, data: &mut [u8]) -> usize {
-        let Some(Line { format: f, going, .. }) = &mut self.lines[Way::Record as usize] else { return 0 };
+        self.unstick(Way::Record);
+        let Some(Line { format: f, going, moved, .. }) = &mut self.lines[Way::Record as usize] else { return 0 };
         let frame = f.frame();
-        frame * match going {
+        let n = match going {
             Going::Card(p) => p.read(data, frame).unwrap_or_else(|e| {
                 log(&format!("sound: {e}"));
                 *going = nowhere();
@@ -264,7 +288,9 @@ impl Audio for Cards {
                 data[..n * frame].fill(0);
                 n
             }
-        }
+        };
+        if n > 0 { *moved = Instant::now(); }
+        n * frame
     }
 
     fn stop(&mut self, way: Way) {
@@ -313,6 +339,11 @@ pub fn run(domid: u32) -> Result<(), String> {
         // SAFETY: the handler only stores to an atomic.
         unsafe { libc::signal(s, on_signal as *const () as libc::sighandler_t) };
     }
+    // Sound cannot wait for its turn, and dom0 has one CPU for everything. The
+    // threads to come inherit this; the kernel keeps some time for the others.
+    // SAFETY: plain data.
+    let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_RR, &libc::sched_param { sched_priority: 5 }) };
+    if rc != 0 { log(&format!("sound: no priority over others: {}", std::io::Error::last_os_error())); }
     let attached = soundserver::attach(domid, &mut log)?;
     let node = format!("/local/domain/{domid}/{}", rotten_apple_cockpit::SOUND_READY_NODE);
     RealXenStore::open().and_then(|mut xs| xs.write(&node, "1")).map_err(|e| e.0)?;
@@ -364,5 +395,22 @@ mod tests {
         assert!(took[..n].iter().all(|b| *b == 0) && took[n] == 7);
         s.stop(Way::Record);
         assert_eq!(s.read(&mut took), 0);
+    }
+
+    #[test]
+    fn a_stuck_card_is_started_again_but_not_an_idle_one() {
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
+        let started = |asked, moved| {
+            let mut s = Cards { alsa: None, cards: vec![], listing: String::new(), ends: vec![], lines: [None, None], trouble: String::new() };
+            let format = Format { rate: 48000, channels: 2, sample: 2 };
+            let old = ago(5000);
+            let going = Going::Nowhere { since: old, frames: 0 };
+            s.lines[0] = Some(Line { format, going, end: None, stopped: None, asked: ago(asked), moved: ago(moved) });
+            s.unstick(Way::Play);
+            matches!(s.lines[0], Some(Line { going: Going::Nowhere { since, .. }, .. }) if since != old)
+        };
+        assert!(started(8, 900));
+        assert!(!started(8, 100));
+        assert!(!started(3000, 3000), "nobody asked");
     }
 }

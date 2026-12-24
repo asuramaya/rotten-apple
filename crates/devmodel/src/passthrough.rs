@@ -43,7 +43,8 @@ pub struct Bar {
     pub size: u64,
     pub is_64bit: bool,
     pub prefetchable: bool,
-    /// Where the guest finds it. It cannot be moved.
+    /// Where the guest finds it. It may move it: Linux does with a device
+    /// that appears while it runs.
     pub guest: u64,
 }
 
@@ -56,6 +57,10 @@ pub enum Action {
     Bind { msix: bool, vector: usize, address: u64, data: u32 },
     /// Stop delivering any.
     UnbindAll,
+    /// This BAR is not at `guest` any more, or now is. With the part of it that
+    /// we answer for, as (offset, size).
+    Unmap(Bar, Option<(u64, u64)>),
+    Map(Bar, Option<(u64, u64)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +223,7 @@ impl Function {
             return actions;
         }
         let was = (self.msi_enabled(), self.msix_enabled());
+        let had_memory = self.memory_enabled();
         let mut interrupts = false;
         for (i, b) in bytes.iter().enumerate() {
             let at = at + i;
@@ -232,6 +238,7 @@ impl Function {
             }
             interrupts |= at >= 0x40;
         }
+        if !had_memory && self.memory_enabled() { self.follow_bars(&mut actions); }
         if interrupts {
             if (was.0 && !self.msi_enabled()) || (was.1 && !self.msix_enabled()) {
                 self.bound = false;
@@ -241,6 +248,24 @@ impl Function {
         }
         self.bound |= actions.iter().any(|a| matches!(a, Action::Bind { .. }));
         actions
+    }
+
+    /// The addresses count from when the guest turns them on. All of the old
+    /// ones go first, because one BAR may get another's.
+    fn follow_bars(&mut self, actions: &mut Vec<Action>) {
+        let table = self.msix.map(|m| (m.bar, m.pages()));
+        let ours = |b: &Bar| table.filter(|(bar, _)| *bar == b.index).map(|(_, p)| p);
+        let mut new = Vec::new();
+        for i in 0..self.bars.len() {
+            let b = self.bars[i];
+            let high = if b.is_64bit { u64::from(self.config_read(BARS + b.index * 4 + 4, 4)) << 32 } else { 0 };
+            let at = high | u64::from(self.config_read(BARS + b.index * 4, 4) & !0xf);
+            if at == b.guest || at == 0 { continue; }
+            actions.push(Action::Unmap(b, ours(&b)));
+            self.bars[i].guest = at;
+            new.push(Action::Map(self.bars[i], ours(&b)));
+        }
+        actions.extend(new);
     }
 
     /// Which bits of a configuration byte the guest may change.
@@ -294,6 +319,8 @@ impl Function {
         let e = self.table[vector];
         (!e.masked).then_some(Action::Bind { msix: true, vector, address: e.address, data: e.data })
     }
+
+    pub fn bars(&self) -> &[Bar] { &self.bars }
 
     pub fn memory_enabled(&self) -> bool {
         self.config[COMMAND] & COMMAND_MEMORY != 0
@@ -446,6 +473,25 @@ mod tests {
         f.config_write(0x10, 4, 0);
         f.config_write(0x14, 4, 0x20);
         assert_eq!((f.config_read(0x10, 4), f.config_read(0x14, 4)), (0xc, 0x20));
+    }
+
+    #[test]
+    fn a_moved_bar_is_followed_once_memory_is_on() {
+        let mut f = msix();
+        let old = f.bars.clone();
+        f.config_write(COMMAND, 2, 2);
+        f.config_write(COMMAND, 2, 0);
+        let b = old.iter().position(|b| b.is_64bit).unwrap();
+        let at = BARS + old[b].index * 4;
+        f.config_write(at, 4, 0);
+        assert!(f.config_write(at + 4, 4, 0x70).is_empty());
+        let moved = Bar { guest: 0x70_0000_0000, ..old[b] };
+        let t = f.msix.filter(|m| m.bar == old[b].index).map(|m| m.pages());
+        assert_eq!(f.config_write(COMMAND, 2, 2), [Action::Unmap(old[b], t), Action::Map(moved, t)]);
+        assert!(f.config_write(COMMAND, 2, 2).is_empty());
+        // As it was: nothing to do.
+        f.config_write(COMMAND, 2, 0);
+        assert!(f.config_write(COMMAND, 2, 2).is_empty());
     }
 
     #[test]

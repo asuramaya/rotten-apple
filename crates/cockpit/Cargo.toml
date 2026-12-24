@@ -15,10 +15,17 @@ rotten-apple-bootstrapper  = { path = "../bootstrapper" }
 rotten-apple-detect        = { path = "../detect" }
 rotten-apple-manifest      = { path = "../manifest" }
 rotten-apple-orchestratord = { path = "../orchestratord" }
+rotten-apple-fabric        = { path = "../fabric" }
+hex        = "0.4"
 rotten-apple-instances     = { path = "../instances" }
 rotten-apple-images        = { path = "../images" }
 rotten-apple-staging       = { path = "../staging" }
+rotten-apple-usb           = { path = "../usb" }
+rotten-apple-presenter     = { path = "../presenter" }
 ratatui    = "0.29"
 crossterm  = "0.28"
 libc       = "0.2"
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -78,7 +78,7 @@ impl GuestMem for ForeignMem {
 }
 
 /// Message-signalled interrupts: the only kind a PVH guest can receive.
-struct Injector {
+pub(crate) struct Injector {
     dmod: *mut sys::xendevicemodel_handle,
     domid: u32,
 }
@@ -87,7 +87,7 @@ struct Injector {
 unsafe impl Send for Injector {}
 
 impl Injector {
-    fn open(domid: u32) -> Result<Self, String> {
+    pub(crate) fn open(domid: u32) -> Result<Self, String> {
         // SAFETY: a null logger is allowed.
         let dmod = unsafe { sys::xendevicemodel_open(std::ptr::null_mut(), 0) };
         if dmod.is_null() {
@@ -96,10 +96,11 @@ impl Injector {
         Ok(Injector { dmod, domid })
     }
 
-    fn send(&self, o: MsixOutcome) {
+    pub(crate) fn send(&self, o: MsixOutcome) {
         if let MsixOutcome::Sent { address, data } = o {
             // SAFETY: a live handle.
-            unsafe { sys::xendevicemodel_inject_msi(self.dmod, self.domid as sys::domid_t, address, data) };
+            let rc = unsafe { sys::xendevicemodel_inject_msi(self.dmod, self.domid as sys::domid_t, address, data) };
+            if rc != 0 { eprintln!("interrupt {address:#x} {data:#x} was refused: {}", std::io::Error::last_os_error()); }
         }
     }
 }
@@ -118,7 +119,7 @@ pub(crate) enum Work {
     Reset(Sender<()>),
 }
 
-fn lock(f: &Mutex<PciFunction>) -> MutexGuard<'_, PciFunction> {
+pub(crate) fn lock(f: &Mutex<PciFunction>) -> MutexGuard<'_, PciFunction> {
     f.lock().unwrap_or_else(|e| e.into_inner())
 }
 

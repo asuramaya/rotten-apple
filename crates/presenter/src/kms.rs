@@ -45,6 +45,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::raw::c_ulong;
 
 use crate::displif_backend::{integer_scale, DbufView};
+use crate::note::Note;
 
 // ------------------------------------------------------------- pure helpers
 
@@ -372,17 +373,35 @@ struct DumbBuf {
     stale: Region,
     /// Pixels a drawn cursor covers in this buffer, to put back.
     under: Option<(Region, Vec<u8>)>,
+    /// The same for a [`Note`], which lies below the cursor.
+    under_note: Option<(Region, Vec<u8>)>,
 }
 
 impl DumbBuf {
     fn at(&self, x: u32, y: u32) -> usize { y as usize * self.info.pitch as usize + x as usize * 4 }
 
-    fn erase_cursor(&mut self) {
-        let Some((r, saved)) = self.under.take() else { return };
-        for (i, row) in saved.chunks_exact(r.w as usize * 4).enumerate() {
-            let at = self.at(r.x, r.y + i as u32);
-            self.mem.bytes()[at..at + row.len()].copy_from_slice(row);
+    /// Take off what was drawn over the guest's picture.
+    fn erase(&mut self) {
+        let over = [self.under.take(), self.under_note.take()];
+        for (r, saved) in over.into_iter().flatten() {
+            for (i, row) in saved.chunks_exact(r.w as usize * 4).enumerate() {
+                let at = self.at(r.x, r.y + i as u32);
+                self.mem.bytes()[at..at + row.len()].copy_from_slice(row);
+            }
         }
+    }
+
+    /// At the top, in the middle. Call only with nothing drawn in the buffer.
+    fn draw_note(&mut self, n: &Note, w: u32, h: u32) {
+        let r = Region { x: w.saturating_sub(n.w) / 2, y: (h / 24).min(h.saturating_sub(n.h)), w: n.w.min(w), h: n.h.min(h) };
+        let mut saved = Vec::with_capacity(n.pixels.len());
+        for (i, from) in n.pixels.chunks_exact(n.w as usize * 4).take(r.h as usize).enumerate() {
+            let (at, len) = (self.at(r.x, r.y + i as u32), r.w as usize * 4);
+            let row = &mut self.mem.bytes()[at..at + len];
+            saved.extend_from_slice(row);
+            row.copy_from_slice(&from[..len]);
+        }
+        self.under_note = Some((r, saved));
     }
 
     /// Call only with no cursor in the buffer.
@@ -467,6 +486,7 @@ pub struct ZeroCopy<O: KmsOps> {
     winner: Option<u32>,
     copy: Option<CopyState>,
     cursor: Cursor,
+    note: Option<Note>,
     tier: Tier,
     log: Box<dyn Fn(&str)>,
 }
@@ -479,7 +499,7 @@ impl<O: KmsOps> ZeroCopy<O> {
     pub fn new(ops: O, log: Box<dyn Fn(&str)>) -> Self {
         ZeroCopy {
             ops, cache: HashMap::new(), failed: false, copy_failed: false, held: false,
-            last: None, winner: None, copy: None, cursor: Cursor::default(), tier: Tier::ZeroCopy(None), log,
+            last: None, winner: None, copy: None, cursor: Cursor::default(), note: None, tier: Tier::ZeroCopy(None), log,
         }
     }
     pub fn failed(&self) -> bool { self.failed }
@@ -671,7 +691,7 @@ impl<O: KmsOps> ZeroCopy<O> {
                 }
             };
             match self.ops.add_fb(info.handle, w, h, fourcc, info.pitch, 0) {
-                Ok(fb) => st.bufs.push(DumbBuf { info, fb, mem, stale: Region { x: 0, y: 0, w, h }, under: None }),
+                Ok(fb) => st.bufs.push(DumbBuf { info, fb, mem, stale: Region { x: 0, y: 0, w, h }, under: None, under_note: None }),
                 Err(e) => {
                     drop(mem);
                     self.ops.dumb_free(0, info.handle);
@@ -726,7 +746,7 @@ impl<O: KmsOps> ZeroCopy<O> {
         for b in &mut c.bufs { b.stale = b.stale.union(dirty); }
         let back = match c.shown { Some(i) => 1 - i, None => 0 };
         let b = &mut c.bufs[back];
-        b.erase_cursor();
+        b.erase();
         let r = std::mem::take(&mut b.stale);
         let (from, to, pitch) = (r.y as usize * src_stride + r.x as usize * 4, b.at(r.x, r.y), b.info.pitch as usize);
         let copied = match (src.get(from..), b.mem.bytes().get_mut(to..)) {
@@ -736,6 +756,7 @@ impl<O: KmsOps> ZeroCopy<O> {
         if copied.is_err() {
             return self.fail_copy("copy-rows", libc::EINVAL);
         }
+        if let Some(n) = &self.note { b.draw_note(n, w, h); }
         if self.cursor.drawn && self.cursor.visible { b.draw_cursor(&self.cursor, w, h); }
         if !on_panel {
             c.shown = Some(back);
@@ -752,7 +773,7 @@ impl<O: KmsOps> ZeroCopy<O> {
         let Some(c) = &mut self.copy else { return };
         for b in &mut c.bufs {
             b.mem.bytes().fill(0);
-            b.under = None;
+            (b.under, b.under_note) = (None, None);
             b.stale = Region { x: 0, y: 0, w: c.w, h: c.h };
         }
         if let (true, Some(i)) = (self.held, c.shown)
@@ -826,12 +847,20 @@ impl<O: KmsOps> ZeroCopy<O> {
         }
     }
 
-    /// Repaint a drawn pointer in the buffer that is on the panel.
+    /// Show this over the guest's picture, or nothing any more.
+    pub fn set_note(&mut self, note: Option<Note>) {
+        if self.note == note { return; }
+        self.note = note;
+        self.redraw_cursor();
+    }
+
+    /// Repaint what is drawn over the picture that is on the panel.
     fn redraw_cursor(&mut self) {
         let Some(c) = &mut self.copy else { return };
         let Some(i) = c.shown else { return };
-        c.bufs[i].erase_cursor();
-        if self.cursor.visible { c.bufs[i].draw_cursor(&self.cursor, c.w, c.h); }
+        c.bufs[i].erase();
+        if let Some(n) = &self.note { c.bufs[i].draw_note(n, c.w, c.h); }
+        if self.cursor.drawn && self.cursor.visible { c.bufs[i].draw_cursor(&self.cursor, c.w, c.h); }
         if self.held && let Err((s, e)) = self.commit_copy(i) { self.fail_copy(s, e); }
     }
 
@@ -873,11 +902,12 @@ impl KmsSink {
     }
 
     /// Light one particular monitor: the main one, or another `beside` those
-    /// that are already lit, on their card.
+    /// that are already lit.
     pub fn open_panel(p: &Panel, beside: &[&KmsSink], log: Box<dyn Fn(&str)>) -> Result<Self, String> {
         if p.connector_id == 0 { return Self::open(log); }
-        let card = match beside.first() { Some(k) => k.ops.card.clone(), None => Card::open(&p.card)? };
-        let used: Vec<u32> = beside.iter().flat_map(|k| [k.ops.crtc_id, k.ops.plane_id]).collect();
+        let same: Vec<_> = beside.iter().filter(|k| k.ops.card.name == p.card).collect();
+        let card = match same.first() { Some(k) => k.ops.card.clone(), None => Card::open(&p.card)? };
+        let used: Vec<u32> = same.iter().flat_map(|k| [k.ops.crtc_id, k.ops.plane_id]).collect();
         let mut dev = DrmDevice::on_card(&card, Some(p.connector_id), &used)?;
         dev.extra = !beside.is_empty();
         Ok(Self::over(dev, log))
@@ -914,8 +944,8 @@ pub struct Panel {
 }
 
 /// The connected monitors from sysfs, the main one first: the built-in one if
-/// there is one, else one on the integrated GPU. Only monitors on the same
-/// card as that one; showing on two cards at once is not supported.
+/// there is one, else one on the integrated GPU. Then the others on its card,
+/// then those on a second card that dom0 has a driver for.
 pub fn panels() -> Vec<Panel> {
     panels_in(std::path::Path::new("/sys/class/drm"))
 }
@@ -923,7 +953,7 @@ pub fn panels() -> Vec<Panel> {
 fn panels_in(drm: &std::path::Path) -> Vec<Panel> {
     let mut panels = connected_in(drm);
     if let Some(first) = panels.first().cloned() {
-        panels.retain(|p| p.card == first.card);
+        panels.sort_by_key(|p| p.card != first.card); // otherwise as they are
         // Without numbers there is no telling them apart later.
         if panels.iter().any(|p| p.connector_id == 0) { panels.truncate(1); }
     }
@@ -937,7 +967,6 @@ pub const MAX_PANELS: usize = 4;
 /// while it is connected; a new one gets the first free place.
 pub struct Monitors {
     drm: std::path::PathBuf,
-    card: String,
     places: Vec<Option<Panel>>,
     /// The connectors that had a monitor at the last look.
     seen: std::collections::BTreeSet<String>,
@@ -949,11 +978,10 @@ impl Monitors {
     }
 
     fn watching(drm: std::path::PathBuf, panels: Vec<Panel>) -> Self {
-        let card = panels.first().map(|p| p.card.clone()).unwrap_or_default();
         let seen = panels.iter().map(|p| format!("{}-{}", p.card, p.name)).collect();
         let mut places: Vec<_> = panels.into_iter().map(Some).collect();
         places.resize(MAX_PANELS, None);
-        Monitors { drm, card, places, seen }
+        Monitors { drm, places, seen }
     }
 
     pub fn places(&self) -> &[Option<Panel>] { &self.places }
@@ -963,9 +991,8 @@ impl Monitors {
     pub fn poll(&mut self) -> bool {
         // Numberless, so never more than the main one.
         if self.places.iter().flatten().any(|p| p.connector_id == 0) { return false; }
-        let prefix = format!("{}-", self.card);
         let Ok(entries) = std::fs::read_dir(&self.drm) else { return false };
-        let names = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix));
+        let names = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with("card") && n.contains('-'));
         let read = |n: &str, f: &str| std::fs::read_to_string(self.drm.join(n).join(f)).unwrap_or_default();
         let now: std::collections::BTreeSet<String> = names.filter(|n| read(n, "status").trim() == "connected").collect();
         if now == self.seen { return false; }
@@ -978,7 +1005,7 @@ impl Monitors {
         }
         self.seen = now;
         let mut found = connected_in(&self.drm);
-        found.retain(|p| p.card == self.card && p.connector_id != 0);
+        found.retain(|p| p.connector_id != 0);
         let before = self.places.clone();
         for p in &mut self.places {
             match p.as_ref().and_then(|p| found.iter().position(|f| f == p)) {
@@ -2005,6 +2032,25 @@ mod tests {
     }
 
     #[test]
+    fn a_note_lies_over_the_picture_and_leaves_no_trace() {
+        let mut r = copy_rig(None);
+        assert!(r.z.present_region(&flat(10), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
+        r.z.set_note(Some(Note { w: 20, h: 10, pixels: vec![200; 800] })); // at 30,2
+        assert_eq!((px(&r, 0, 29, 2), px(&r, 0, 30, 2), px(&r, 0, 49, 11), px(&r, 0, 49, 12)), (10, 200, 200, 10));
+        // The guest draws under it.
+        assert!(r.z.present_region(&flat(20), 320, 80, 70, XR24, region(35, 5, 40, 1), true));
+        assert_eq!((px(&r, 1, 35, 5), px(&r, 1, 60, 5)), (200, 20));
+        r.z.set_note(None);
+        assert_eq!((px(&r, 1, 35, 5), px(&r, 1, 30, 2)), (20, 20));
+        assert!(r.z.present_region(&flat(30), 320, 80, 70, XR24, region(0, 0, 1, 1), true));
+        assert_eq!((px(&r, 0, 0, 0), px(&r, 0, 35, 5), px(&r, 0, 30, 9)), (30, 30, 10), "the other buffer too");
+        // Larger than the screen.
+        r.z.set_note(Some(Note { w: 200, h: 100, pixels: vec![1; 80000] }));
+        r.z.set_note(None);
+        assert_eq!(px(&r, 0, 40, 40), 10);
+    }
+
+    #[test]
     fn without_hardware_the_cursor_is_drawn_and_leaves_no_trail() {
         let mut r = copy_rig(Some("cursor"));
         assert!(r.z.present_region(&flat(10), 320, 80, 70, XR24, region(0, 0, 80, 70), true));
@@ -2024,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_panel_comes_first_and_other_cards_do_not_count() {
+    fn the_built_in_panel_comes_first_and_other_cards_last() {
         let d = std::env::temp_dir().join(format!("ra-panel-{}", std::process::id()));
         for (c, id, status, modes, edid) in [
             ("card0-DP-1", "40\n", "connected", "1920x1080i\n", vec![]),
@@ -2040,7 +2086,7 @@ mod tests {
         }
         std::fs::create_dir_all(d.join("card0")).unwrap();
         let names = || panels_in(&d).into_iter().map(|p| format!("{} {} {}", p.card, p.name, p.connector_id)).collect::<Vec<_>>();
-        assert_eq!(names(), ["card1 eDP-1 50", "card1 DP-3 51"]);
+        assert_eq!(names(), ["card1 eDP-1 50", "card1 DP-3 51", "card0 DP-1 40"]);
         let p = panels_in(&d).remove(0);
         assert_eq!((p.size, p.edid), ((3840, 2400), Some(vec![7; 256])));
         // An older kernel does not number them: then only the main one.
@@ -2072,9 +2118,13 @@ mod tests {
         assert!(!m.poll());
         assert_eq!(now(&m), "eDP-1x3840 DP-2x1920 - -");
         plug("card1-DP-1", 51, "2560x1440\n");
-        plug("card0-DP-1", 51, "800x600\n"); // another card's
         assert!(m.poll());
         assert_eq!(now(&m), "eDP-1x3840 DP-2x1920 DP-1x2560 -");
+        plug("card0-HDMI-A-1", 51, "800x600\n"); // another card's, same number
+        assert!(m.poll());
+        assert_eq!(now(&m), "eDP-1x3840 DP-2x1920 DP-1x2560 HDMI-A-1x800");
+        std::fs::remove_dir_all(d.join("card0-HDMI-A-1")).unwrap(); // the card is lent
+        assert!(m.poll());
         plug("card1-DP-2", 52, "");
         assert!(m.poll());
         assert_eq!(now(&m), "eDP-1x3840 - DP-1x2560 -");

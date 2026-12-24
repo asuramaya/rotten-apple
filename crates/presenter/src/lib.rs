@@ -36,9 +36,11 @@
 pub mod backlight;
 pub mod displif_backend;
 pub mod evclone;
+pub mod front;
 pub mod kbdif_backend;
 pub mod kms;
 pub mod metal;
+pub mod note;
 pub mod protocol;
 
 use std::collections::BTreeMap;

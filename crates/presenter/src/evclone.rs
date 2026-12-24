@@ -71,6 +71,8 @@ pub const WIRE_VERSION: u16 = 2;
 /// Token node, relative to the guest's own `/local/domain/<id>`: exactly the
 /// path a guest-side xenstore client resolves by itself.
 pub const TOKEN_NODE: &str = "data/rotten-apple/evclone-token";
+/// Where to connect to, if not [`EVCLONE_PORT`]: every desktop has its own.
+pub const PORT_NODE: &str = "data/rotten-apple/evclone-port";
 
 /// Hex characters in a token (256 bits).
 pub const TOKEN_LEN: usize = 64;
@@ -542,39 +544,54 @@ pub fn read_descriptor(fd: i32, id: u8) -> io::Result<DeviceDescriptor> {
 struct Cloned {
     desc: DeviceDescriptor,
     file: std::fs::File,
+    path: std::path::PathBuf,
+    /// Unplugged. Its number goes to the next device.
+    gone: bool,
 }
 
-/// Open every selected evdev node (non-blocking). Rescanned per client.
-fn scan_devices(log: &impl Fn(&str)) -> Vec<Cloned> {
+fn open_device(path: std::path::PathBuf, id: u8, log: &impl Fn(&str)) -> Option<Cloned> {
     use std::os::unix::io::AsRawFd;
-    let mut paths: Vec<_> = std::fs::read_dir("/dev/input")
-        .into_iter().flatten().flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("event")))
-        .collect();
-    paths.sort();
-    let mut out = Vec::new();
-    for p in paths {
-        let Ok(file) = std::fs::File::open(&p) else { continue };
-        let fd = file.as_raw_fd();
-        // NON-BLOCKING IS LOAD-BEARING for the same reason as in kbdif:
-        // the drain loop reads until EAGAIN and must never park.
-        unsafe {
-            let fl = libc::fcntl(fd, libc::F_GETFL, 0);
-            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    let file = std::fs::File::open(&path).ok()?;
+    let fd = file.as_raw_fd();
+    // NON-BLOCKING IS LOAD-BEARING for the same reason as in kbdif:
+    // the drain loop reads until EAGAIN and must never park.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL, 0);
+        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    match read_descriptor(fd, id) {
+        Ok(desc) if select_device(&desc) => {
+            log(&format!("evclone: cloning {} ({}) as dev {id}", path.display(), desc.name));
+            Some(Cloned { desc, file, path, gone: false })
         }
-        let id = out.len() as u8;
-        match read_descriptor(fd, id) {
-            Ok(desc) if select_device(&desc) => {
-                log(&format!("evclone: cloning {} ({}) as dev {id}", p.display(), desc.name));
-                out.push(Cloned { desc, file });
-            }
-            Ok(_) => {}
-            Err(e) => log(&format!("evclone: cannot describe {}: {e}", p.display())),
+        Ok(_) => None,
+        Err(e) => {
+            log(&format!("evclone: cannot describe {}: {e}", path.display()));
+            None
         }
     }
-    out
+}
+
+/// Every evdev node there is now.
+pub(crate) fn event_nodes() -> std::collections::BTreeSet<std::path::PathBuf> {
+    std::fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("event")))
+        .collect()
+}
+
+/// Open what appeared since `seen`. Returns the places in `devs` that are new.
+fn scan_devices(devs: &mut Vec<Cloned>, seen: &mut std::collections::BTreeSet<std::path::PathBuf>, log: &impl Fn(&str)) -> Vec<usize> {
+    let now = event_nodes();
+    let mut new = Vec::new();
+    for path in now.difference(seen) {
+        let at = devs.iter().position(|d| d.gone).unwrap_or(devs.len());
+        let Ok(id) = u8::try_from(at) else { break };
+        let Some(d) = open_device(path.clone(), id, log) else { continue };
+        if at < devs.len() { devs[at] = d } else { devs.push(d) }
+        new.push(at);
+    }
+    *seen = now;
+    new
 }
 
 fn send(stream: &mut std::net::TcpStream, f: &Frame) -> io::Result<()> {
@@ -597,23 +614,13 @@ fn serve_client(
     // A stuck guest must only ever stall THIS thread, and not forever.
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
 
-    let devs = scan_devices(log);
+    let (mut devs, mut seen) = (Vec::new(), std::collections::BTreeSet::new());
+    let mut scanned: Option<std::time::Instant> = None;
     send(&mut stream, &Frame::Hello { version: WIRE_VERSION })?;
-    for d in &devs {
-        send(&mut stream, &Frame::Device(d.desc.clone()))?;
-    }
-
-    let mut pfds: Vec<libc::pollfd> = devs.iter()
-        .map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 })
-        .collect();
-    // The client never speaks after AUTH, so its socket turning readable (or HUP)
-    // means it is gone.
-    pfds.push(libc::pollfd {
-        fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0,
-    });
-    let sock_idx = pfds.len() - 1;
 
     let mut grabbed = false;
+    // While the devices are grabbed.
+    let mut _held = None;
     let mut buf = [0u8; 24 * 64];
     let isz = std::mem::size_of::<libc::input_event>();
 
@@ -621,9 +628,18 @@ fn serve_client(
         if quit.load(Ordering::Relaxed) {
             break Ok(());
         }
-        let want_now = want.load(Ordering::Relaxed);
+        if scanned.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+            scanned = Some(std::time::Instant::now());
+            // The client replaces whatever it had under the same number.
+            for at in scan_devices(&mut devs, &mut seen, log) {
+                send(&mut stream, &Frame::Device(devs[at].desc.clone()))?;
+                if grabbed { unsafe { libc::ioctl(devs[at].file.as_raw_fd(), EVIOCGRAB, 1 as libc::c_long) }; }
+            }
+        }
+        let pass = crate::front::pass(want);
+        let want_now = pass.is_some();
         if want_now != grabbed {
-            for d in &devs {
+            for d in devs.iter().filter(|d| !d.gone) {
                 let arg: libc::c_long = if want_now { 1 } else { 0 };
                 unsafe { libc::ioctl(d.file.as_raw_fd(), EVIOCGRAB, arg) };
                 if !want_now {
@@ -637,7 +653,15 @@ fn serve_client(
             log(if want_now { "evclone: devices grabbed — forwarding to the guest" }
                 else { "evclone: devices released to the console" });
             grabbed = want_now;
+            _held = pass;
         }
+        let mut pfds: Vec<libc::pollfd> = devs.iter()
+            .map(|d| libc::pollfd { fd: if d.gone { -1 } else { d.file.as_raw_fd() }, events: libc::POLLIN, revents: 0 })
+            .collect();
+        // The client never speaks after AUTH, so its socket turning readable
+        // (or HUP) means it is gone.
+        let sock_idx = pfds.len();
+        pfds.push(libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 });
         // 100 ms: bounds the latency of noticing a `want` flip.
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
         if n <= 0 {
@@ -646,7 +670,7 @@ fn serve_client(
         if pfds[sock_idx].revents != 0 {
             break Ok(());
         }
-        for (i, d) in devs.iter().enumerate() {
+        for (i, d) in devs.iter_mut().enumerate() {
             if pfds[i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
                 continue;
             }
@@ -681,7 +705,11 @@ fn serve_client(
                 }
             }
             if pfds[i].revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-                pfds[i].fd = -1; // node unplugged: stop polling it
+                // Unplugged. A button or finger it held must not stay down.
+                if grabbed { send(&mut stream, &Frame::Events { dev: d.desc.id, events: release_all_events(&d.desc) })?; }
+                log(&format!("evclone: {} was unplugged", d.desc.name));
+                d.gone = true;
+                seen.remove(&d.path); // the next one may get the same name
             }
         }
     };
@@ -718,7 +746,11 @@ pub fn serve(
         if quit.load(Ordering::Relaxed) {
             return;
         }
-        match std::net::TcpListener::bind(&addr) {
+        let bound = std::net::TcpListener::bind(&addr).or_else(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => std::net::TcpListener::bind((EVCLONE_BIND_ADDR, 0)),
+            _ => Err(e),
+        });
+        match bound {
             Ok(l) => break l,
             Err(e) => {
                 // The bridge may simply not be up yet.
@@ -731,7 +763,12 @@ pub fn serve(
         log("evclone: cannot make the listener non-blocking — not serving");
         return;
     }
-    log(&format!("evclone: listening on {addr}"));
+    let port = listener.local_addr().map_or(EVCLONE_PORT, |a| a.port());
+    use crate::XenStore as _;
+    if let Err(e) = crate::metal::RealXenStore::open().and_then(|mut xs| xs.write(&format!("/local/domain/{domid}/{PORT_NODE}"), &port.to_string())) {
+        log(&format!("evclone: cannot tell the guest the port: {e}"));
+    }
+    log(&format!("evclone: listening on {EVCLONE_BIND_ADDR}:{port}"));
     while !quit.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, peer)) => {

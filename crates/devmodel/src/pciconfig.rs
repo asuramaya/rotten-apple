@@ -1148,6 +1148,25 @@ pub fn virtio_sound_function(bar0_base: u32, config: &[u8]) -> PciFunction {
     virtio_function(crate::sound::VIRTIO_ID_SOUND, 0x04_01_00, bar0_base, crate::sound::QUEUES, DEVICE_FEATURES, config.to_vec())
 }
 
+/// A USB 3 controller, [`crate::xhci`]. The identity is QEMU's generic one,
+/// which its owners gave out for this: no driver has special cases for it.
+pub fn usb_function(bar0_base: u32) -> PciFunction {
+    let identity = FunctionIdentity {
+        vendor_id: 0x1B36, device_id: 0x000D, revision_id: 1, class_code: 0x0C_03_30,
+        subsystem_vendor_id: 0x1AF4, subsystem_id: 0x1100, header_type: 0,
+    };
+    let mut bars = [BarKind::None; BAR_COUNT];
+    bars[0] = BarKind::Memory32 { size: crate::xhci::BAR_SIZE, prefetchable: false };
+    let mut config = ConfigSpace::new(bars).with_identity(&identity);
+    config.write(BAR0_OFFSET as u8, 4, bar0_base);
+    // Where every other device of ours has it, so that it works the same.
+    let msix = msix_cap_bytes(0, crate::xhci::MSIX_TABLE as u32, 0, crate::xhci::MSIX_PBA as u32, 0, 0);
+    let mut config = config.with_capabilities(MSIX_CONTROL_OFFSET - 2, &msix);
+    config.wmask[MSIX_CONTROL_OFFSET as usize + 1] = 0xC0;
+    config.set_fixed(0x60, &[0x30]); // USB 3.0
+    PciFunction { config, msix: MsixState::new(1), common_cfg: CommonCfg::new(0), device_cfg: Vec::new() }
+}
+
 /// Every device we present has three vectors. A driver that would like one
 /// per queue and cannot have that uses one for all queues.
 fn virtio_function(virtio_id: u16, class_code: u32, bar0_base: u32, queues: u16, features: u64, device_cfg: Vec<u8>) -> PciFunction {

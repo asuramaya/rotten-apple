@@ -20,6 +20,10 @@ mod passthrough;
 mod power;
 mod sound;
 mod submit;
+mod gpu;
+mod manage;
+mod pci;
+mod usb;
 mod usbip_yubikey;
 mod virtio_screen;
 
@@ -68,6 +72,30 @@ enum Commands {
         /// Only say what there is to play on and to record from.
         #[arg(long)]
         list: bool,
+    },
+
+    /// Give a running guest a PCI device, or take it back.
+    Pci {
+        #[command(subcommand)]
+        action: Option<pci::Action>,
+    },
+
+    /// The second graphics card: who has it, and who waits.
+    Gpu {
+        #[command(subcommand)]
+        action: Option<gpu::Action>,
+    },
+
+    /// Guests that may manage this machine.
+    Manage {
+        #[command(subcommand)]
+        action: Option<manage::Action>,
+    },
+
+    /// USB devices: what is plugged in, and which guest has it.
+    Usb {
+        #[command(subcommand)]
+        action: Option<usb::Action>,
     },
 
     /// Show a guest the laptop's batteries. The cockpit starts this.
@@ -833,6 +861,22 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Manage { action } => match manage::run(action.unwrap_or(manage::Action::List)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("manage: {e}"); ExitCode::FAILURE }
+        },
+        Commands::Pci { action } => match pci::run(action.unwrap_or(pci::Action::List)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("pci: {e}"); ExitCode::FAILURE }
+        },
+        Commands::Gpu { action } => match gpu::run(action.unwrap_or(gpu::Action::Status)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("gpu: {e}"); ExitCode::FAILURE }
+        },
+        Commands::Usb { action } => match usb::run(action.unwrap_or(usb::Action::List)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("usb: {e}"); ExitCode::FAILURE }
+        },
         Commands::Sound { domid, .. } => match domid.map_or_else(sound::list, sound::run) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -887,9 +931,11 @@ fn main() -> ExitCode {
                     q.store(true, Ordering::Relaxed);
                 }
             }
-            extern "C" fn retake(_: i32) {
+            extern "C" fn retake(_: i32) { rotten_apple_presenter::front::ask(); }
+            // Another desktop comes to the front.
+            extern "C" fn give_way(_: i32) {
                 if let Some(w) = WANT.get() {
-                    w.store(true, Ordering::Relaxed);
+                    w.store(false, Ordering::Relaxed);
                 }
             }
             unsafe {
@@ -897,6 +943,7 @@ fn main() -> ExitCode {
                 libc::signal(libc::SIGINT, h);
                 libc::signal(libc::SIGTERM, h);
                 libc::signal(libc::SIGUSR1, retake as *const () as usize);
+                libc::signal(libc::SIGUSR2, give_way as *const () as usize);
             }
             // Before the first thread, because it forks. It takes nothing:
             // the panel is only opened once the hatch below is armed.
@@ -907,6 +954,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            if capture.is_none() {
+                rotten_apple_presenter::front::start(domid, want.clone(), |line| println!("    [presenter] {line}"));
+            }
             // ARM THE ESCAPE HATCH FIRST — unconditionally, before anything
             // can take the panel (ruling 1b3c4cfa). Trap incident #2 cost a
             // power cycle because the watcher was spawned ONLY when input
@@ -947,12 +997,14 @@ fn main() -> ExitCode {
                         domid, w, q, |line| println!("    [presenter] {line}"));
                 });
             }
+            let question = virtio_screen::Shared::default();
             if capture.is_none() && !no_input {
                 let q = quit.clone();
                 let w = want.clone();
+                let question = question.clone();
                 std::thread::spawn(move || {
                     match rotten_apple_presenter::kbdif_backend::serve_input(
-                        domid, 0, w, q,
+                        domid, 0, w, q, &|key| virtio_screen::tap(&question, key) || rotten_apple_presenter::front::tap(key),
                         |line| println!("    [presenter] {line}"),
                     ) {
                         Ok(()) => {}
@@ -971,7 +1023,7 @@ fn main() -> ExitCode {
             // (No else-branch: the watcher is armed unconditionally above.
             // That coupling is exactly what trapped the operator.)
             if let Some(v) = virtio {
-                return match virtio_screen::serve(v, vt, escape_armed, want, quit) {
+                return match virtio_screen::serve(v, domid, question, vt, escape_armed, want, quit) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         eprintln!("presenter: virtio-gpu: {e}");

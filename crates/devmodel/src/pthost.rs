@@ -141,7 +141,7 @@ impl Config {
     }
 }
 
-/// A real function attached to a guest that has not started yet.
+/// A real function attached to a guest.
 pub struct Passed {
     server: Server,
     bdf: Bdf,
@@ -164,6 +164,12 @@ pub fn attach(domid: u32, bdf: Bdf, slot: u8, log: &mut dyn FnMut(&str)) -> Resu
     if !(2..=6).contains(&slot) { return Err(format!("slot {slot} is not one of 2 to 6")); }
     give_to_pciback(bdf)?;
     let dir = PathBuf::from(format!("{SYSFS}/devices/{bdf}"));
+    // What the last guest left in it is not the next one's to read. Not every
+    // device can do this by itself.
+    match dir.join("reset") {
+        r if !r.exists() => log(&format!("passthrough: {bdf} has no reset of its own")),
+        r => if let Err(e) = write(r, "1") { log(&format!("passthrough: {bdf} was not reset: {e}")); }
+    }
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{bdf} {f}: {e}"));
 
     write(format!("{SYSFS}/drivers/pciback/allow_interrupt_control"), &bdf.to_string())?;
@@ -200,10 +206,7 @@ pub fn attach(domid: u32, bdf: Bdf, slot: u8, log: &mut dyn FnMut(&str)) -> Resu
         for b in &bars {
             let (mfn, n) = (b.host >> PAGE_SHIFT, b.size >> PAGE_SHIFT);
             check("allow its registers", sys::xc_domain_iomem_permission(xch, domid, mfn, n, 1))?;
-            for (start, len) in direct_parts(b, function.trapped()) {
-                check("map its registers", sys::xc_domain_memory_mapping(xch, domid,
-                    (b.guest + start) >> PAGE_SHIFT, (b.host + start) >> PAGE_SHIFT, len >> PAGE_SHIFT, 1))?;
-            }
+            map_direct(xch, domid, b, function.trapped(), true).map_err(|e| format!("{bdf}: {e}"))?;
             log(&format!("passthrough: {bdf} BAR {}: {} KiB at {:#x}", b.index, b.size >> 10, b.guest));
         }
     }
@@ -216,6 +219,18 @@ pub fn attach(domid: u32, bdf: Bdf, slot: u8, log: &mut dyn FnMut(&str)) -> Resu
     p.config.change16(4, 1 << 1, 0).map_err(|e| format!("{bdf}: {e}"))?;
     log(&format!("passthrough: {bdf} attached to domain {domid} at PCI 00:{slot:02x}.0"));
     Ok(p)
+}
+
+/// Let the guest reach what it may of this BAR without us, or no more.
+fn map_direct(xch: *mut sys::xc_interface, domid: u32, b: &Bar, trapped: Option<(u64, u64)>, on: bool) -> Result<(), String> {
+    for (start, len) in direct_parts(b, trapped) {
+        // SAFETY: a live handle and plain numbers.
+        let rc = unsafe {
+            sys::xc_domain_memory_mapping(xch, domid, (b.guest + start) >> PAGE_SHIFT, (b.host + start) >> PAGE_SHIFT, len >> PAGE_SHIFT, u32::from(on))
+        };
+        if rc != 0 { return Err(format!("its registers at {:#x}: {}", b.guest + start, Error::last_os_error())); }
+    }
+    Ok(())
 }
 
 /// The parts of a BAR the guest may touch without us, as (offset, size).
@@ -233,16 +248,27 @@ impl Passed {
         let (server, slot) = (&self.server, self.slot);
         let (function, window) = (&mut self.function, &self.window);
         let mut device = Device {
-            xch: server.handles.xch, domid: server.domid, bdf: self.bdf, config: &self.config,
+            server, xch: server.handles.xch, domid: server.domid, bdf: self.bdf, config: &self.config,
             msi_cap: self.msi_cap, msix_cap: self.msix_cap, table_base: self.table_base, irqs: &mut self.irqs, log: &log,
         };
         let result = server.serve(quit, &log, |d, is_ca, lane, latch| {
             respond(d, is_ca, lane, latch, slot, &mut bridge, function, window.as_ref(), &mut |a| device.act(a))
         });
-        // Quiet before anybody else gets it. Xen itself takes the device back
-        // when the guest is destroyed.
+        // Quiet before anybody else gets it.
         device.act(Action::UnbindAll);
         device.act(Action::BusMaster(false));
+        // Xen does the rest itself when the guest is destroyed. A guest that
+        // goes on must lose it.
+        if server.handles.is_alive(server.domid) {
+            for b in self.function.bars() {
+                if let Err(e) = map_direct(server.handles.xch, server.domid, b, self.function.trapped(), false) { log(&format!("passthrough: {}: {e}", self.bdf)); }
+                // SAFETY: a live handle and plain numbers, here and below.
+                unsafe { sys::xc_domain_iomem_permission(server.handles.xch, server.domid, b.host >> PAGE_SHIFT, b.size >> PAGE_SHIFT, 0) };
+            }
+            let rc = unsafe { sys::xc_deassign_device(server.handles.xch, server.domid, self.bdf.machine()) };
+            if rc != 0 { return Err(format!("{}: take it back: {}", self.bdf, Error::last_os_error())); }
+            log(&format!("passthrough: {} is back", self.bdf));
+        }
         result
     }
 }
@@ -281,6 +307,7 @@ fn respond(
 }
 
 struct Device<'a> {
+    server: &'a Server,
     xch: *mut sys::xc_interface,
     domid: u32,
     bdf: Bdf,
@@ -301,8 +328,19 @@ impl Device<'_> {
             }
             Action::Bind { msix, vector, address, data } => self.bind(msix, vector, address, data),
             Action::UnbindAll => self.unbind_all(),
+            Action::Unmap(b, ours) => self.map(&b, ours, false),
+            Action::Map(b, ours) => {
+                (self.log)(&format!("passthrough: {}: the guest moved BAR {} to {:#x}", self.bdf, b.index, b.guest));
+                self.map(&b, ours, true)
+            }
         };
         if let Err(e) = r { (self.log)(&format!("passthrough: {}: {a:x?}: {e}", self.bdf)); }
+    }
+
+    fn map(&self, b: &Bar, ours: Option<(u64, u64)>, on: bool) -> Result<(), String> {
+        let ours = ours.map(|(at, len)| (b.guest + at, len));
+        if let Some((at, len)) = ours { self.server.change_range(at, len, on)?; }
+        map_direct(self.xch, self.domid, b, ours, on)
     }
 
     fn bind(&mut self, is_msix: bool, vector: usize, address: u64, data: u32) -> Result<(), String> {

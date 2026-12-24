@@ -186,6 +186,8 @@ pub struct AuthSession {
     /// lets vsock enforcement land — and vsock then be safely enabled —
     /// without the local cockpit path having to sign anything.
     trusted_transport: bool,
+    /// Reading needs a signature as well.
+    sign_all: bool,
 }
 
 impl AuthSession {
@@ -194,15 +196,18 @@ impl AuthSession {
     /// challenge. (Tests, and the wire layer once it has drawn one from
     /// [`fresh_nonce`].)
     pub fn new(nonce: [u8; NONCE_BYTES]) -> Self {
-        Self { nonce, last_seq: None, trusted_transport: false }
+        Self { nonce, last_seq: None, trusted_transport: false, sign_all: false }
     }
+
+    /// As [`Self::new`], but nothing at all goes unsigned.
+    pub fn strict(nonce: [u8; NONCE_BYTES]) -> Self { Self { sign_all: true, ..Self::new(nonce) } }
 
     /// A session on a TRUSTED transport (the local Unix socket, 0660
     /// group-gated). [`authorize`](Self::authorize) permits everything, so a
     /// local cockpit/CLI caller need not sign. The nonce is still issued in the
     /// hello reply, harmlessly unused on this path.
     pub fn trusted(nonce: [u8; NONCE_BYTES]) -> Self {
-        Self { nonce, last_seq: None, trusted_transport: true }
+        Self { nonce, last_seq: None, trusted_transport: true, sign_all: false }
     }
 
     /// The challenge to hand the client in the hello reply.
@@ -231,7 +236,7 @@ impl AuthSession {
         if self.trusted_transport {
             return Ok(None);
         }
-        if !method_is_privileged(method) {
+        if !self.sign_all && !method_is_privileged(method) {
             return Ok(None);
         }
         let auth = auth.ok_or(DenyReason::MissingAuth)?;

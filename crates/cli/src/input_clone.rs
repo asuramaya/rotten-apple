@@ -207,6 +207,11 @@ fn read_token() -> Result<String, String> {
         .ok_or_else(|| format!("dom0 left no token at {TOKEN_NODE}"))
 }
 
+fn own_port() -> Option<u16> {
+    use rotten_apple_presenter::{XenStore as _, evclone::PORT_NODE, metal::RealXenStore};
+    RealXenStore::open().ok()?.read(PORT_NODE)?.trim().parse().ok()
+}
+
 /// One connection's lifetime. Returns when the stream ends; dropping the
 /// map destroys every uinput device.
 fn run_connection(mut s: std::net::TcpStream) -> Result<(), String> {
@@ -252,8 +257,10 @@ pub fn cmd_input_clone(connect: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    std::thread::spawn(crate::pci::follow);
     let mut backoff = 1u64;
     loop {
+        let addr = own_port().map_or(addr, |p| std::net::SocketAddr::new(addr.ip(), p));
         match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
             Ok(s) => {
                 backoff = 1;

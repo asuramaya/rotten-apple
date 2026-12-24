@@ -1,0 +1,13 @@
+[package]
+name = "rotten-apple-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Which USB device belongs to which guest: what is plugged in, what may be lent, and to whom it is."
+
+# Neither Xen nor a user interface: the prompt on the panel, the cockpit and
+# the program that serves the devices all go through this.
+[dependencies]
+libc = "0.2"

@@ -908,6 +908,8 @@ dependencies = [
  "rotten-apple-presenter",
  "rotten-apple-signing",
  "rotten-apple-staging",
+ "rotten-apple-usb",
+ "serde_json",
 ]
 
 [[package]]
@@ -923,18 +925,23 @@ name = "rotten-apple-cockpit"
 version = "0.0.1"
 dependencies = [
  "crossterm",
+ "hex",
  "libc",
  "ratatui",
  "rotten-apple-backend",
  "rotten-apple-backend-xen",
  "rotten-apple-bootstrapper",
  "rotten-apple-detect",
+ "rotten-apple-fabric",
  "rotten-apple-images",
  "rotten-apple-instances",
  "rotten-apple-manifest",
  "rotten-apple-orchestratord",
+ "rotten-apple-presenter",
  "rotten-apple-staging",
+ "rotten-apple-usb",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1072,6 +1079,13 @@ dependencies = [
  "rotten-apple-signing",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "rotten-apple-usb"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ members = [
     "crates/presenter",
     "crates/cloudinit",
     "crates/devmodel",
+    "crates/usb",
 ]
 
 [workspace.package]

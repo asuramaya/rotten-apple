@@ -24,6 +24,9 @@
 //! the same `Msg` types so the UI doesn't need to know which is in use.
 
 pub mod daemon_client;
+mod desktops_panel;
+mod device_panel;
+pub mod guest;
 mod power;
 pub mod escape;
 pub mod fbview;
@@ -180,6 +183,14 @@ pub fn run(config: CockpitConfig) -> io::Result<()> {
                   me.display());
     }
 
+    // In a guest, before the screen is ours: the question is on the panel, and
+    // the answer may be no.
+    let in_guest = guest::here();
+    if in_guest {
+        guest::connect(|| eprintln!("Asking dom0. Answer the question at the top of the screen."))
+            .map_err(|e| io::Error::other(format!("dom0 does not let this guest manage the machine: {e}")))?;
+    }
+
     // Silence fd 2 for the duration of the TUI. libxl's xtl logger and
     // libxenctrl write diagnostic lines straight to stderr (e.g.
     // "xencall: error: Could not obtain handle on privileged command
@@ -199,7 +210,7 @@ pub fn run(config: CockpitConfig) -> io::Result<()> {
     // see what was probed and what failed. Best-effort — silent if we
     // can't write (e.g. running as a non-root user without /var/log).
     let detection = Detection::run();
-    let mode = detect_app_mode(&detection);
+    let mode = if in_guest { AppMode::Active } else { detect_app_mode(&detection) };
     log_boot_diagnostic(&detection, &mode);
 
     let mut terminal = setup_terminal()?;
@@ -781,6 +792,7 @@ fn run_active(
         .spawn(move || match strategy {
             WorkerStrategy::Daemon(client) =>
                 worker_loop_daemon(client, cmd_rx, msg_tx),
+            WorkerStrategy::Nothing(why) => worker_loop_nothing(&why, &cmd_rx, &msg_tx, "dom0 does not answer"),
             WorkerStrategy::Direct =>
                 worker_loop_direct(cmd_rx, msg_tx),
         })
@@ -1425,6 +1437,8 @@ enum BackendSource {
     DaemonUnix,
     /// Talking to orchestratord over host-vsock.
     DaemonVsock,
+    /// In a guest, asking dom0.
+    Dom0,
     /// Cockpit opened libxl in-process.
     Libxl,
 }
@@ -1434,6 +1448,7 @@ impl BackendSource {
         match self {
             BackendSource::DaemonUnix => "daemon/unix",
             BackendSource::DaemonVsock => "daemon/vsock",
+            BackendSource::Dom0 => "from a guest",
             BackendSource::Libxl => "via libxl",
         }
     }
@@ -1595,6 +1610,12 @@ struct DomainView {
 /// cockpit still works and a healthy direct-libxl path is not masked by
 /// an unhealthy daemon.
 fn pick_worker_strategy() -> WorkerStrategy {
+    if guest::here() {
+        return match guest::connect(|| ()) {
+            Ok(c) => WorkerStrategy::Daemon(c),
+            Err(e) => WorkerStrategy::Nothing(e.to_string()),
+        };
+    }
     let socket = Path::new(DEFAULT_SOCKET_PATH);
     // Poll for up to 10s before giving up. systemd's After= ordering on
     // the cockpit-boot getty override should already have the daemon up
@@ -1653,6 +1674,17 @@ fn daemon_host_is_usable(host_info: &Value) -> bool {
 enum WorkerStrategy {
     Daemon(DaemonClient),
     Direct,
+    /// In a guest whose dom0 does not answer.
+    Nothing(String),
+}
+
+/// Refuse every command until the cockpit closes.
+fn worker_loop_nothing(why: &str, cmd_rx: &Receiver<Cmd>, msg_tx: &Sender<Msg>, hint: &str) {
+    let _ = msg_tx.send(Msg::BackendError(why.into()));
+    while let Ok(cmd) = cmd_rx.recv() {
+        if matches!(cmd, Cmd::Shutdown) { return }
+        let _ = msg_tx.send(Msg::Event(EventEntry::error(hint)));
+    }
 }
 
 fn worker_loop_direct(cmd_rx: Receiver<Cmd>, msg_tx: Sender<Msg>) {
@@ -1668,40 +1700,31 @@ fn worker_loop_direct(cmd_rx: Receiver<Cmd>, msg_tx: Sender<Msg>) {
             b
         }
         Err(e) => {
-            let _ = msg_tx.send(Msg::BackendError(e.to_string()));
-            // Drain the cmd channel so we don't block the UI when the user
-            // hits keys — but every action is rejected with a toast.
-            while let Ok(cmd) = cmd_rx.recv() {
-                if matches!(cmd, Cmd::Shutdown) { return }
-                let _ = msg_tx.send(Msg::Event(EventEntry::error(
-                    "backend unavailable (run as root on dom0)")));
-            }
-            return;
+            return worker_loop_nothing(&e.to_string(), &cmd_rx, &msg_tx, "backend unavailable (run as root on dom0)");
         }
     };
 
     // Initial poll so the UI doesn't show "waiting" longer than necessary.
     push_snapshot(&backend, &msg_tx);
+    serve_guests();
 
     let mut last_poll = Instant::now();
-    let mut desktop = None;
+    let mut desktops = Vec::new();
     loop {
         // Wait for a command up to the next poll deadline.
         let next_poll = last_poll + POLL_INTERVAL;
         let now = Instant::now();
         let timeout = next_poll.saturating_duration_since(now);
 
-        follow_desktop(&backend, &msg_tx, &mut desktop);
+        follow_desktop(&backend, &msg_tx, &mut desktops);
         match cmd_rx.recv_timeout(timeout) {
             Ok(Cmd::Shutdown) => return,
             Ok(cmd) => {
                 // Shut down from here, it is not the computer they mean.
-                if let Cmd::Stop { handle, .. } = &cmd
-                    && desktop.is_some_and(|d: power::Desktop| handle_to_domid(handle) == Some(d.domid))
-                {
-                    desktop = None;
+                if let Cmd::Stop { handle, .. } = &cmd {
+                    desktops.retain(|d: &power::Desktop| handle_to_domid(handle) != Some(d.domid));
                 }
-                dispatch(&backend, &msg_tx, cmd, &mut desktop);
+                dispatch(&backend, &msg_tx, cmd, &mut desktops);
                 // Re-poll after any state-changing action so the UI
                 // reflects the result immediately.
                 push_snapshot(&backend, &msg_tx);
@@ -1780,6 +1803,7 @@ fn announce_daemon_backend(client: &mut DaemonClient, msg_tx: &Sender<Msg>) {
         source: match client.transport() {
             DaemonTransport::Unix => BackendSource::DaemonUnix,
             DaemonTransport::Vsock => BackendSource::DaemonVsock,
+            DaemonTransport::Dom0 => BackendSource::Dom0,
         },
     });
 }
@@ -1788,8 +1812,11 @@ fn reconnect_daemon_client(msg_tx: &Sender<Msg>) -> Result<DaemonClient, DaemonE
     let _ = msg_tx.send(Msg::Event(EventEntry::info(
         "daemon dropped; reconnecting",
     )));
-    let mut client = DaemonClient::connect_default()?;
-    client.handshake()?;
+    let mut client = if guest::here() { guest::connect(|| ())? } else {
+        let mut c = DaemonClient::connect_default()?;
+        c.handshake()?;
+        c
+    };
     announce_daemon_backend(&mut client, msg_tx);
     let _ = msg_tx.send(Msg::Event(EventEntry::success(
         "daemon transport reconnected",
@@ -1908,6 +1935,9 @@ fn dispatch_daemon(
 ) {
     let entry = match &cmd {
         Cmd::Refresh | Cmd::Shutdown => return,
+        // These work on the machine the cockpit runs on, which is the guest.
+        Cmd::LaunchDesktop { .. } | Cmd::PromoteXenDefault | Cmd::CreateInstance { .. }
+            if client.transport() == DaemonTransport::Dom0 => EventEntry::error("only from the cockpit on dom0"),
         Cmd::LaunchDesktop { domid } => launch_desktop(*domid, false),
         Cmd::PromoteXenDefault => promote_xen_default(),
         // CreateInstance is two operations: (1) write the overlay +
@@ -2240,7 +2270,7 @@ fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
     use std::process::Command;
 
     let name = format!("{domid}");
-    let presenter_pattern = "[b]in/rotten-apple presenter";
+    let presenter_pattern = PRESENTER;
     let presenter_pids: Vec<String> = presenter_pids_matching(presenter_pattern);
 
     if !presenter_pids.is_empty() {
@@ -2249,16 +2279,12 @@ fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
         // {domid}` is a positional arg, present verbatim in /proc/<pid>/cmdline.
         let serving_this_domid = presenter_serving(presenter_pattern, &name);
         if serving_this_domid {
-            let _ = Command::new("pkill")
-                .args(["-USR1", "-f", presenter_pattern])
-                .status();
+            signal_presenter(domid, "USR1");
             return EventEntry::success("desktop: panel re-taken (presenter already serving)");
         }
-        // Stale — pointed at a domid that is no longer the live guest.
-        // Kill it and fall through to spawn a fresh one for `domid`.
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-f", presenter_pattern])
-            .status();
+        // Other desktops keep theirs. Stale ones, pointed at a guest that is
+        // gone, do not.
+        end_stale_presenters();
         // Best-effort grace period for the VT/dbuf release the sink's Drop
         // performs on exit; the new presenter below still works even if
         // this races, it would just briefly contend for the panel.
@@ -2320,7 +2346,7 @@ fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
     if virtio && !wait_for_node(domid, VIRTIO_GPU_READY_NODE, || presenter_serving(presenter_pattern, &name)) {
         eprintln!("desktop: no virtio-gpu for domid {domid}, using vdispl. See {log}");
         // The restart below replaces whatever is left of that presenter.
-        let _ = Command::new("pkill").args(["-TERM", "-f", presenter_pattern]).status();
+        signal_presenter(domid, "TERM");
         std::thread::sleep(std::time::Duration::from_millis(300));
         return launch_desktop(domid, false);
     }
@@ -2349,7 +2375,7 @@ fn launch_desktop(domid: u32, virtio: bool) -> EventEntry {
         if !has_dev(kind) {
             // No half-attached session: the panel must not be takeable by a
             // desktop that cannot be typed into (ruling 1b3c4cfa).
-            let _ = Command::new("pkill").args(["-TERM", "-f", presenter_pattern]).status();
+            signal_presenter(domid, "TERM");
             return EventEntry::error(&format!("desktop: {kind} did not attach; refusing: {why}"));
         }
     }
@@ -2380,6 +2406,8 @@ pub fn passthrough_ready_node(slot: u8) -> String {
 pub const SOUND_READY_NODE: &str = "data/rotten-apple/sound";
 /// And for `rotten-apple power`.
 pub const POWER_READY_NODE: &str = "data/rotten-apple/power";
+/// And its USB controller.
+pub const USB_READY_NODE: &str = "data/rotten-apple/usb";
 
 fn is_pvh(p: &Profile) -> bool {
     use rotten_apple_backend_xen::{select_mode, LsblkProbe, XenDomainMode};
@@ -2390,13 +2418,19 @@ fn is_pvh(p: &Profile) -> bool {
 /// from slot 2 up (the virtio-gpu is in 1). One helper process each.
 fn attach_pci_functions(domid: u32, functions: &[String]) -> Vec<EventEntry> {
     const LOG: &str = "/var/lib/rotten-apple/log/passthrough.log";
-    functions.iter().zip(2u8..).map(|(bdf, slot)| match start_helper(
-        domid, &["passthrough", &domid.to_string(), bdf, "--slot", &slot.to_string()], &passthrough_ready_node(slot), LOG,
-    ) {
+    functions.iter().zip(2u8..).map(|(bdf, slot)| match attach_pci_function(domid, bdf, slot) {
         Ok(true) => EventEntry::success(&format!("gave {bdf} to domid {domid}")),
         Ok(false) => EventEntry::error(&format!("could not give {bdf} to domid {domid}; see {LOG}")),
         Err(e) => EventEntry::error(&format!("could not give {bdf} to domid {domid}: {e}")),
     }).collect()
+}
+
+/// Whether it worked is what the log says otherwise.
+pub fn attach_pci_function(domid: u32, bdf: &str, slot: u8) -> io::Result<bool> {
+    let node = passthrough_ready_node(slot);
+    // From the last device in this slot.
+    let _ = std::process::Command::new("xenstore-rm").arg(format!("/local/domain/{domid}/{node}")).status();
+    start_helper(domid, &["passthrough", &domid.to_string(), bdf, "--slot", &slot.to_string()], &node, "/var/lib/rotten-apple/log/passthrough.log")
 }
 
 /// Give the same kind of guest a sound card. It does without if that fails.
@@ -2406,6 +2440,26 @@ fn attach_sound(domid: u32) -> EventEntry {
         Ok(true) => EventEntry::success(&format!("gave domid {domid} a sound card")),
         Ok(false) => EventEntry::error(&format!("domid {domid} has no sound; see {LOG}")),
         Err(e) => EventEntry::error(&format!("domid {domid} has no sound: {e}")),
+    }
+}
+
+/// Let guests ask to manage the machine. It outlives this cockpit, and a
+/// second one ends by itself.
+fn serve_guests() {
+    let Ok(log) = std::fs::OpenOptions::new().create(true).append(true).open("/var/lib/rotten-apple/log/manage.log") else { return };
+    let Ok(err) = log.try_clone() else { return };
+    let child = std::process::Command::new("setsid").args(["/usr/local/bin/rotten-apple", "manage", "serve"])
+        .stdin(std::process::Stdio::null()).stdout(log).stderr(err).spawn();
+    if let Ok(mut c) = child { std::thread::spawn(move || c.wait()); }
+}
+
+/// Give it a USB controller too, for the devices it is lent.
+fn attach_usb(domid: u32) -> EventEntry {
+    const LOG: &str = "/var/lib/rotten-apple/log/usb.log";
+    match start_helper(domid, &["usb", "serve", &domid.to_string()], USB_READY_NODE, LOG) {
+        Ok(true) => EventEntry::success(&format!("gave domid {domid} a USB controller")),
+        Ok(false) => EventEntry::error(&format!("domid {domid} has no USB; see {LOG}")),
+        Err(e) => EventEntry::error(&format!("domid {domid} has no USB: {e}")),
     }
 }
 
@@ -2466,6 +2520,32 @@ fn presenter_pids_matching(pattern: &str) -> Vec<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout)
             .lines().map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+const PRESENTER: &str = "[b]in/rotten-apple presenter";
+
+/// The guest that a presenter is for: the number after its subcommand.
+fn presenter_target(cmdline: &str) -> Option<u32> { cmdline.split('\0').skip_while(|a| *a != "presenter").nth(1)?.parse().ok() }
+
+fn presenters() -> Vec<(String, u32)> {
+    presenter_pids_matching(PRESENTER).into_iter().filter_map(|pid| {
+        let domid = presenter_target(&std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?)?;
+        Some((pid, domid))
+    }).collect()
+}
+
+/// Only the one of this guest.
+fn signal_presenter(domid: u32, signal: &str) {
+    for (pid, _) in presenters().iter().filter(|(_, d)| *d == domid) {
+        let _ = std::process::Command::new("kill").args([&format!("-{signal}"), pid.as_str()]).status();
+    }
+}
+
+fn end_stale_presenters() {
+    for (_, domid) in presenters() {
+        let there = std::process::Command::new("xenstore-read").arg(format!("/local/domain/{domid}/name")).output();
+        if there.is_ok_and(|o| !o.status.success()) { signal_presenter(domid, "TERM"); }
+    }
 }
 
 /// Is a presenter alive AND serving `domid`?
@@ -2686,10 +2766,10 @@ fn push_snapshot(backend: &XenBackend, msg_tx: &Sender<Msg>) {
 }
 
 /// Do with the computer what its user did with the desktop.
-fn follow_desktop(backend: &XenBackend, msg_tx: &Sender<Msg>, desktop: &mut Option<power::Desktop>) {
-    let Some(d) = *desktop else { return };
-    let Some(ended) = backend.shutdown_reason(d.domid).and_then(power::Ended::from_reason) else { return };
-    *desktop = None;
+fn follow_desktop(backend: &XenBackend, msg_tx: &Sender<Msg>, desktops: &mut Vec<power::Desktop>) {
+    let ended = |d: &power::Desktop| backend.shutdown_reason(d.domid).and_then(power::Ended::from_reason);
+    let Some((at, ended)) = desktops.iter().enumerate().find_map(|(i, d)| Some((i, ended(d)?))) else { return };
+    let d = desktops.remove(at);
     let handle = GuestHandle(d.domid.to_string());
     let others = backend.list().into_iter()
         .filter(|g| !is_dom0(&g.handle) && g.handle != handle && g.state != GuestState::Stopped).count();
@@ -2698,7 +2778,7 @@ fn follow_desktop(backend: &XenBackend, msg_tx: &Sender<Msg>, desktop: &mut Opti
     eprintln!("desktop: domid {} ended ({ended:?}), {others} other guests: {then:?}", d.domid);
     // Its last picture is no use to anybody. A crashed guest itself is kept,
     // to look at.
-    let _ = std::process::Command::new("pkill").args(["-TERM", "-f", "[b]in/rotten-apple presenter"]).status();
+    signal_presenter(d.domid, "TERM");
     if ended != power::Ended::Crash && let Err(e) = backend.destroy_guest(&handle) {
         eprintln!("desktop: could not remove domid {}: {e}", d.domid);
     }
@@ -2709,7 +2789,7 @@ fn follow_desktop(backend: &XenBackend, msg_tx: &Sender<Msg>, desktop: &mut Opti
     }));
 }
 
-fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut Option<power::Desktop>) {
+fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktops: &mut Vec<power::Desktop>) {
     let entry = match cmd {
         Cmd::Refresh => return,
         Cmd::Start(h) => match backend.start_guest(&h) {
@@ -2764,6 +2844,13 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut 
                             {
                                 let _ = msg_tx.send(Msg::Event(attach_sound(domid)));
                             }
+                            // Also to one that is to be lent PCI devices: with
+                            // none at the start, Linux never looks again.
+                            if (p.gpu.mode == "virtio" || p.capabilities_required.need_iommu) && is_pvh(&p)
+                                && let Some(domid) = handle_to_domid(&h)
+                            {
+                                let _ = msg_tx.send(Msg::Event(attach_usb(domid)));
+                            }
                             if p.autostart.present_on_panel && is_pvh(&p)
                                 && let Some(domid) = handle_to_domid(&h)
                             {
@@ -2785,7 +2872,7 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut 
                             match backend.start_guest(&h) {
                                 Ok(()) => {
                                     if p.autostart.present_on_panel && let Some(domid) = handle_to_domid(&h) {
-                                        *desktop = Some(power::Desktop { domid, since: Instant::now() });
+                                        desktops.push(power::Desktop { domid, since: Instant::now() });
                                     }
                                     EventEntry::success(&format!("started {} → domid {h}", p.name()))
                                 }
@@ -2802,7 +2889,7 @@ fn dispatch(backend: &XenBackend, msg_tx: &Sender<Msg>, cmd: Cmd, desktop: &mut 
         }
         Cmd::LaunchDesktop { domid } => {
             // After a cockpit restart, this is how we hear of it again.
-            if desktop.is_none() { *desktop = Some(power::Desktop { domid, since: Instant::now() }); }
+            if !desktops.iter().any(|d| d.domid == domid) { desktops.push(power::Desktop { domid, since: Instant::now() }); }
             launch_desktop(domid, false)
         }
         Cmd::PromoteXenDefault => promote_xen_default(),
@@ -3094,6 +3181,9 @@ enum Mode {
         selected: usize,
         psk: Option<net_panel::PskEntry>,
     },
+    /// `[U]`: USB devices, and guests that may manage the machine.
+    DevicePanel(device_panel::Panel),
+    DesktopsPanel(desktops_panel::Panel),
     /// `[n]ew` wizard. Collects id, base image (cycled via Tab through
     /// the images catalog), memory_mb, vcpus. Submit creates the
     /// instance and starts it via the daemon.
@@ -3440,6 +3530,7 @@ impl State {
                 self.toast(ToastKind::Error, format!("backend: {e}"));
             }
             Msg::Snapshot(s) => {
+                if let Mode::DevicePanel(p) = &mut self.mode { p.refresh(); }
                 self.snapshot = Some(s);
                 self.unlock_status = read_unlock_status();
                 // Clamp against ROWS (domains + ghost), not domains alone —
@@ -3558,6 +3649,37 @@ impl State {
                     }
                     _ => { self.mode = Mode::Normal; None }
                 }
+            }
+            Mode::DesktopsPanel(p) => {
+                match k.code {
+                    KeyCode::Up | KeyCode::Char('k') => p.step(false),
+                    KeyCode::Down | KeyCode::Char('j') => p.step(true),
+                    KeyCode::Enter => {
+                        let (name, path) = p.chosen().map(|(n, p)| (n.to_string(), p.to_path_buf()))?;
+                        self.mode = Mode::Normal;
+                        if let Some(domid) = live_domid_by_name(&self.snapshot, &name) { return Some(Cmd::LaunchDesktop { domid }); }
+                        if guest_exists_by_name(&self.snapshot, &name) {
+                            self.toast(ToastKind::Error, format!("{name} exists but is not running; end it first ([X])"));
+                            return None;
+                        }
+                        return Some(Cmd::CreateFromManifest(path));
+                    }
+                    _ => {}
+                }
+                None
+            }
+            Mode::DevicePanel(_) => {
+                let chosen = self.selected_domain().and_then(|d| handle_to_domid(&d.handle));
+                let Mode::DevicePanel(p) = &mut self.mode else { return None };
+                match k.code {
+                    KeyCode::Up | KeyCode::Char('k') => p.step(false),
+                    KeyCode::Down | KeyCode::Char('j') => p.step(true),
+                    KeyCode::Enter => p.enter(chosen),
+                    KeyCode::Char('x') => p.refuse(),
+                    KeyCode::Char('r') => p.refresh(),
+                    _ => {}
+                }
+                None
             }
             Mode::NetworkPanel { nets, notes, selected, psk } => {
                 if let Some(entry) = psk.as_mut() {
@@ -3940,7 +4062,17 @@ impl State {
             // 'd' has no uppercase alias here — 'D' is Desktop-on-panel,
             // a different deliberate action (see the comment above).
             KeyCode::PageDown | KeyCode::Char('d') => { self.move_selection(10); None }
-            KeyCode::PageUp   | KeyCode::Char('u') | KeyCode::Char('U') => {
+            KeyCode::Char('O') | KeyCode::Char('o') => {
+                if guest::here() { self.toast(ToastKind::Error, "only from the cockpit on dom0".into()); }
+                else { self.mode = Mode::DesktopsPanel(desktops_panel::Panel::open(std::path::Path::new(desktops_panel::PROFILES))); }
+                None
+            }
+            KeyCode::Char('U') => {
+                if guest::here() { self.toast(ToastKind::Error, "only from the cockpit on dom0".into()); }
+                else { self.mode = Mode::DevicePanel(device_panel::Panel::open()); }
+                None
+            }
+            KeyCode::PageUp   | KeyCode::Char('u') => {
                 self.move_selection(-10); None
             }
             // 's' has no uppercase alias; see the comment above — 'S' is
@@ -4375,6 +4507,12 @@ fn render(f: &mut Frame, state: &mut State) {
             f, area, id_input, known_bases, *base_idx,
             memory_options, *memory_idx, vcpu_options, *vcpu_idx, *focus,
         ),
+        Mode::DevicePanel(p) => p.render(f, area),
+        Mode::DesktopsPanel(p) => p.render(f, area, |n| match live_domid_by_name(&state.snapshot, n) {
+            Some(_) => "running",
+            None if guest_exists_by_name(&state.snapshot, n) => "stopped",
+            None => "off",
+        }),
         Mode::NetworkPanel { nets, notes, selected, psk } =>
             net_panel::render(f, area, nets, notes, *selected, psk.as_ref(),
                               net_line(state)),
@@ -5386,6 +5524,14 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
             push(&mut primary, "Enter", " create + start");
             push(&mut primary, "Esc", " cancel");
         }
+        Mode::DesktopsPanel(_) => {
+            push(&mut primary, "Enter", " start / show");
+            push(&mut primary, "Esc", " close");
+        }
+        Mode::DevicePanel(_) => {
+            push(&mut primary, "Enter", " give / take back");
+            push(&mut primary, "Esc", " close");
+        }
         Mode::NetworkPanel { psk, .. } => {
             if psk.is_some() {
                 push(&mut primary, "Enter", " join");
@@ -5453,9 +5599,9 @@ fn render_footer(f: &mut Frame, state: &State, area: Rect) {
                 dim_push(&mut secondary, "n", " new");
             }
             dim_push(&mut secondary, "N", " net");
+            dim_push(&mut secondary, "U", " usb");
             dim_push(&mut secondary, "H", " host");
             dim_push(&mut secondary, "B", " boot");
-            dim_push(&mut secondary, "r", " refresh");
             dim_push(&mut secondary, "q", " quit");
             if !secondary.is_empty() { secondary.push(Span::raw("  ")); }
             secondary.push(Span::styled("[?] all keys",
@@ -5674,6 +5820,8 @@ fn render_help_overlay(f: &mut Frame, area: Rect, scroll: u16) {
         head("HOST"),
         key("[H] [h]", "host resources: CPU, RAM, GPUs"),
         key("[N]", "network panel: WiFi scan, join, renew lease"),
+        key("[U]", "USB devices: give to a guest, take back"),
+        key("[O]", "other desktops: start another one, or show it"),
         key("[B]", "boot mode: cockpit <-> desktop at next boot, confirm"),
         key("[P] [p]", "promote Xen entry to GRUB default, confirm"),
         Line::raw(""),
@@ -6808,6 +6956,7 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
         let strat = pick_worker_strategy();
         match strat {
             WorkerStrategy::Direct => {} // expected on a clean test host
+            WorkerStrategy::Nothing(e) => panic!("the test host is a guest: {e}"),
             WorkerStrategy::Daemon(_) => {
                 // Daemon present — that's also valid, just not our target.
             }
@@ -6988,8 +7137,8 @@ menuentry 'Ubuntu, with Xen hypervisor 4.20' --id 'xen-top-abc' { }
             (0usize, vec!["[b] memory", "[M] policy", "[?] all keys", "[q] quit"]),
             (1usize, vec!["[Enter] console", "[D] desktop", "[x] shutdown",
                           "[b] memory", "[M] policy", "[X] kill",
-                          "[n] new", "[N] net", "[H] host", "[B] boot",
-                          "[r] refresh", "[?] all keys", "[q] quit"]),
+                          "[n] new", "[N] net", "[U] usb", "[H] host", "[B] boot",
+                          "[?] all keys", "[q] quit"]),
             (2usize, vec!["[Enter] start", "[X] kill", "[?] all keys"]),
         ] {
             let mut s = state_with(vec![

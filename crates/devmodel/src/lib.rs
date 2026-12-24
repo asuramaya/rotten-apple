@@ -59,8 +59,11 @@ mod server;
 pub mod sound;
 pub mod soundserver;
 pub mod sys;
+pub mod usbhost;
 mod virtiopci;
 pub mod virtqueue;
+pub mod xhci;
+pub mod xhciserver;
 
 /// The vhost-user transport — see `t2-harness` in `Cargo.toml` for why
 /// this is behind a feature rather than always compiled.

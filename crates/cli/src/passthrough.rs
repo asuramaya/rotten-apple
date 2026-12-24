@@ -19,7 +19,10 @@ pub fn run(domid: u32, bdf: &str, slot: u8) -> Result<(), String> {
         unsafe { libc::signal(s, on_signal as *const () as libc::sighandler_t) };
     }
     let passed = attach(domid, bdf, slot, &mut |l| println!("{l}"))?;
+    let served = crate::pci::Served::new(&bdf.to_string(), domid, slot)?;
     let node = format!("/local/domain/{domid}/{}", rotten_apple_cockpit::passthrough_ready_node(slot));
     RealXenStore::open().and_then(|mut xs| xs.write(&node, "1")).map_err(|e| e.0)?;
-    passed.run(|| QUIT.load(Ordering::Relaxed), |l| println!("{l}"))
+    let r = passed.run(|| QUIT.load(Ordering::Relaxed), |l| println!("{l}"));
+    drop(served);
+    r
 }

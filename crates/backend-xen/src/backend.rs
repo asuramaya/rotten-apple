@@ -199,7 +199,7 @@ impl HypervisorBackend for XenBackend {
                 ptr::null(),
             )
         };
-        let rc = if plan.pci_devices.is_empty() || !matches!(plan.mode, crate::mode::XenDomainMode::Pvh) {
+        let rc = if !plan.iommu || !matches!(plan.mode, crate::mode::XenDomainMode::Pvh) {
             create()
         } else {
             let (rc, done) = crate::iommu_flag::with_iommu(create);
@@ -302,17 +302,17 @@ impl HypervisorBackend for XenBackend {
     }
     fn passthrough_pci(&self, _h: &GuestHandle, _addr: PciAddr) -> Result<()> {
         Err(BackendError::not_supported(
-            "passthrough_pci: pending — libxl_device_pci construction"))
+            "passthrough_pci: not through libxl; `rotten-apple pci give`"))
     }
     fn revoke_pci(&self, _h: &GuestHandle, _addr: PciAddr) -> Result<()> {
-        Err(BackendError::not_supported("revoke_pci: pending"))
+        Err(BackendError::not_supported("revoke_pci: not through libxl; `rotten-apple pci take`"))
     }
     fn attach_usb(&self, _h: &GuestHandle, _dev: UsbDev) -> Result<()> {
         Err(BackendError::not_supported(
-            "attach_usb: pending — libxl_device_usbdev construction"))
+            "attach_usb: not through libxl; `rotten-apple usb give`"))
     }
     fn detach_usb(&self, _h: &GuestHandle, _dev: UsbDev) -> Result<()> {
-        Err(BackendError::not_supported("detach_usb: pending"))
+        Err(BackendError::not_supported("detach_usb: not through libxl; `rotten-apple usb take`"))
     }
 
     fn status(&self, h: &GuestHandle) -> Result<GuestStatus> {

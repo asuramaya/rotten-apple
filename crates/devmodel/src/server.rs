@@ -100,6 +100,7 @@ pub(crate) struct Server {
     pub(crate) domid: u32,
     page: MappedPage,
     bound: Vec<(sys::evtchn_port_t, u32)>,
+    id: sys::ioservid_t,
     name: String,
     _alive: OwnedFd,
 }
@@ -128,9 +129,20 @@ impl Server {
         let bound = server.enable_and_bind(&page, max_vcpu_id)?;
         // SAFETY: this function's contract.
         let alive = unsafe { spawn_reaper(handles.xce, &bound, domid, server.id, max_vcpu_id, name, log)? };
+        let id = server.id;
         // From here the reaper removes the device, not us.
         std::mem::forget(server);
-        Ok(Server { handles, domid, page, bound, name: name.into(), _alive: alive })
+        Ok(Server { handles, domid, page, bound, id, name: name.into(), _alive: alive })
+    }
+
+    /// Answer for `size` bytes at `base` from now on, or not any more.
+    pub(crate) fn change_range(&self, base: u64, size: u64, add: bool) -> Result<(), String> {
+        let call = if add { sys::xendevicemodel_map_io_range_to_ioreq_server } else { sys::xendevicemodel_unmap_io_range_from_ioreq_server };
+        // SAFETY: a live handle and plain numbers.
+        let rc = unsafe {
+            call(self.handles.dmod, self.domid as sys::domid_t, self.id, sys::XEN_DMOP_IO_RANGE_MEMORY as std::os::raw::c_int, base, base + size - 1)
+        };
+        if rc == 0 { Ok(()) } else { Err(format!("answering at {base:#x}: {}", std::io::Error::last_os_error())) }
     }
 
     /// Answer accesses until `quit` or the guest is gone.

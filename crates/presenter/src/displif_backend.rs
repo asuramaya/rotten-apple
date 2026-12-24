@@ -548,6 +548,8 @@ impl Sink for CaptureSink {
 /// power-cycle. A presenter that never receives a frame must cost the
 /// operator nothing.
 pub struct FbdevSink {
+    /// While holding the panel.
+    pass: crate::front::Pass,
     /// The fbdev node, written with pwrite — NEVER mmap. On a DRM fbdev
     /// emulation (simpledrm/shmem, this dom0's panel), an mmap of /dev/fb0
     /// hits the shadow buffer with NO damage tracking: pages flush to the
@@ -660,7 +662,7 @@ impl FbdevSink {
         Ok(FbdevSink {
             fb, len, fb_stride, fb_w, fb_h, vt,
             target_vt, prev_vt, holding: false,
-            want, last: None,
+            want, pass: Default::default(), last: None,
             // Refuses the panel until arm_escape() proves a hatch exists.
             escape_armed: false,
             warned_no_escape: false,
@@ -682,6 +684,7 @@ impl FbdevSink {
         if self.holding {
             return;
         }
+        let Some(pass) = crate::front::pass(&self.want) else { return };
         // NO ESCAPE, NO TAKEOVER (ruling 1b3c4cfa). Without a proven chord
         // watcher the operator's only exit is a power cycle — refuse.
         if !self.escape_armed {
@@ -704,6 +707,7 @@ impl FbdevSink {
             libc::ioctl(self.vt.as_raw_fd(), KDSETMODE, KD_GRAPHICS as c_ulong);
         }
         self.holding = true;
+        self.pass = pass;
     }
 
     /// Give the panel back to the console. Idempotent.
@@ -730,7 +734,13 @@ impl FbdevSink {
                 libc::ioctl(tty0.as_raw_fd(), VT_ACTIVATE, back as c_ulong);
             }
         }
+        self.lose();
+    }
+
+    /// Not ours any more. Only now may the next desktop have it.
+    fn lose(&mut self) {
         self.holding = false;
+        self.pass = Default::default();
     }
 
     /// Do we still own the screen? Something else can switch VTs under us
@@ -918,7 +928,7 @@ impl Sink for FbdevSink {
             }
             None => self.last = Some((src.to_vec(), src_stride, width, height)),
         }
-        if !self.want.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::front::pass(&self.want).is_none() {
             self.release_panel(); // idempotent; serve keeps answering
             return;
         }
@@ -930,7 +940,7 @@ impl Sink for FbdevSink {
                 "    [presenter] VT{} lost to tty{} -- not painting over it; \
                  panel released (SIGUSR1 re-takes)",
                 self.target_vt, active_vt().unwrap_or(-1));
-            self.holding = false;
+            self.lose();
             self.want.store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
@@ -942,7 +952,7 @@ impl Sink for FbdevSink {
     }
 
     fn tick(&mut self) {
-        let want = self.want.load(std::sync::atomic::Ordering::Relaxed);
+        let want = crate::front::pass(&self.want).is_some();
         if !want && self.holding {
             // Prompt release — an idle desktop produces no frame to carry
             // the decision, so the loop's heartbeat does.
@@ -1133,6 +1143,14 @@ impl PanelSink {
         if let Some(k) = self.sink(screen) { k.set_cursor(argb); }
     }
 
+    /// On the main monitor. See [`crate::kms::ZeroCopy::set_note`].
+    pub fn set_note(&mut self, note: Option<crate::note::Note>) {
+        if let Some(k) = &mut self.kms { k.set_note(note); }
+    }
+
+    /// The panel shows the guest now.
+    pub fn is_shown(&self) -> bool { self.fbdev.holding && self.wanted() }
+
     pub fn move_cursor(&mut self, screen: usize, x: i32, y: i32) {
         if let Some(k) = self.sink(screen) { k.move_cursor(x, y); }
     }
@@ -1143,7 +1161,7 @@ impl PanelSink {
     }
 
     fn wanted(&self) -> bool {
-        self.fbdev.want.load(std::sync::atomic::Ordering::Relaxed)
+        crate::front::pass(&self.fbdev.want).is_some()
     }
 
     /// KMS first (drop master, restore CRTC), then the VT dance.
@@ -1166,7 +1184,7 @@ impl PanelSink {
                  panel released (SIGUSR1 re-takes)",
                 self.fbdev.target_vt, active_vt().unwrap_or(-1));
             self.release_kms();
-            self.fbdev.holding = false;
+            self.fbdev.lose();
             self.fbdev.want.store(false, std::sync::atomic::Ordering::Relaxed);
             return false;
         }

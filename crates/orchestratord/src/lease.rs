@@ -18,14 +18,14 @@
 use std::collections::VecDeque;
 
 /// A device that can be leased — identified by its PCI BDF.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeviceLease {
     pub bdf: String,
     holder: Option<Holder>,
     queue: VecDeque<Waiter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Holder {
     domid: u32,
     /// Creating agent id (owner attribution — tenant #7).
@@ -34,7 +34,7 @@ struct Holder {
     declared_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Waiter {
     domid: u32,
     owner: String,

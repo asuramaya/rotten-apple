@@ -71,7 +71,7 @@ fn last_os_error() -> std::io::Error {
 /// count — but E1 cannot proceed without it, so failure to open it is
 /// fatal same as the other two.
 pub(crate) struct Handles {
-    dmod: *mut sys::xendevicemodel_handle,
+    pub(crate) dmod: *mut sys::xendevicemodel_handle,
     fmem: *mut sys::xenforeignmemory_handle,
     pub(crate) xce: *mut sys::xenevtchn_handle,
     pub(crate) xch: *mut sys::xc_interface,

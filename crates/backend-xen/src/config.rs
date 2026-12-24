@@ -75,6 +75,8 @@ pub struct DomainConfigPlan {
     /// assignable". Seeing that error in the wild means the bootstrapper
     /// missed wiring the cmdline.
     pub pci_devices: Vec<PciAddr>,
+    /// It has, or may be lent while it runs, a device that writes to memory.
+    pub iommu: bool,
     /// HVM firmware. `None` for PV/PVH, which have none.
     pub firmware: Option<HvmFirmware>,
 }
@@ -312,6 +314,7 @@ impl DomainConfigPlan {
             disks,
             nics,
             display,
+            iommu: !pci_devices.is_empty() || profile.capabilities_required.need_iommu,
             pci_devices,
             firmware,
         })
@@ -347,7 +350,7 @@ impl DomainConfigPlan {
             // A device writes to memory without asking, so all of it has to
             // be there: libxl refuses passthrough with populate-on-demand,
             // which is what a ceiling above the target means.
-            _ if !self.pci_devices.is_empty() => self.target_memkb,
+            _ if self.iommu => self.target_memkb,
             Some(b) => (b / 1024).max(self.target_memkb),
             None => {
                 let host_cap_kb =
@@ -660,7 +663,7 @@ fn guest_cmdline(profile: &Profile) -> Option<String> {
             format!("{}console=tty0 {}", &c[..at], &c[at..]),
         _ => c,
     }).map(|c| if profile.autostart.present_on_panel { format!("{c} {NO_SLEEP}") } else { c });
-    let has_pci = profile.gpu.mode == "virtio"
+    let has_pci = profile.gpu.mode == "virtio" || profile.capabilities_required.need_iommu
         || profile.claimed_pci_functions().is_ok_and(|f| !f.is_empty());
     if !has_pci {
         return given;

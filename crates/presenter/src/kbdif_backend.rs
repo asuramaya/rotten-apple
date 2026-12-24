@@ -82,6 +82,9 @@ const BTN_TOOL_RANGE: std::ops::RangeInclusive<u16> = 0x140..=0x14f;
 const KEY_ESC: u16 = 1;
 const KEY_LEFTSHIFT: u16 = 42;
 const KEY_RIGHTSHIFT: u16 = 54;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_LEFTALT: u16 = 56;
 const KEY_LEFTMETA: u16 = 125;
 const KEY_RIGHTMETA: u16 = 126;
 const EVIOCGRAB: c_ulong = 0x4004_4590;
@@ -733,6 +736,7 @@ pub fn serve_input(
     devid: u32,
     want: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tap: Tap,
     log: impl Fn(&str),
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
@@ -802,7 +806,7 @@ pub fn serve_input(
                     continue;
                 }
                 waited = 0;
-                let end = forward_session(&sess, &mut hs, &mut xs, &want, &quit, &log);
+                let end = forward_session(&sess, &mut hs, &mut xs, &want, &quit, tap, &log);
                 drop(sess);
                 log("vkbd: input forwarding stopped");
                 match end {
@@ -825,6 +829,49 @@ pub fn serve_input(
     }
 }
 
+/// Keys pressed with Ctrl and Alt held are offered here first. True: it was
+/// for dom0, and the guest does not get it.
+pub type Tap<'a> = &'a dyn Fn(u16) -> bool;
+
+/// Open the forwardable devices in `text` that are not open yet.
+fn open_new(text: &str, have: &[(InputDev, std::fs::File)], log: &impl Fn(&str)) -> Vec<(InputDev, std::fs::File)> {
+    use std::os::unix::io::AsRawFd;
+    let quiet = |l: &str| if have.is_empty() { log(l) };
+    let mut new = Vec::new();
+    for d in parse_input_devices(text, quiet) {
+        if have.iter().any(|(h, _)| h.path == d.path) { continue; }
+        // evclone owns pointers/touch when enabled (see crate::evclone): kbdif
+        // carries keyboards only, so the guest never gets double input.
+        if crate::evclone::EVCLONE_ENABLED && !d.buttons && !crate::evclone::kbdif_should_forward(d.keyboard, true) {
+            quiet(&format!("vkbd: leaving \"{}\" ({}) to evclone", d.name, d.path));
+            continue;
+        }
+        match std::fs::File::open(&d.path) {
+            Ok(f) => {
+                // NON-BLOCKING IS LOAD-BEARING. The drain loop reads until a
+                // short read; on a blocking fd that final read parks the
+                // thread inside the loop forever, so it never reaches the
+                // notify at the bottom — events land in the ring and the
+                // guest is never told they are there. Metal 2026-07-19: the
+                // desktop came up and swallowed every keystroke, with both
+                // ends reporting state Connected.
+                unsafe {
+                    let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL, 0);
+                    libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                log(&format!(
+                    "vkbd: forwarding {} ({}{}{})", d.path, d.name,
+                    if d.keyboard { ", keyboard" } else if d.buttons { ", buttons" } else { "" },
+                    if d.touch { ", touch" } else if d.pointer { ", pointer" } else { "" },
+                ));
+                new.push((d, f));
+            }
+            Err(e) => log(&format!("vkbd: cannot open {}: {e}", d.path)),
+        }
+    }
+    new
+}
+
 /// The connected half: forward devices into the ring until quit, a frontend
 /// reset, or the domain vanishing. Releases nothing itself — `Session`'s
 /// Drop does, and the device fds (hence their EVIOCGRABs) close on return.
@@ -834,6 +881,7 @@ fn forward_session(
     xs: &mut RealXenStore,
     want: &std::sync::atomic::AtomicBool,
     quit: &std::sync::atomic::AtomicBool,
+    tap: Tap,
     log: &impl Fn(&str),
 ) -> SessionEnd {
     use std::sync::atomic::Ordering;
@@ -842,61 +890,19 @@ fn forward_session(
     let mut last_watch = std::time::Instant::now();
     let watch_every = std::time::Duration::from_millis(TICK_MS);
 
-    // Open every forwardable device dom0 has.
-    let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-    let mut devs = parse_input_devices(&text, &log);
-    // evclone owns pointers/touch when enabled (see crate::evclone): kbdif
-    // carries keyboards only, so the guest never gets double input.
-    if crate::evclone::EVCLONE_ENABLED {
-        devs.retain(|d| {
-            let keep = d.buttons || crate::evclone::kbdif_should_forward(d.keyboard, true);
-            if !keep {
-                log(&format!("vkbd: leaving \"{}\" ({}) to evclone", d.name, d.path));
-            }
-            keep
-        });
-    }
-    let mut files: Vec<(InputDev, std::fs::File)> = Vec::new();
-    for d in devs {
-        match std::fs::File::open(&d.path) {
-            Ok(f) => {
-                use std::os::unix::io::AsRawFd;
-                // NON-BLOCKING IS LOAD-BEARING. The drain loop below reads
-                // until a short read; on a blocking fd that final read
-                // parks the thread inside the loop forever, so it never
-                // reaches the notify at the bottom — events land in the
-                // ring and the guest is never told they are there. Metal
-                // 2026-07-19: the desktop came up and swallowed every
-                // keystroke, with both ends reporting state Connected.
-                unsafe {
-                    let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL, 0);
-                    libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-                // Grabbing happens in the loop below, on `want` transitions
-                // — possession is a state, not a lifetime.
-                log(&format!(
-                    "vkbd: forwarding {} ({}{}{})", d.path, d.name,
-                    if d.keyboard { ", keyboard" } else if d.buttons { ", buttons" } else { "" },
-                    if d.touch { ", touch" } else if d.pointer { ", pointer" } else { "" },
-                ));
-                files.push((d, f));
-            }
-            Err(e) => log(&format!("vkbd: cannot open {}: {e}", d.path)),
-        }
-    }
-    if files.iter().all(|(d, _)| d.buttons) {
-        log("vkbd: dom0 has NO forwardable input devices — the guest will \
-             have no keyboard (load psmouse / i2c-hid in dom0)");
-    }
-
-    // Poll them all; translate; post.
+    // Opened by the first look below, like those plugged in later.
     use std::os::unix::io::AsRawFd;
-    let mut pfds: Vec<libc::pollfd> = files.iter()
-        .map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
-        .collect();
+    let mut files: Vec<(InputDev, std::fs::File)> = Vec::new();
+    let mut known = String::new();
+    let mut looked: Option<std::time::Instant> = None;
     let backlight = crate::backlight::Backlight::find();
     let mut grabbed = false;
-    let (mut meta, mut shift) = (false, false);
+    // While the devices are grabbed.
+    let mut _held = None;
+    let (mut meta, mut shift, mut ctrl, mut alt) = (false, false, false, false);
+    // Pressed keys the tap took: their release is not the guest's either.
+    let mut taken: Vec<u16> = Vec::new();
+    let mut down: Vec<u16> = Vec::new();
     // Locally-tracked lock state, mirrored onto the physical keyboard's own
     // LED while grabbed (see the EV_KEY arm below). Best-effort visibility,
     // not a source of truth: it starts false regardless of the keyboard's
@@ -924,8 +930,25 @@ fn forward_session(
                 _ => {}
             }
         }
+        if looked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+            let first = looked.is_none();
+            looked = Some(std::time::Instant::now());
+            let text = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
+            if first || text != known {
+                for (d, f) in open_new(&text, &files, log) {
+                    if grabbed && !d.buttons { unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1 as c_long) }; }
+                    files.push((d, f));
+                }
+                known = text;
+            }
+            if first && files.iter().all(|(d, _)| d.buttons) {
+                log("vkbd: dom0 has NO forwardable input devices — the guest will \
+                     have no keyboard (load psmouse / i2c-hid in dom0)");
+            }
+        }
         // Possession transition: grab exactly while the panel is wanted.
-        let want_now = want.load(Ordering::Relaxed);
+        let pass = crate::front::pass(want);
+        let want_now = pass.is_some();
         if want_now != grabbed {
             for (_, f) in files.iter().filter(|(d, _)| !d.buttons) {
                 let arg: c_long = if want_now { 1 } else { 0 };
@@ -936,13 +959,10 @@ fn forward_session(
             } else {
                 // The guest saw the chord's modifiers go down; release
                 // them so it is not left holding stuck keys.
-                if meta {
-                    ring.post(&key_event(KEY_LEFTMETA, false));
-                }
-                if shift {
-                    ring.post(&key_event(KEY_LEFTSHIFT, false));
-                }
-                if meta || shift {
+                let any = !down.is_empty();
+                for code in down.drain(..) { ring.post(&key_event(code, false)); }
+                taken.clear();
+                if any {
                     unsafe { xenevtchn_notify(ev, local_port as c_uint) };
                 }
                 (rel_x, rel_y, rel_z) = (0, 0, 0);
@@ -950,7 +970,11 @@ fn forward_session(
                 log("vkbd: input released to the console (SIGUSR1 re-takes)");
             }
             grabbed = want_now;
+            _held = pass;
         }
+        let mut pfds: Vec<libc::pollfd> = files.iter()
+            .map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+            .collect();
         if pfds.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
@@ -985,12 +1009,19 @@ fn forward_session(
                         match code {
                             KEY_LEFTMETA | KEY_RIGHTMETA => meta = value != 0,
                             KEY_LEFTSHIFT | KEY_RIGHTSHIFT => shift = value != 0,
+                            KEY_LEFTCTRL | KEY_RIGHTCTRL => ctrl = value != 0,
+                            KEY_LEFTALT => alt = value != 0,
                             _ => {}
                         }
                         if meta && shift && code == KEY_ESC && value == 1 {
                             log("vkbd: Super+Shift+Esc — panel and input \
                                  return to the console (SIGUSR1 re-takes)");
                             want.store(false, Ordering::Relaxed);
+                            continue;
+                        }
+                        if grabbed && value == 1 && ctrl && alt && tap(code) { taken.push(code); }
+                        if taken.contains(&code) {
+                            if value == 0 { taken.retain(|c| *c != code); }
                             continue;
                         }
                         if let KEY_BRIGHTNESSUP | KEY_BRIGHTNESSDOWN = code {
@@ -1047,6 +1078,8 @@ fn forward_session(
                             }
                         }
                         if grabbed {
+                            down.retain(|c| *c != code);
+                            if value == 1 { down.push(code); }
                             ring.post(&key_event(code, value == 1));
                             posted = true;
                         }
@@ -1098,6 +1131,19 @@ fn forward_session(
                     }
                     _ => {}
                 }
+            }
+        }
+        // Otherwise poll would return at once, for ever. What it held down is
+        // let go: its release will never come.
+        for i in (0..pfds.len()).rev() {
+            if pfds[i].revents & (libc::POLLERR | libc::POLLHUP) == 0 { continue; }
+            let (d, _) = files.remove(i);
+            log(&format!("vkbd: {} ({}) was unplugged", d.path, d.name));
+            known.clear();
+            if d.keyboard && grabbed {
+                for code in down.drain(..) { ring.post(&key_event(code, false)); }
+                (meta, shift, ctrl, alt) = (false, false, false, false);
+                posted = true;
             }
         }
         if posted {

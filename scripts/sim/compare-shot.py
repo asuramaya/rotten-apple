@@ -5,8 +5,7 @@ top of the screen, so a few rows may differ, but a row either matches exactly
 or does not count. The pointer is the one cursor.c draws, over the picture.
 
 With --second in place of both: do they show what cursor.c puts on a second
-screen? (Without its pointer: that card has a hardware one, which screenshots
-leave out.)
+screen? (A hardware pointer is not in screenshots, a drawn one is.)
 
 With --console: do both show dom0's console? It mirrors its text, in a few flat
 colours; the guest's picture is noise and its second screen blank.
@@ -33,7 +32,10 @@ if sys.argv[1] == "--second":
             continue
         w, h = int(head[1]), int(head[2])
         plain = b"\x00\x00\xff" * (w // 2) + b"\xff\x00\x00" * (w - w // 2)
-        if data[head.end():] == plain * h:
+        shot = data[head.end():]
+        rows = [shot[y * w * 3:(y + 1) * w * 3] for y in range(h)]
+        # A card without a hardware pointer has it drawn, at 200, 100.
+        if all(row == plain or 100 <= y < 164 and row[:600] == plain[:600] and row[792:] == plain[792:] for y, row in enumerate(rows)):
             sys.exit(f"SECOND {w}x{h} ({name})")
     sys.exit("NOT THE SECOND SCREEN'S PICTURE")
 picture = open(sys.argv[1], "rb").read()

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 libc = "0.2"
+serde_json = "1"
 rotten-apple-manifest      = { path = "../manifest" }
 rotten-apple-detect        = { path = "../detect" }
 rotten-apple-backend       = { path = "../backend" }
@@ -23,6 +24,7 @@ rotten-apple-instances     = { path = "../instances" }
 rotten-apple-orchestratord = { path = "../orchestratord" }
 rotten-apple-presenter     = { path = "../presenter" }
 rotten-apple-devmodel      = { path = "../devmodel" }
+rotten-apple-usb           = { path = "../usb" }
 rotten-apple-fabric        = { path = "../fabric" }
 rotten-apple-dom0-memd     = { path = "../dom0-memd" }
 rotten-apple-signing       = { path = "../signing" }

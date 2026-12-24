@@ -2444,11 +2444,16 @@ fn attach_sound(domid: u32) -> EventEntry {
 }
 
 /// Let guests ask to manage the machine. It outlives this cockpit, and a
-/// second one ends by itself.
+/// second one ends by itself. The same goes for sleep.
 fn serve_guests() {
-    let Ok(log) = std::fs::OpenOptions::new().create(true).append(true).open("/var/lib/rotten-apple/log/manage.log") else { return };
+    serve("manage.log", ["manage", "serve"]);
+    serve("sleep.log", ["sleep", "watch"]);
+}
+
+fn serve(log: &str, args: [&str; 2]) {
+    let Ok(log) = std::fs::OpenOptions::new().create(true).append(true).open(format!("/var/lib/rotten-apple/log/{log}")) else { return };
     let Ok(err) = log.try_clone() else { return };
-    let child = std::process::Command::new("setsid").args(["/usr/local/bin/rotten-apple", "manage", "serve"])
+    let child = std::process::Command::new("setsid").arg("/usr/local/bin/rotten-apple").args(args)
         .stdin(std::process::Stdio::null()).stdout(log).stderr(err).spawn();
     if let Ok(mut c) = child { std::thread::spawn(move || c.wait()); }
 }

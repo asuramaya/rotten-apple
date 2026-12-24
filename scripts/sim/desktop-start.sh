@@ -43,9 +43,12 @@
 #   --two-desktops a second desktop is started from the cockpit, by keyboard;
 #                 Ctrl+Alt+1 and 2 must switch the panel and the keyboard.
 #                 Implies --virtio
+#   --sleep       the lid is closed: the guest must lock its screen and stand
+#                 still, dom0 sleep and wake, and all go on. Implies --virtio
+#   --sleep-test  only the one-shot boot of scripts/sleep-test.sh
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0 sound=0 usb=0 desk=0 cards=0 late=0
+overlay=1 virtio=0 pass=0 gputest=0 prompt=0 two=0 sound=0 usb=0 desk=0 cards=0 late=0 sleep=0 sleeptest=0
 while :; do case "${1:-}" in
     --installed) overlay=0; shift ;;
     --virtio) virtio=1; shift ;;
@@ -58,6 +61,8 @@ while :; do case "${1:-}" in
     --sound) sound=1 virtio=1; shift ;;
     --usb) usb=1 virtio=1; shift ;;
     --two-desktops) desk=1 virtio=1; shift ;;
+    --sleep-test) sleeptest=1; shift ;;
+    --sleep) sleep=1 virtio=1; shift ;;
     --two-cards) cards=1 virtio=1; shift ;;
     *) break ;;
 esac; done
@@ -90,6 +95,10 @@ if [[ $usb -eq 1 ]]; then
     for i in 1 2; do head -c 16M /dev/urandom > stick$i.img; done; touch groot/usb
 fi
 [[ $desk -eq 0 ]] || touch groot/desk
+if [[ $sleep -eq 1 ]]; then
+    touch groot/sleep; mkdir -p groot/usr/bin
+    printf '#!/bin/busybox sh\necho "SIMGUEST ASKED TO $*"\n' > groot/usr/bin/loginctl; chmod 755 groot/usr/bin/loginctl
+fi
 if [[ $sound -eq 1 || $usb -eq 1 ]]; then
     "$REPO/scripts/sim/tone.py" make groot/tone.wav
     cp "$(command -v aplay)" groot/bin/; cp groot/bin/aplay groot/bin/arecord; mkdir -p groot/usr/share; cp -r /usr/share/alsa groot/usr/share/; rm -rf groot/usr/share/alsa/ucm2
@@ -216,6 +225,15 @@ while [ $i -lt 40 ] && [ -z "$ev" ]; do
   i=$((i+1)); $B sleep 0.5
 done
 n=$($B timeout 30 $B dd if=/dev/input/$ev bs=24 count=4 2>/dev/null | $B wc -c)
+if [ -e /sleep ]; then
+  echo "SIMGUEST CLOSE THE LID"; i=0; last=$($B cut -d. -f1 /proc/uptime); gap=0
+  while [ $gap -lt 4 ] && [ $i -lt 200 ]; do
+    i=$((i+1)); $B sleep 0.2; now=$($B cut -d. -f1 /proc/uptime); gap=$((now-last)); last=$now
+  done
+  [ $gap -lt 4 ] || echo "SIMGUEST STOOD STILL for $gap s"
+  $B ping -c3 -W2 10.42.0.1 >/dev/null 2>&1; echo "SIMGUEST PING AFTER SLEEP rc=$?"
+  echo "SIMGUEST MOVED AFTER SLEEP bytes=$($B timeout 20 $B dd if=/dev/input/$ev bs=24 count=4 2>/dev/null | $B wc -c)"
+fi
 if [ -e /picture ]; then
   $B dmesg | $B grep -E '\[drm\] features|virtio_gpu' | $B sed 's/^/SIMGUEST DMESG /'
   # The boot text is here too: clear it, so that our lines stay off the pointer.
@@ -413,6 +431,25 @@ K
     chmod 755 ov/init.hot
     sed -i 's|^exec |/init.hot </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 fi
+if [[ $sleep -eq 1 || $sleeptest -eq 1 ]]; then
+    "$REPO/scripts/secureboot/wake-module.sh" --unsigned --kver "$KVER" --out ov/usr/share/rotten-apple/ra_xen_wake.ko
+fi
+if [[ $sleeptest -eq 1 ]]; then
+    # The outside waits for a line that init has turned off by then.
+    printf '#!/bin/busybox sh\nwhile :; do echo 8 > /proc/sys/kernel/printk; /bin/busybox sleep 1; done\n' > ov/init.loud
+    chmod 755 ov/init.loud; sed -i 's|^exec |/init.loud </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
+fi
+if [[ $sleep -eq 1 ]]; then
+    cc -static -O1 -o ov/lid "$REPO/scripts/sim/lid.c"
+    cat > ov/init.sleep <<'K'
+#!/bin/busybox sh
+L=/var/lib/rotten-apple/log B=/bin/busybox
+until $B grep -q 'SIMGUEST CLOSE THE LID' $L/console/* 2>/dev/null; do $B sleep 0.3; done
+echo 8 > /proc/sys/kernel/printk; echo "SIM: LID CLOSED" > /dev/hvc0; /lid >> $L/sim-lid.log 2>&1 &
+until $B grep -q opened $L/sim-lid.log; do $B sleep 0.3; done; $B dmesg | $B grep -iE 'PM: |suspend|resum' >> $L/sim-lid.log
+K
+    chmod 755 ov/init.sleep; sed -i 's|^exec |/init.sleep </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
+fi
 if [[ $virtio -eq 1 ]]; then
     cat > ov/init.kill <<'K'
 #!/bin/busybox sh
@@ -489,7 +526,7 @@ cat > ov/init.unplug <<'K'
 L=/var/lib/rotten-apple/log B=/bin/busybox
 [ ! -e /follow ] || until $B grep -q 'SIMGUEST PRESS' $L/console/* 2>/dev/null; do $B sleep 1; done; echo "SIM: PRESS" > /dev/hvc0
 until $B grep -q 'SIMGUEST UNPLUG THE' $L/console/* 2>/dev/null; do $B sleep 1; done
-cd /sys/module/test_power/parameters; echo off > ac_online; echo discharging > battery_status; echo 49 > battery_capacity
+cd /sys/module/test_power/parameters; echo discharging > battery_status; echo 49 > battery_capacity; echo off > ac_online
 K
 chmod 755 ov/init.unplug; sed -i 's|^exec |/init.unplug </dev/null >/dev/null 2>\&1 \&\n&|' ov/init
 chmod 755 ov/init.done
@@ -498,6 +535,9 @@ chmod 755 ov/init ov/init.image
 (cd ov && find . -mindepth 1 | sed 's|^\./||' | cpio --quiet -o -H newc -R 0:0 | gzip -1) >> dom0.cpio.gz
 args="console=hvc0 loglevel=4 rotten_apple.user_root_uuid=sim-root rotten_apple.cockpit_manifest=/var/lib/rotten-apple/sim-guest.toml"
 [[ $gputest -eq 1 ]] && args+=" rotten_apple.gpu_test=0000:01:00.0"
+# To see where it stops, if it does.
+[[ $sleep -eq 1 || $sleeptest -eq 1 ]] && args+=" no_console_suspend pm_debug_messages"
+[[ $sleeptest -eq 1 ]] && args+=" rotten_apple.sleep_test=8" xenargs=" dom0=msr-relaxed"
 # Both must work with Secure Boot, under which dom0's kernel is locked down.
 [[ $gputest -eq 1 || $pass -eq 1 ]] && args+=" lockdown=integrity"
 # QEMU's second monitor is unplugged unless a viewer asks; plug it in here.
@@ -513,6 +553,14 @@ rm -f mon.sock
     if [[ $two -eq 1 ]] && grep -aq 'SIM: GIVE THE SCREENS BACK' serial.log; then
         echo "sendkey meta_l-shift-esc" | socat - UNIX-CONNECT:mon.sock; sleep 2
         printf 'screendump back-0.ppm\nscreendump back-1.ppm video 1\n' | socat - UNIX-CONNECT:mon.sock; two=0
+    fi
+    # The power button wakes it, as the lid would on a laptop: same interrupt.
+    if [[ $sleep -eq 1 ]] && grep -aq 'PM: suspend-to-idle' serial.log; then
+        sleep=0; sleep 7; echo system_powerdown | socat - UNIX-CONNECT:mon.sock
+    fi
+    # QEMU's clock cannot wake it, so a button has to, twice.
+    if [[ $sleeptest -eq 1 && $(grep -ac 'PM: suspend-to-idle' serial.log) -gt ${woken:=0} ]]; then
+        woken=$((woken + 1)); sleep 4; echo system_powerdown | socat - UNIX-CONNECT:mon.sock
     fi
     if [[ $prompt -eq 1 ]] && grep -aq 'SIM: THE GUEST ASKS' serial.log; then
         sleep 1; echo "screendump prompt.ppm" | socat - UNIX-CONNECT:mon.sock
@@ -558,7 +606,7 @@ fi
 [[ $usb -eq 1 ]] && sticks=($(sha256sum stick1.img stick2.img | cut -c1-64))
 timeout "$TIMEOUT" qemu-system-x86_64 -machine $machine "${devices[@]}" -cpu host -m 5120 -smp 4 \
     -kernel xen -initrd "vmlinuz $args,dom0.cpio.gz" \
-    -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 iommu=verbose guest_loglvl=all console=com1,vga com1=115200,8n1" \
+    -append "dom0_mem=2048M,max:2048M dom0_max_vcpus=1 iommu=verbose guest_loglvl=all console=com1,vga com1=115200,8n1${xenargs-}" \
     -drive file=scratch.img,format=raw,if=virtio -drive file=esp.img,format=raw,if=virtio \
     -drive file=root.img,format=raw,if=virtio -drive file=bootp.img,format=raw,if=virtio \
     -chardev socket,id=tpmc,path="$W/tpm-cmd.sock.ctrl" -tpmdev emulator,id=tpm0,chardev=tpmc \
@@ -584,6 +632,17 @@ if [[ $gputest -eq 1 ]]; then
     check "the slice was made and is ready to lend" 'RESULT: slice 0000:01:10.0 exists, held by pciback' logs/gpu-test.log
     check "it finished before the watchdog"  '^DONE'                       logs/gpu-test.log
     if grep -q TIMEOUT logs/gpu-test.log; then echo "DESKTOP-VERIFY: FAIL the watchdog fired"; rc=1; fi
+    exit $rc
+fi
+if [[ $sleeptest -eq 1 ]]; then
+    mcopy -o -i espfs.img ::rotten-apple/sleep-test.log logs/sleep-test.log || true
+    cat logs/sleep-test.log || true
+    check "it slept and woke without the PMC driver" 'RESULT without: slept' logs/sleep-test.log
+    check "and with it"                      'RESULT with: slept'         logs/sleep-test.log
+    check "the report has Xen's idle states" '^\(XEN\).*C[0-9]'           logs/sleep-test.log
+    check "and the devices' states"          '^0000:00:.* D[0-3]'         logs/sleep-test.log
+    check "it finished before the watchdog"  '^DONE'                      logs/sleep-test.log
+    if grep -q TIMEOUT logs/sleep-test.log; then echo "DESKTOP-VERIFY: FAIL the watchdog fired"; rc=1; fi
     exit $rc
 fi
 if [[ $prompt -eq 1 ]]; then
@@ -650,6 +709,17 @@ if [[ $sound -eq 1 ]]; then
     if grep -aq 'did not run us' logs/log/sound.log; then
         echo "NOTE: this machine was too busy to run the simulation in time; failed sound checks mean nothing, run it again"
     fi
+fi
+if [[ $sleep -eq 1 ]]; then
+    check "dom0 can wake up again"              'wake module: loaded'      logs/log/init-*.log
+    check "the closed lid sent it to sleep"     'slept ([6-9]|1[0-9]) s'   logs/log/sleep.log
+    check "the power button woke it"            'woken by acpi'            logs/log/sleep.log
+    check "the guest was asked to lock first"   'SIMGUEST ASKED TO lock-sessions' logs/guest.log
+    if grep -q 'did not say' logs/log/sleep.log; then echo "DESKTOP-VERIFY: FAIL and said that it had"; rc=1; else echo "DESKTOP-VERIFY: PASS and said that it had"; fi
+    check "it stood still meanwhile"            'SIMGUEST STOOD STILL'     logs/guest.log
+    check "its network goes on"                 'SIMGUEST PING AFTER SLEEP rc=0' logs/guest.log
+    check "and its mouse"                       'SIMGUEST MOVED AFTER SLEEP bytes=96' logs/guest.log
+    cat logs/log/sleep.log logs/log/sim-lid.log || true
 fi
 if [[ $cards -eq 1 ]]; then
     check "the guest has the monitors of both cards" 'SIMGUEST SCREENS 2'  logs/guest.log

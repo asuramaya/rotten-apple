@@ -56,3 +56,21 @@ only guests that it made, and can lend USB devices only to itself and to those.
 Guests reach dom0 and the network outside, not each other. dom0 drops what a guest
 sends under another hardware address than its own, and gives each guest a fixed
 address, `10.42.0.100` plus its number.
+
+## Closing the lid
+
+The laptop sleeps two seconds after its lid is closed. Desktops lock their
+screens, all guests stand still, and after waking they go on where they were.
+Opening the lid, the power button or a key wakes it. With a monitor plugged in
+it stays awake, as Ubuntu does.
+
+- `rotten-apple sleep now` does the same by hand, `sleep now --for 60` for a
+  minute, and `sleep status` says whether this computer can sleep.
+- `/var/lib/rotten-apple/log/sleep.log` has a line for each sleep: how long,
+  what share of it in the hardware's deepest state, what the battery lost, and
+  what woke it.
+- dom0's kernel needs a small module of ours to wake up (`kmod/xen-wake`),
+  built for each kernel with `scripts/secureboot/wake-module.sh`. Without it
+  the laptop does not sleep, and a closed lid only darkens the panel.
+- **Not measured yet:** how much battery this saves under Xen.
+  `scripts/sleep-test.sh` finds out. Until then, no running laptop in a bag.

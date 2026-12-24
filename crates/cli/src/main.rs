@@ -14,6 +14,7 @@ mod build_receipt;
 mod enroll;
 mod guest_unlock;
 mod input_clone;
+mod sleep;
 mod key_bridge;
 mod alsa;
 mod passthrough;
@@ -72,6 +73,12 @@ enum Commands {
         /// Only say what there is to play on and to record from.
         #[arg(long)]
         list: bool,
+    },
+
+    /// Let the computer sleep: `sleep now`, or whenever the lid is closed.
+    Sleep {
+        #[command(subcommand)]
+        action: Option<sleep::Action>,
     },
 
     /// Give a running guest a PCI device, or take it back.
@@ -864,6 +871,10 @@ fn main() -> ExitCode {
         Commands::Manage { action } => match manage::run(action.unwrap_or(manage::Action::List)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("manage: {e}"); ExitCode::FAILURE }
+        },
+        Commands::Sleep { action } => match sleep::run(action.unwrap_or(sleep::Action::Status)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("sleep: {e}"); ExitCode::FAILURE }
         },
         Commands::Pci { action } => match pci::run(action.unwrap_or(pci::Action::List)) {
             Ok(()) => ExitCode::SUCCESS,

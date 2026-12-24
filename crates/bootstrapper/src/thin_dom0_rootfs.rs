@@ -1624,6 +1624,69 @@ if [ -n "$GPU_TEST" ]; then
     sleep 600
 fi
 
+# Without this module dom0 could go to sleep but never wake up again, so then
+# `rotten-apple sleep` refuses and a closed lid only darkens the panel.
+if [ -f /usr/share/rotten-apple/ra_xen_wake.ko ]; then
+    stage "wake module: $(/bin/busybox insmod /usr/share/rotten-apple/ra_xen_wake.ko 2>&1 && echo loaded)"
+else
+    stage "wake module: none for this kernel, the laptop will not sleep"
+fi
+
+# rotten_apple.sleep_test=SECONDS: a one-shot boot that asks "how deep does this
+# laptop sleep under Xen?" (scripts/sleep-test.sh). It sleeps twice, without
+# and with Intel's PMC driver, writes to rotten-apple/sleep-test.log on the ESP
+# and reboots. No cockpit, no guest.
+SLEEP_TEST="$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rotten_apple.sleep_test=//p' | tail -1)"
+if [ -n "$SLEEP_TEST" ]; then
+    _log=/esp/rotten-apple/sleep-test.log
+    _pmc=/sys/kernel/debug/pmc_core
+    : > "$_log"
+    say() { stage "sleep-test: $*"; echo "sleep-test: $*" > /dev/tty1 2>/dev/null; echo "$*" >> "$_log"; sync; }
+    hw() { # what the hardware counted, and what may be in the way
+        {
+            for _f in slp_s0_residency_usec package_cstate_show substate_residencies "$@"; do
+                echo "--- $_f"; cat "$_pmc/$_f" 2>&1
+            done
+        } >> "$_log"
+        sync
+    }
+    mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    say "kernel $(uname -r), lockdown $(cat /sys/kernel/security/lockdown 2>&1), $(cat /sys/power/mem_sleep)"
+    say "can it wake: $(/usr/local/bin/rotten-apple sleep status 2>&1)"
+    # Whoever finds the machine awake and stuck: it restarts by itself.
+    (/bin/busybox sleep $((SLEEP_TEST * 3 + 180)); say "TIMEOUT: rebooting"; echo b > /proc/sysrq-trigger) &
+    sleep 10 # Wi-Fi and the rest settle
+    modprobe intel_pmc_core 2>/dev/null; hw
+    rmmod intel_pmc_core 2>/dev/null
+    for _arm in without with; do
+        [ $_arm = without ] || modprobe intel_pmc_core 2>/dev/null
+        say "sleeping $SLEEP_TEST s, $_arm the PMC driver. If the screen stays dark for longer: lid, a key, or the power button, briefly"
+        say "RESULT $_arm: $(/usr/local/bin/rotten-apple sleep now --for "$SLEEP_TEST" 2>&1)"
+        [ $_arm = with ] || modprobe intel_pmc_core 2>/dev/null
+        hw
+        [ $_arm = with ] || rmmod intel_pmc_core 2>/dev/null
+        sleep 5
+    done
+    modprobe intel_pmc_core 2>/dev/null; hw substate_requirements substate_status_registers ltr_show
+    say "devices and their states:"
+    for _d in /sys/bus/pci/devices/*; do
+        _v="$(readlink "$_d/driver")"
+        echo "${_d##*/} $(cat "$_d/class") ${_v##*/} $(cat "$_d/power_state") $(cat "$_d/power/runtime_status")"
+    done >> "$_log"
+    cat /sys/power/suspend_stats/* >> "$_log" 2>/dev/null
+    say "Xen on its idle states:"
+    xl debug-keys c; sleep 1; xl dmesg 2>&1 | tail -150 >> "$_log"
+    say "dom0's kernel:"
+    dmesg | grep -iE 'PM:|suspend|wake|pmc_core|lps0|ACPI: EC|BUG|WARNING|Call Trace|failed|timed out' | tail -100 >> "$_log"
+    say "DONE"
+    umount /var/lib/rotten-apple 2>/dev/null
+    mount -o remount,ro /esp 2>/dev/null
+    sync
+    echo b > /proc/sysrq-trigger
+    sleep 600
+fi
+
 stage "init complete — handing off to cockpit on tty1"
 
 # Cockpit stderr goes to a FILE, not tty1: the TUI owns stdout, so
@@ -3016,6 +3079,21 @@ pub fn guest_early_archive(kver: &str) -> (Vec<u8>, Vec<&'static str>) {
     (crate::guest_early::archive(&modules), missing)
 }
 
+/// What `scripts/secureboot/wake-module.sh` built and signed for this kernel.
+fn bundle_wake_module(spec: &RootfsSpec) -> Result<(), RootfsError> {
+    const NAME: &str = "ra_xen_wake.ko";
+    let from = Path::new("/var/lib/rotten-apple/kmod").join(&spec.kernel_release).join(NAME);
+    if !from.exists() {
+        eprintln!("    [rootfs/sleep] no {}: dom0 will not sleep when the lid is closed. \
+                   scripts/secureboot/wake-module.sh makes it", from.display());
+        return Ok(());
+    }
+    let to = spec.workdir.join("usr/share/rotten-apple").join(NAME);
+    std::fs::copy(&from, &to).map_err(|e| RootfsError::Step { step: "wake module", detail: e.to_string() })?;
+    eprintln!("    [rootfs/sleep] dom0 can sleep when the lid is closed");
+    Ok(())
+}
+
 /// Without these the guest still boots, so a missing driver is only reported.
 fn bundle_guest_early(spec: &RootfsSpec) -> Result<(), RootfsError> {
     let (archive, missing) = guest_early_archive(&spec.kernel_release);
@@ -3299,6 +3377,7 @@ pub fn build_rootfs(spec: &RootfsSpec, dry_run: bool) -> Result<PathBuf, RootfsE
     // >4-extent ext4 load stall. See bundle_kernel_modules + boot_wedge memory.
     bundle_kernel_modules(spec)?;
     bundle_guest_early(spec)?;
+    bundle_wake_module(spec)?;
 
     // 2.6. Bundle the firmware the framebuffer GPU's driver needs — derived
     // from the machine being provisioned, NOT a hardcoded vendor matrix. The

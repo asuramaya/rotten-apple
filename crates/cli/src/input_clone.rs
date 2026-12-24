@@ -258,6 +258,7 @@ pub fn cmd_input_clone(connect: &str) -> ExitCode {
         }
     };
     std::thread::spawn(crate::pci::follow);
+    std::thread::spawn(crate::sleep::follow);
     let mut backoff = 1u64;
     loop {
         let addr = own_port().map_or(addr, |p| std::net::SocketAddr::new(addr.ip(), p));

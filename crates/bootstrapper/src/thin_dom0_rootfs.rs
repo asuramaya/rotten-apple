@@ -859,7 +859,10 @@ if mount_host_boot; then
     _power=/usr/share/rotten-apple/guest-power.cpio
     [ -f "$_power" ] || _power=
     if [ -n "$_early$_power" ] && [ -f "$GUEST_STAGE/initrd.img" ]; then
-        if cat $_power "$GUEST_STAGE/initrd.img" $_early > "$GUEST_STAGE/initrd.new" 2>/dev/null; then
+        # The kernel looks for what follows only at a multiple of four bytes.
+        _size=$(stat -c %s "$GUEST_STAGE/initrd.img")
+        head -c $(( (4 - _size % 4) % 4 )) /dev/zero > /run/initrd.pad
+        if cat $_power "$GUEST_STAGE/initrd.img" /run/initrd.pad $_early > "$GUEST_STAGE/initrd.new" 2>/dev/null; then
             mv "$GUEST_STAGE/initrd.new" "$GUEST_STAGE/initrd.img"
             [ -z "$_power" ] || stage "ok    guest initrd: battery table added"
             [ -z "$_early" ] || stage "ok    guest initrd: early screen and keyboard drivers added"
@@ -2645,15 +2648,37 @@ const HOTPLUG_VIF_BRIDGE_SH: &str = r#"#!/bin/sh
 domid=${XENBUS_PATH#backend/vif/}; domid=${domid%%/*}
 devid=${XENBUS_PATH##*/}
 vif="vif${domid}.${devid}"
+# What a command complains about goes to the log; the guest gets its network.
+warn() { while read -r l; do echo "vif-bridge: $vif: $1: $l" >> /var/lib/rotten-apple/log/network.log; done; }
 case "$1" in
 add|online)
     bridge=$(xenstore-read "$XENBUS_PATH/bridge" 2>/dev/null) || bridge=xenbr0
     ip link set "$vif" master "$bridge" || exit 1
+    mac=$(xenstore-read "$XENBUS_PATH/mac" 2>/dev/null)
+    if [ "$bridge" = xenbr0 ] && [ -n "$mac" ]; then
+        # Guests reach dom0 and the network, not each other, and only under
+        # the hardware address they were given.
+        { ip link set dev "$vif" type bridge_slave isolated on learning off locked on &&
+          bridge fdb replace "$mac" dev "$vif" master static; } 2>&1 | warn "not kept apart"
+        # Always the same address for the same guest. dom0 takes nobody
+        # else's word for who has it.
+        address=10.42.0.$((100 + domid % 100))
+        conf=/etc/udhcpd.conf
+        if [ -f "$conf" ]; then
+            grep -vi -e " $address\$" -e "static_lease $mac " "$conf" > "$conf.new"
+            echo "static_lease $mac $address" >> "$conf.new"
+            mv "$conf.new" "$conf"
+            killall udhcpd 2>/dev/null
+            udhcpd "$conf" 2>&1 | warn "udhcpd"
+        fi
+        ip neigh replace "$address" lladdr "$mac" dev xenbr0 nud permanent 2>&1 | warn "address not fixed"
+    fi
     ip link set "$vif" up || exit 1
     xenstore-write "$XENBUS_PATH/hotplug-status" connected
     ;;
 offline|remove)
     ip link set "$vif" down 2>/dev/null
+    ip neigh del "10.42.0.$((100 + domid % 100))" dev xenbr0 2>/dev/null
     exit 0
     ;;
 esac
@@ -4237,6 +4262,10 @@ mod tests {
             assert!(body.contains("hotplug-status\" connected"),
                     "{name} must commit hotplug-status=connected");
         }
+        // Guests that can see each other's frames can take each other's
+        // addresses.
+        assert!(HOTPLUG_VIF_BRIDGE_SH.contains("isolated on learning off locked on"));
+        assert!(HOTPLUG_VIF_BRIDGE_SH.find("locked on") < HOTPLUG_VIF_BRIDGE_SH.find("\"$vif\" up"), "before it can send anything");
         // block: physical-device in hex major:minor is what blkback parses.
         assert!(HOTPLUG_BLOCK_SH.contains("stat -c '%t:%T'"),
                 "block must write HEX major:minor (stat %t:%T)");

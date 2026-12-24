@@ -50,5 +50,5 @@ if [[ $SIGN -eq 1 ]]; then
 fi
 if [[ -n $OUT ]]; then install -m 644 "$D/ra_xen_wake.ko" "$OUT"; echo "wrote $OUT"; exit; fi
 to=/var/lib/rotten-apple/kmod/$KVER
-sudo install -D -m 644 "$D/ra_xen_wake.ko" "$to/ra_xen_wake.ko"
+umask 022; sudo install -D -m 644 "$D/ra_xen_wake.ko" "$to/ra_xen_wake.ko"
 echo "installed $to/ra_xen_wake.ko; the next lift puts it into dom0"
